@@ -13,6 +13,7 @@ extern "C" {
     fn identity_clock_floor(floor: &mut i64) -> bool;
     fn identity_store_clock_floor(epoch: i64) -> bool;
     fn identity_set_clock(epoch: i64) -> bool;
+    fn relay_utc() -> i64;
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -47,9 +48,13 @@ pub fn uuid() -> [u8; 37] {
     text
 }
 
-#[no_mangle]
-extern "C" fn uuid_v4(out: &mut [u8; 37]) {
-    *out = uuid();
+pub fn boot_id() -> [u8; 37] {
+    // Startup writes this buffer before launching any reader.
+    unsafe { *identity_boot_id() }
+}
+
+pub fn utc() -> Option<i64> {
+    trusted_time().then(|| unsafe { relay_utc() })
 }
 
 pub fn start() -> bool {

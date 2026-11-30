@@ -1,4 +1,3 @@
-#include "spool.h"
 #include "ports.h"
 #include "identity.h"
 #include <errno.h>
@@ -147,7 +146,6 @@ void ports_delay(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 
 void board_sample(int status, int16_t t, uint16_t rh)
 {
-    spool_sample(status,t,rh);
     if (status == 0) ESP_LOGI("sht30", "temperature_x10=%d humidity_x10=%u", (int)t, (unsigned)rh);
     else ESP_LOGD("sht30", "no valid sample");
 }

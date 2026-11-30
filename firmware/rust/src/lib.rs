@@ -28,7 +28,6 @@ extern "C" {
     #[cfg(not(feature = "idf-std"))]
     fn board_hardware_start();
     fn board_commissioning_unavailable();
-    fn spool_start();
     fn ports_init();
     fn settings_init() -> bool;
     fn management_start();
@@ -62,7 +61,7 @@ pub extern "C" fn app_main() {
 pub unsafe fn start_services() {
     unsafe {
         let provisioned = identity::start();
-        spool_start();
+        telemetry::start();
         ports_init();
         // Настройки применяются до запуска опроса, который может занять UART.
         let management_ready = provisioned && settings_init();

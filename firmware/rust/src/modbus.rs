@@ -1,4 +1,4 @@
-use crate::{serial_io, settings::settings_permit};
+use crate::{serial_io, settings::settings_permit, telemetry};
 use core::ffi::c_int;
 use gateway_protocol::modbus::{self, Error, Read, MAX_RTU, MAX_TCP, SHT30};
 
@@ -24,10 +24,9 @@ pub fn sample() {
     let reading = transfer(&SHT30, &mut frame)
         .ok()
         .and_then(|len| modbus::sht30_reading(&frame[..len]).ok());
-    match reading {
-        Some((t, rh)) => unsafe { board_sample(0, t, rh) },
-        None => unsafe { board_sample(-1, 0, 0) },
-    }
+    telemetry::sample(reading);
+    let (status, t, rh) = reading.map_or((-1, 0, 0), |(t, rh)| (0, t, rh));
+    unsafe { board_sample(status, t, rh) };
 }
 
 pub fn tcp_reply(data: &[u8], out: &mut [u8; MAX_TCP]) -> Option<usize> {

@@ -10,7 +10,6 @@ typedef struct {
 extern device_identity_t unit;
 extern char boot_id[37];
 extern esp_netif_t *ethernet;
-void uuid_v4(char out[37]);
 bool trusted_time(void);
 void management_start(void);
 extern bool relay_online;
