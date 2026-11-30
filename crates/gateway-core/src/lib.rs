@@ -6,3 +6,4 @@ pub enum Port {
     Rs232,
     Rs485,
 }
+pub mod serial;
