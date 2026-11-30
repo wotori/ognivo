@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/gateway-protocol", "crates/gateway-core"]
+members = ["crates/gateway-protocol", "crates/gateway-core", "relay"]
 exclude = ["firmware/rust"]
 
 [workspace.package]

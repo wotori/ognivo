@@ -1,0 +1,260 @@
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    io::{self, BufReader},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    time::{interval, timeout, Instant},
+};
+use tokio_rustls::{
+    rustls::{self, RootCertStore, ServerConfig},
+    TlsAcceptor,
+};
+use tokio_tungstenite::{
+    accept_hdr_async_with_config,
+    tungstenite::{
+        handshake::server::{ErrorResponse, Request, Response},
+        protocol::WebSocketConfig,
+        Message,
+    },
+};
+use uuid::Uuid;
+use x509_parser::prelude::*;
+type Error = Box<dyn std::error::Error + Send + Sync>;
+const SUBPROTOCOL: &str = "meteor.gateway.v1";
+const MAX: usize = 16384;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    device_id: Uuid,
+    serial: String,
+}
+struct Session {
+    generation: Uuid,
+    stop: watch::Sender<bool>,
+}
+type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
+
+fn identity(der: &[u8]) -> Result<Uuid, Error> {
+    let (_, cert) = X509Certificate::from_der(der)?;
+    let san = cert
+        .subject_alternative_name()?
+        .ok_or("missing device SAN")?;
+    let mut ids = san
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::URI(uri) => uri.strip_prefix("urn:uuid:"),
+            _ => None,
+        });
+    let id = ids.next().ok_or("missing device UUID")?.parse()?;
+    if ids.next().is_some() {
+        return Err("ambiguous device identity".into());
+    }
+    Ok(id)
+}
+
+fn read_certs(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, Error> {
+    Ok(
+        rustls_pemfile::certs(&mut BufReader::new(fs::File::open(path)?))
+            .collect::<Result<_, _>>()?,
+    )
+}
+
+fn tls(cert: &str, key: &str, ca: &str) -> Result<TlsAcceptor, Error> {
+    let mut roots = RootCertStore::empty();
+    for cert in read_certs(ca)? {
+        roots.add(cert)?;
+    }
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(fs::File::open(key)?))?
+        .ok_or("missing TLS key")?;
+    Ok(Arc::new(
+        ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(read_certs(cert)?, key)?,
+    )
+    .into())
+}
+
+#[derive(Deserialize)]
+struct Hello {
+    v: u8,
+    #[serde(rename = "type")]
+    kind: String,
+    id: Uuid,
+    body: HelloBody,
+}
+#[derive(Deserialize)]
+struct HelloBody {
+    device_id: Uuid,
+    serial: String,
+    model: String,
+    fw_version: String,
+    hw_revision: String,
+    boot_id: Uuid,
+    supported_versions: Vec<u8>,
+    ports: Vec<String>,
+    capabilities: Vec<String>,
+    config_revision: u32,
+}
+fn validate_hello(text: &str, id: Uuid, serial: &str) -> Result<(Uuid, HelloBody), Error> {
+    let hello: Hello = serde_json::from_str(text)?;
+    let b = &hello.body;
+    if hello.v != 1
+        || hello.kind != "hello"
+        || b.device_id != id
+        || b.serial != serial
+        || b.model != gateway_protocol::MODEL
+        || !b.supported_versions.contains(&1)
+        || b.fw_version.is_empty()
+        || b.hw_revision.is_empty()
+        || b.boot_id.is_nil()
+        || !b
+            .ports
+            .iter()
+            .all(|p| matches!(p.as_str(), "rs232" | "rs485"))
+        || b.ports.iter().collect::<HashSet<_>>().len() != b.ports.len()
+        || b.capabilities.len() > 32
+    {
+        return Err("invalid hello".into());
+    }
+    Ok((hello.id, hello.body))
+}
+#[allow(clippy::result_large_err)]
+fn upgrade(req: &Request, mut res: Response) -> Result<Response, ErrorResponse> {
+    let protocol = req
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok());
+    if req.uri().path() != "/device/v1/connect" || protocol != Some(SUBPROTOCOL) {
+        return Err(Response::builder()
+            .status(400)
+            .body(Some("invalid endpoint or protocol".into()))
+            .unwrap());
+    }
+    res.headers_mut()
+        .insert("sec-websocket-protocol", SUBPROTOCOL.parse().unwrap());
+    Ok(res)
+}
+
+async fn serve(
+    sock: TcpStream,
+    tls: TlsAcceptor,
+    registry: Arc<HashMap<Uuid, String>>,
+    sessions: Sessions,
+) -> Result<(), Error> {
+    let stream = timeout(Duration::from_secs(8), tls.accept(sock)).await??;
+    let certs = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .ok_or("client certificate required")?;
+    let id = identity(certs.first().ok_or("certificate required")?.as_ref())?;
+    let serial = registry.get(&id).ok_or("unknown device")?;
+    let cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX))
+        .max_frame_size(Some(MAX));
+    let mut ws = timeout(
+        Duration::from_secs(5),
+        accept_hdr_async_with_config(stream, upgrade, Some(cfg)),
+    )
+    .await??;
+    let hello = timeout(Duration::from_secs(5), ws.next())
+        .await?
+        .ok_or("missing hello")??;
+    let Message::Text(text) = hello else {
+        return Err("expected hello".into());
+    };
+    let (request, info) = validate_hello(&text, id, serial)?;
+    let revision = info.config_revision;
+    let generation = Uuid::new_v4();
+    let welcome = json!({"v":1,"type":"welcome","id":Uuid::new_v4(),"reply_to":request,"session_id":generation,"body":{
+        "selected_version":1,"heartbeat_interval_s":20,"max_message_bytes":MAX,"max_data_chunk_bytes":4096,
+        "max_open_channels":2,"desired_config_revision":revision}});
+    let (stop, mut stopped) = watch::channel(false);
+    if let Some(old) = sessions
+        .lock()
+        .unwrap()
+        .insert(id, Session { generation, stop })
+    {
+        let _ = old.stop.send(true);
+    }
+    let result:Result<(),Error>=async{
+        timeout(Duration::from_secs(5),ws.send(Message::text(welcome.to_string()))).await??;
+        eprintln!("online {id} {generation}");
+        let mut last=Instant::now();
+        let mut tick=interval(Duration::from_secs(20));
+        loop{tokio::select!{biased;
+            _=stopped.changed()=>break,
+            _=tick.tick()=>{if last.elapsed()>=Duration::from_secs(60){return Err("heartbeat timeout".into());}},
+            message=ws.next()=>{
+                match message.transpose()?{
+                    None|Some(Message::Close(_))=>break,
+                    Some(Message::Ping(_) | Message::Pong(_))=>continue,
+                    Some(Message::Text(txt))=>{
+                        let msg:Value=serde_json::from_str(&txt)?;
+                        if msg["v"]!=1 || msg["id"].as_str().and_then(|s|Uuid::parse_str(s).ok()).is_none() ||
+                           msg["session_id"].as_str().and_then(|s|Uuid::parse_str(s).ok())!=Some(generation) {return Err("invalid session envelope".into());}
+                        match msg["type"].as_str() {
+                            Some("heartbeat"|"status")=>{last=Instant::now();
+                                let ack=json!({"v":1,"type":"status","id":Uuid::new_v4(),"session_id":generation,"reply_to":msg["id"],"body":{"online":true}});
+                                timeout(Duration::from_secs(5),ws.send(Message::text(ack.to_string()))).await??;
+                            }
+                            _=>return Err("unsupported operation".into()),
+                        }
+                    }
+                    _=>return Err("unsupported data".into())
+                }
+            }
+        }}
+        Ok(())
+    }.await;
+    let mut map = sessions.lock().unwrap();
+    if map.get(&id).is_some_and(|s| s.generation == generation) {
+        map.remove(&id);
+    }
+    result
+}
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    let args: Vec<String> = env::args().collect();
+    let [_, listen, cert, key, ca, registry] = args.as_slice() else {
+        return Err("usage: ognivo-relay LISTEN CERT KEY DEVICE_CA REGISTRY.json".into());
+    };
+    let mut devices = HashMap::new();
+    for r in serde_json::from_reader::<_, Vec<Registration>>(fs::File::open(registry)?)? {
+        if devices.insert(r.device_id, r.serial).is_some() {
+            return Err("duplicate device".into());
+        }
+    }
+    let registry = Arc::new(devices);
+    let sessions = Sessions::default();
+    let tls = tls(cert, key, ca)?;
+    let listener = TcpListener::bind(listen).await?;
+    let limit = Arc::new(tokio::sync::Semaphore::new(64));
+    eprintln!("listening {}", listener.local_addr()?);
+    loop {
+        let permit = limit
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(io::Error::other)?;
+        let (socket, _) = listener.accept().await?;
+        let (tls, reg, sessions) = (tls.clone(), registry.clone(), sessions.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(e) = serve(socket, tls, reg, sessions).await {
+                eprintln!("session ended: {e}");
+            }
+        });
+    }
+}
