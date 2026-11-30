@@ -1,0 +1,13 @@
+.local/
+target/
+build/
+/dist/
+/secrets/
+*.pem
+*.key
+*.p12
+*.pyc
+__pycache__/
+.DS_Store
+/firmware/sdkconfig
+/firmware/sdkconfig.old

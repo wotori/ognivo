@@ -1,0 +1,750 @@
+openapi: 3.1.0
+info:
+  title: Управление IoT-шлюзом METEOR
+  version: 0.1.0
+  description: >
+    Локальный API работает на шлюзе, fleet API на сервере парка.
+    Указанные домены служат примерами. HTTPS обязателен на обоих интерфейсах.
+    Длительные операции возвращают работу с job_id. Статус 202 означает приём,
+    фактический результат доступен через ресурс работы.
+tags:
+  - name: Local
+    description: Локальный интерфейс шлюза, роли viewer и admin.
+  - name: Fleet
+    description: Сервер управления парком, OIDC, роли и область организации.
+paths:
+  /api/v1/session:
+    servers: &local
+      - url: https://gw-000001.setup.example.invalid
+    post:
+      tags: [Local]
+      operationId: createSession
+      summary: Войти в локальный интерфейс
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Login'
+      responses:
+        '200':
+          description: Сессия создана. Cookie требуется для последующих вызовов.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+              description: Cookie gateway_session с Secure, HttpOnly и SameSite=Strict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        default: { $ref: '#/components/responses/Error' }
+    get:
+      tags: [Local]
+      operationId: getSession
+      security: &localRead
+        - localSession: []
+      responses:
+        '200':
+          description: Действующая сессия.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Local]
+      operationId: closeSession
+      security: &localWrite
+        - localSession: []
+          csrf: []
+      responses:
+        '204': { description: Сессия завершена. }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/status:
+    servers: *local
+    get:
+      tags: [Local]
+      operationId: getLocalStatus
+      security: *localRead
+      responses:
+        '200': { $ref: '#/components/responses/Status' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/admin/password:
+    servers: *local
+    put:
+      tags: [Local]
+      operationId: setLocalAdminPassword
+      description: Роль admin или ограниченная сессия первого запуска. Отзывает сессии после записи.
+      security: *localWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, format: password, writeOnly: true, minLength: 12, maxLength: 128 }
+      responses:
+        '204': { description: Новый пароль записан. Требуется повторный вход. }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/time:
+    servers: *local
+    put:
+      tags: [Local]
+      operationId: setServiceTime
+      description: Роль admin и локальный режим обслуживания. Устанавливает UTC по данным монтажника.
+      security: *localWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [utc]
+              properties:
+                utc: { type: string, format: date-time }
+      responses:
+        '200': { $ref: '#/components/responses/Status' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/config:
+    servers: *local
+    get:
+      tags: [Local]
+      operationId: getLocalConfig
+      security: *localRead
+      responses:
+        '200':
+          description: Активная конфигурация без значений секретов. ETag относится к активной ревизии.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigSnapshot' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/config/trials:
+    servers: *local
+    post:
+      tags: [Local]
+      operationId: startConfigTrial
+      summary: Начать пробное применение конфигурации
+      description: Требуется роль admin. Использует ETag активной конфигурации.
+      security: *localWrite
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConfigChange' }
+      responses:
+        '202': { $ref: '#/components/responses/JobAccepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/config/trials/{jobId}/confirm:
+    servers: *local
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      tags: [Local]
+      operationId: confirmConfigTrial
+      description: Роль admin. Для сетевых изменений вызов выполняется через новый адрес.
+      security: *localWrite
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { $ref: '#/components/responses/JobAccepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/config/trials/{jobId}:
+    servers: *local
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    delete:
+      tags: [Local]
+      operationId: cancelConfigTrial
+      description: Роль admin. Отменяет активную пробу и возвращает рабочую ревизию.
+      security: *localWrite
+      responses:
+        '202': { $ref: '#/components/responses/JobAccepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/firmware/jobs:
+    servers: *local
+    post:
+      tags: [Local]
+      operationId: createFirmwareUpload
+      description: Роль admin. Проверяет подписанный манифест и резервирует работу для загрузки.
+      security: *localWrite
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [manifest_jws]
+              properties:
+                manifest_jws:
+                  type: string
+                  maxLength: 8192
+                  description: Подписанный компактный JWS с полезной нагрузкой FirmwareManifest.
+      responses:
+        '202': { $ref: '#/components/responses/JobAccepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/firmware/jobs/{jobId}/image:
+    servers: *local
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    put:
+      tags: [Local]
+      operationId: uploadFirmwareImage
+      description: >
+        Роль admin. Передаёт поток в неактивный слот. При совпадении с уже
+        проверенным образом возвращает staged. После прерванного PUT
+        файл передаётся заново от начала. Параллельный PUT отклоняется.
+      security: *localWrite
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {}
+      responses:
+        '200':
+          description: Образ записан и проверен. Состояние staged.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/firmware/jobs/{jobId}/activate:
+    servers: *local
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      tags: [Local]
+      operationId: activateFirmwareImage
+      description: Роль admin. Запланировать перезагрузку только для образа в состоянии staged.
+      security: *localWrite
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { $ref: '#/components/responses/JobAccepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/jobs/{jobId}:
+    servers: *local
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      tags: [Local]
+      operationId: getLocalJob
+      security: *localRead
+      responses:
+        '200': { $ref: '#/components/responses/Job' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/diagnostics:
+    servers: *local
+    get:
+      tags: [Local]
+      operationId: getLocalDiagnostics
+      security: *localRead
+      responses:
+        '200':
+          description: Ограниченный журнал с отфильтрованными полями.
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 200
+                items: { $ref: '#/components/schemas/DiagnosticEvent' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices:
+    servers: &fleet
+      - url: https://fleet.example.invalid
+    get:
+      tags: [Fleet]
+      operationId: listDevices
+      security: &fleetAccess
+        - fleetOidc: []
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string, maxLength: 512 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: Устройства в пределах прав оператора. Пустой next_cursor означает последнюю страницу.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 100
+                    items: { $ref: '#/components/schemas/DeviceStatus' }
+                  next_cursor: { type: [string, 'null'] }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    get:
+      tags: [Fleet]
+      operationId: getDeviceStatus
+      security: *fleetAccess
+      responses:
+        '200': { $ref: '#/components/responses/Status' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/config:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    get:
+      tags: [Fleet]
+      operationId: getFleetConfig
+      security: *fleetAccess
+      responses:
+        '200':
+          description: Желаемая конфигурация и последнее подтверждённое состояние. ETag относится к желаемой ревизии.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FleetConfigSnapshot' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      tags: [Fleet]
+      operationId: putFleetConfig
+      description: >
+        Требует право изменения конфигурации. If-Match защищает желаемую ревизию
+        в fleet, base_revision защищает рабочую ревизию на устройстве.
+      security: *fleetAccess
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FleetConfigChange' }
+      responses:
+        '202': { $ref: '#/components/responses/JobAccepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/commands:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      tags: [Fleet]
+      operationId: createDeviceCommand
+      description: Разрешение проверяется для каждого вида команды и устройства.
+      security: *fleetAccess
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceCommand' }
+      responses:
+        '202': { $ref: '#/components/responses/JobAccepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/updates:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      tags: [Fleet]
+      operationId: scheduleDeviceUpdate
+      description: Требует право обновления. Образ выбирается по ID разрешённого релиза.
+      security: *fleetAccess
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateRequest' }
+      responses:
+        '202': { $ref: '#/components/responses/JobAccepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/jobs/{jobId}:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+      - $ref: '#/components/parameters/JobId'
+    get:
+      tags: [Fleet]
+      operationId: getFleetJob
+      security: *fleetAccess
+      responses:
+        '200': { $ref: '#/components/responses/Job' }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    localSession: { type: apiKey, in: cookie, name: gateway_session }
+    csrf: { type: apiKey, in: header, name: X-CSRF-Token }
+    fleetOidc:
+      type: openIdConnect
+      openIdConnectUrl: https://id.example.invalid/.well-known/openid-configuration
+  parameters:
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DeviceId:
+      name: deviceId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: ID запроса в рамках актора и операции. Повтор с другим телом отклоняется.
+      schema: { type: string, format: uuid }
+  responses:
+    Job:
+      description: Состояние операции.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Job' }
+    JobAccepted:
+      description: Операция принята. Результат определяется по состоянию работы.
+      headers:
+        Location:
+          description: Путь ресурса состояния работы на этом сервере.
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Job' }
+    Status:
+      description: Состояние устройства на момент observed_at, без секретов.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/DeviceStatus' }
+    Error:
+      description: >
+        400 — неверные данные. 401 — нужна аутентификация.
+        403 — запрещено. 404 — ресурс недоступен. 409 — конфликт или busy.
+        412 — ETag устарел. 413 — превышен размер. 415 — неверный тип содержимого.
+        422 — конфигурация или образ несовместимы. 428 — отсутствует If-Match.
+        429 — превышен лимит. 503 — временная недоступность.
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [title, status, code]
+            properties:
+              type: { type: string, format: uri-reference }
+              title: { type: string }
+              status: { type: integer, minimum: 400, maximum: 599 }
+              code: { type: string }
+              detail: { type: string }
+  schemas:
+    Login:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 1, maxLength: 64 }
+        password: { type: string, format: password, writeOnly: true, minLength: 1, maxLength: 128 }
+    Session:
+      type: object
+      required: [role, csrf_token, expires_at, password_change_required]
+      properties:
+        role: { enum: [viewer, admin] }
+        csrf_token: { type: string }
+        expires_at: { type: string, format: date-time }
+        password_change_required: { type: boolean }
+    DeviceStatus:
+      type: object
+      required: [device_id, serial, fw_version, hw_revision, link, observed_at, time_quality, ports]
+      properties:
+        device_id: { type: string, format: uuid }
+        serial: { type: string }
+        fw_version: { type: string }
+        build_id: { type: string }
+        hw_revision: { type: string }
+        active_config_revision: { type: integer, minimum: 0 }
+        active_slot: { enum: [ota_0, ota_1] }
+        link: { enum: [offline, connecting, online, maintenance] }
+        observed_at:
+          type: [string, 'null']
+          format: date-time
+          description: У UTC-источника. Null допустим при недостоверном времени на шлюзе.
+        time_quality: { enum: [trusted, estimated, unknown] }
+        uplink: { enum: [ethernet, wifi, lte, none] }
+        ports:
+          type: object
+          required: [rs232, rs485]
+          properties:
+            rs232: { $ref: '#/components/schemas/PortStatus' }
+            rs485: { $ref: '#/components/schemas/PortStatus' }
+    PortStatus:
+      type: object
+      required: [state, rx_bytes, tx_bytes, timeouts, crc_errors, overruns]
+      properties:
+        state: { enum: [disabled, idle, leased, exchanging, fault] }
+        rx_bytes: { type: integer, minimum: 0 }
+        tx_bytes: { type: integer, minimum: 0 }
+        timeouts: { type: integer, minimum: 0 }
+        crc_errors: { type: integer, minimum: 0 }
+        overruns: { type: integer, minimum: 0 }
+        last_success_at: { type: [string, 'null'], format: date-time }
+    ConfigSnapshot:
+      type: object
+      required: [active_revision, active_config]
+      properties:
+        active_revision: { type: integer, minimum: 0 }
+        active_config: { $ref: '#/components/schemas/GatewayConfig' }
+        trial_job_id: { type: [string, 'null'], format: uuid }
+    FleetConfigSnapshot:
+      type: object
+      required: [desired_revision, desired_config, reported]
+      properties:
+        desired_revision: { type: integer, minimum: 0 }
+        desired_config: { $ref: '#/components/schemas/GatewayConfig' }
+        reported:
+          oneOf:
+            - $ref: '#/components/schemas/ConfigSnapshot'
+            - type: 'null'
+    ConfigChange:
+      type: object
+      required: [config]
+      properties:
+        config: { $ref: '#/components/schemas/GatewayConfig' }
+        wifi_passphrase:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 8
+          maxLength: 63
+          description: Значение для кандидата. Отсутствие поля сохраняет текущий секрет.
+    FleetConfigChange:
+      type: object
+      required: [base_revision, config, expires_at]
+      properties:
+        base_revision: { type: integer, minimum: 0 }
+        config: { $ref: '#/components/schemas/GatewayConfig' }
+        expires_at: { type: string, format: date-time }
+    GatewayConfig:
+      type: object
+      required: [schema_version, network, relay, ports]
+      properties:
+        schema_version: { type: integer, const: 1 }
+        network:
+          type: object
+          required: [ethernet]
+          properties:
+            ethernet: { $ref: '#/components/schemas/EthernetConfig' }
+            wifi_sta:
+              type: object
+              required: [enabled, ssid]
+              properties:
+                enabled: { type: boolean }
+                ssid: { type: string, maxLength: 32 }
+        relay:
+          type: object
+          required: [policy, endpoints]
+          properties:
+            policy: { enum: [mtls, vpn_required] }
+            endpoints:
+              type: array
+              minItems: 1
+              maxItems: 9
+              uniqueItems: true
+              description: Первый адрес основной. Прототип принимает до двух адресов.
+              items:
+                type: string
+                format: uri
+                pattern: '^wss://'
+                maxLength: 256
+        ports:
+          type: object
+          required: [rs232, rs485]
+          properties:
+            rs232: { $ref: '#/components/schemas/PortConfig' }
+            rs485: { $ref: '#/components/schemas/PortConfig' }
+    EthernetConfig:
+      type: object
+      required: [mode]
+      properties:
+        mode: { enum: [dhcp, static] }
+        address: { type: string, format: ipv4 }
+        prefix_length: { type: integer, minimum: 1, maximum: 32 }
+        gateway: { type: string, format: ipv4 }
+        dns:
+          type: array
+          maxItems: 2
+          items: { type: string, format: ipv4 }
+      if:
+        properties:
+          mode: { const: static }
+      then:
+        required: [address, prefix_length]
+    PortConfig:
+      type: object
+      required: [mode, baud_rate, data_bits, parity, stop_bits]
+      properties:
+        mode: { enum: [disabled, raw, exchange, modbus_gateway] }
+        baud_rate: { type: integer, minimum: 300, maximum: 115200 }
+        data_bits: { enum: [7, 8] }
+        parity: { enum: [none, even, odd] }
+        stop_bits: { enum: [1, 2] }
+        flow_control: { enum: [none], default: none }
+        listener:
+          type: object
+          required: [interface, tcp_port, allowed_sources]
+          properties:
+            interface: { enum: [lan, vpn] }
+            tcp_port: { type: integer, minimum: 1, maximum: 65535 }
+            allowed_sources:
+              type: array
+              minItems: 1
+              maxItems: 16
+              items: { type: string, maxLength: 64, description: IPv4-адрес или CIDR. }
+        allowed_unit_ids:
+          type: array
+          uniqueItems: true
+          maxItems: 247
+          items: { type: integer, minimum: 1, maximum: 247 }
+        allowed_write_functions:
+          type: array
+          uniqueItems: true
+          default: []
+          items: { enum: [5, 6, 15, 16] }
+        write_ranges:
+          type: array
+          maxItems: 16
+          description: Для записи требуется совпадение Unit ID, функции и всего диапазона адресов.
+          items:
+            type: object
+            required: [unit_id, first_address, last_address]
+            properties:
+              unit_id: { type: integer, minimum: 1, maximum: 247 }
+              first_address: { type: integer, minimum: 0, maximum: 65535 }
+              last_address: { type: integer, minimum: 0, maximum: 65535 }
+        exchange_profiles:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/ExchangeProfile' }
+        poll_profiles:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/PollProfile' }
+    ExchangeProfile:
+      type: object
+      required: [profile_id, end_rule, reply_timeout_ms]
+      properties:
+        profile_id: { type: string, minLength: 1, maxLength: 64 }
+        end_rule: { enum: [fixed_length, idle_gap] }
+        response_bytes: { type: integer, minimum: 1, maximum: 4096 }
+        idle_gap_ms: { type: integer, minimum: 1, maximum: 1000 }
+        reply_timeout_ms: { type: integer, minimum: 10, maximum: 10000 }
+      if:
+        properties:
+          end_rule: { const: fixed_length }
+      then:
+        required: [response_bytes]
+      else:
+        required: [idle_gap_ms]
+    PollProfile:
+      type: object
+      required: [profile_id, unit_id, function, first_register, count, interval_s, reply_timeout_ms]
+      properties:
+        profile_id: { type: string, maxLength: 64 }
+        unit_id: { type: integer, minimum: 1, maximum: 247 }
+        function: { enum: [3, 4] }
+        first_register: { type: integer, minimum: 0, maximum: 65535 }
+        count: { type: integer, minimum: 1, maximum: 125 }
+        interval_s: { type: integer, minimum: 1, maximum: 86400 }
+        reply_timeout_ms: { type: integer, minimum: 10, maximum: 10000 }
+    DeviceCommand:
+      type: object
+      required: [kind, expires_at]
+      properties:
+        kind: { enum: [reboot, diagnostics.collect, config.confirm, config.cancel] }
+        expires_at: { type: string, format: date-time }
+        target_job_id: { type: string, format: uuid }
+        config_revision: { type: integer, minimum: 1 }
+      allOf:
+        - if:
+            properties:
+              kind: { enum: [config.confirm, config.cancel] }
+          then:
+            required: [target_job_id, config_revision]
+    UpdateRequest:
+      type: object
+      required: [release_id, expires_at]
+      properties:
+        release_id: { type: string, maxLength: 128 }
+        not_before: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+    FirmwareManifest:
+      description: Декодированная полезная нагрузка подписанного манифеста.
+      type: object
+      required: [release_id, model, hw_revisions, version, channel, image_size, sha256, secure_version]
+      properties:
+        release_id: { type: string, maxLength: 128 }
+        model: { type: string, maxLength: 64 }
+        hw_revisions:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items: { type: string, maxLength: 64 }
+        version: { type: string, maxLength: 64 }
+        channel: { enum: [development, pilot, stable] }
+        image_size: { type: integer, minimum: 1, maximum: 4194304 }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        secure_version: { type: integer, minimum: 0 }
+    Job:
+      type: object
+      required: [job_id, kind, state]
+      properties:
+        job_id: { type: string, format: uuid }
+        kind: { enum: [config, firmware_update, reboot, diagnostics] }
+        state:
+          enum:
+            - queued
+            - accepted
+            - awaiting_image
+            - receiving
+            - staged
+            - applying
+            - awaiting_confirmation
+            - rebooting
+            - trial
+            - succeeded
+            - failed
+            - rolled_back
+            - cancelled
+            - expired
+            - unknown_outcome
+        reason: { type: string }
+        config_revision: { type: integer, minimum: 0 }
+        management_url:
+          type: string
+          format: uri
+          pattern: '^https://'
+          description: Локальное имя HTTPS для подтверждения сетевой конфигурации, если URL изменился.
+        applied_version: { type: string }
+        active_slot: { enum: [ota_0, ota_1] }
+        progress_percent: { type: integer, minimum: 0, maximum: 100 }
+        updated_at: { type: [string, 'null'], format: date-time }
+    DiagnosticEvent:
+      type: object
+      required: [code, level, monotonic_ms]
+      properties:
+        code: { type: string }
+        level: { enum: [info, warning, error] }
+        port_id: { enum: [rs232, rs485] }
+        utc: { type: [string, 'null'], format: date-time }
+        monotonic_ms: { type: integer, minimum: 0 }
