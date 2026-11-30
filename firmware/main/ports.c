@@ -154,7 +154,7 @@ void ports_start(void)
 {
     for (int p=1;p<=2;p++) { lock[p]=xSemaphoreCreateMutex(); ESP_ERROR_CHECK(lock[p]?ESP_OK:ESP_ERR_NO_MEM); }
     nvs_handle_t h;
-    if (nvs_open("board",NVS_READONLY,&h) == ESP_OK) {
+    if (nvs_open_from_partition("factory","board",NVS_READONLY,&h) == ESP_OK) {
         char ip[16]; size_t size=sizeof(ip);
         struct in_addr addr;
         if (nvs_get_str(h,"bench_peer",ip,&size)==ESP_OK && inet_pton(AF_INET,ip,&addr)==1 && addr.s_addr!=0) {

@@ -1,5 +1,7 @@
 #include "board.h"
 #include "ports.h"
+#include "identity.h"
+esp_netif_t *ethernet;
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "driver/uart.h"
@@ -43,6 +45,7 @@ static void start_ethernet(void)
     ESP_ERROR_CHECK(esp_eth_ioctl(eth, ETH_CMD_S_MAC_ADDR, address));
     esp_netif_config_t net_config = ESP_NETIF_DEFAULT_ETH();
     esp_netif_t *net = esp_netif_new(&net_config);
+    ethernet = net;
     ESP_ERROR_CHECK(net ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(esp_netif_attach(net, esp_eth_new_netif_glue(eth)));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, got_address, NULL));
@@ -70,7 +73,10 @@ void board_start(void)
     start_uart(UART_NUM_1, RS232_TX, RS232_RX, UART_PIN_NO_CHANGE);
     start_uart(UART_NUM_2, RS485_TX, RS485_RX, RS485_DIR);
     start_ethernet();
+    bool provisioned = identity_init();
     ports_start();
+    if (provisioned) relay_start();
+    else ESP_LOGW("commissioning","factory partition empty, management disabled");
 }
 
 void app_main(void)
