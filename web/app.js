@@ -17,6 +17,49 @@ function screen(next) {
   if(!next){clearInterval(timer);el("conf").value="";trial=null;release=null;}
 }
 function entries(element,tag,values){for(const value of values){const n=document.createElement(tag);n.textContent=value;element.append(n);}}
+function editField(parent,title,id,values) {
+  const label=document.createElement("label"); label.textContent=title;
+  const field=document.createElement(values?"select":"input"); field.id=id;
+  if(values) for(const value of values) field.add(new Option(String(value),String(value)));
+  else {field.type="number";field.min=300;field.max=115200;field.required=true;}
+  label.append(field);parent.append(label);
+}
+for(const port of ["rs232","rs485"]) {
+  const group=document.createElement("fieldset"), legend=document.createElement("legend");
+  legend.textContent=port.toUpperCase();group.append(legend);
+  editField(group,"Режим",port+"_mode",[port==="rs232"?"raw":"modbus_gateway","disabled"]);
+  editField(group,"Скорость, бит/с",port+"_baud_rate");
+  editField(group,"Биты данных",port+"_data_bits",[7,8]);
+  editField(group,"Чётность",port+"_parity",["none","even","odd"]);
+  editField(group,"Стоповые биты",port+"_stop_bits",[1,2]);el("uartForms").append(group);
+}
+function drawSettings(c) {
+  const net=c.network.ethernet;
+  el("netmode").value=net.mode;el("staticip").hidden=net.mode!=="static";
+  el("ip").value=net.address||"";el("prefix").value=net.prefix_length||24;el("gw").value=net.gateway||"";el("dns").value=(net.dns||[]).join(", ");
+  el("primary").value=c.relay.endpoints[0];el("secondary").value=c.relay.endpoints[1]||"";
+  for(const [port,conf] of Object.entries(c.ports)) for(const key of ["mode","baud_rate","data_bits","parity","stop_bits"]) el(port+"_"+key).value=conf[key];
+}
+function updateJson() {
+  const c=JSON.parse(el("conf").value);
+  const net={mode:el("netmode").value};
+  if(net.mode==="static") {
+    net.address=el("ip").value.trim();net.prefix_length=Number(el("prefix").value);
+    if(el("gw").value.trim()) net.gateway=el("gw").value.trim();
+    net.dns=el("dns").value.split(",").map(x=>x.trim()).filter(Boolean);
+  }
+  c.network.ethernet=net; c.relay.endpoints=[el("primary").value.trim(),el("secondary").value.trim()].filter(Boolean);
+  for(const port of ["rs232","rs485"])for(const key of ["mode","baud_rate","data_bits","parity","stop_bits"]) {
+    const v=el(port+"_"+key).value;c.ports[port][key]=["mode","parity"].includes(key)?v:Number(v);
+  }
+  el("conf").value=JSON.stringify(c,null,2);
+}
+el("configure").addEventListener("input",event=>{
+  if(event.target===el("conf")) {try{drawSettings(JSON.parse(el("conf").value));}catch{}return;}
+  el("staticip").hidden=el("netmode").value!=="static";
+  try{updateJson();}catch(e){notice(e.message);}
+});
+handler(el("events"),"click",async()=>{const events=await api("diagnostics");el("eventlog").textContent=events.map(e=>Math.floor(e.monotonic_ms/1000)+" с · "+e.level+" · "+e.code).join("\n")||"Журнал пуст";});
 async function refresh(){
   const status=await api("status"),cfg=await api("config");
   const facts=el("facts");facts.replaceChildren();
@@ -25,7 +68,7 @@ async function refresh(){
   }
   el("ports").replaceChildren();
   for(const [port,v] of Object.entries(status.ports)){const row=document.createElement("tr");entries(row,"td",[port,v.state,v.rx_bytes,v.tx_bytes,v.timeouts]);el("ports").append(row);}
-  revision=cfg.active_revision;el("conf").value=JSON.stringify(cfg.active_config,null,2);
+  revision=cfg.active_revision;el("conf").value=JSON.stringify(cfg.active_config,null,2);drawSettings(cfg.active_config);
   trial=cfg.trial_job_id;el("trial").hidden=!trial;
   if(trial) el("trialState").textContent="Идёт проба настроек. Подтвердите связь по актуальному адресу шлюза.";
   if(release) await otaStatus();

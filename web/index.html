@@ -11,8 +11,14 @@
 <div id="dashboard" hidden>
 <section><h1>Состояние шлюза</h1><dl id="facts"></dl><button id="refresh">Обновить</button> <button id="clock">Передать время с компьютера</button></section>
 <section><h2>Последовательные порты</h2><div class="scroll"><table><thead><tr><th>Порт</th><th>Состояние</th><th>Приём, байт</th><th>Передача, байт</th><th>Тайм-ауты</th></tr></thead><tbody id="ports"></tbody></table></div></section>
-<section><h2>Конфигурация</h2><form id="configure"><label>Настройки сети и портов (JSON)<textarea id="conf" required spellcheck="false" rows="15"></textarea></label><button>Применить на 90 секунд</button></form>
+<section><h2>Конфигурация</h2><form id="configure">
+<label>Адрес Ethernet<select id="netmode"><option value="dhcp">Автоматически (DHCP)</option><option value="static">Статический адрес</option></select></label>
+<div id="staticip" hidden><label>IPv4<input id="ip" placeholder="192.168.1.20"></label><label>Длина префикса<input id="prefix" type="number" min="1" max="32"></label><label>Шлюз<input id="gw" placeholder="192.168.1.1"></label><label>DNS через запятую<input id="dns"></label></div>
+<label>Основной relay<input id="primary" type="url" required></label><label>Резервный relay<input id="secondary" type="url"></label>
+<div id="uartForms"></div>
+<details id="advanced"><summary>Расширенная конфигурация JSON</summary><label>Полная конфигурация<textarea id="conf" required spellcheck="false" rows="15"></textarea></label></details><button>Применить на 90 секунд</button></form>
 <div id="trial" hidden><p id="trialState"></p><button id="confirm">Подтвердить настройки</button> <button id="cancel">Вернуть прежние</button></div></section>
+<section><h2>Диагностика</h2><button id="events">Показать журнал</button><pre id="eventlog"></pre></section>
 <section><h2>Прошивка</h2><form id="firmware"><label>Подписанный манифест (.jws)<input name="manifest" type="file" accept=".jws" required></label>
 <label>Образ приложения (.bin)<input name="image" type="file" accept=".bin" required></label><button>Проверить и загрузить</button></form>
 <p id="otaState"></p><button id="activate" hidden>Активировать и перезагрузить</button></section>
