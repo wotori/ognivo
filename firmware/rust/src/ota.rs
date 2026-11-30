@@ -1,113 +1,550 @@
-use alloc::string::String;
+use alloc::{boxed::Box, ffi::CString, format, string::String};
 use core::{
-    ffi::{c_char, c_void, CStr},
-    mem::MaybeUninit,
+    cell::UnsafeCell,
+    ffi::{c_char, c_int, c_void, CStr},
+    marker::PhantomData,
+    mem::{self, MaybeUninit},
     ptr,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
-use gateway_protocol::wss::{
-    report::{JobKind, JobReport, JobState},
-    uuid,
+use gateway_core::{
+    maintenance::Activity,
+    ota::{self, BootAction, Record, State, RECORD_SIZE},
+};
+use gateway_protocol::{
+    manifest::ImageManifest,
+    wss::{
+        report::{JobKind, JobReport, JobState},
+        uuid,
+    },
+    MODEL,
 };
 
-use crate::reports::as_cjson;
-use gateway_core::ota::{self, State};
+use crate::{
+    diagnostics::diag_event, manifest, port_access::Maintenance, reports::as_cjson,
+    MAINTENANCE_ACTIVITY,
+};
 
-#[no_mangle]
-extern "C" fn ognivo_ota_replace(state: u32) -> bool {
-    State::from_record(state).is_some_and(State::can_replace)
-}
+mod http;
 
-#[no_mangle]
-extern "C" fn ognivo_ota_transition(state: u32, next: u32) -> bool {
-    match (State::from_record(state), State::from_record(next)) {
-        (Some(state), Some(next)) => state.permits(next),
-        _ => false,
-    }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Slot {
+    handle: *const c_void,
+    address: u32,
+    size: u32,
+    label: *const c_char,
 }
 
 #[repr(C)]
-pub struct OtaSnapshot {
-    state: u32,
-    progress: u32,
-    active_slot: *const c_char,
-    app_version: *const c_char,
-    id: [u8; 37],
-    reason: [u8; 40],
+struct Image {
+    epoch: u32,
+    model: [u8; 32],
+    version: [u8; 32],
 }
 
 extern "C" {
-    fn ota_read_report(id: *const c_char, out: *mut OtaSnapshot) -> bool;
+    fn ota_initialize_lock() -> bool;
+    fn ota_lock(wait_ms: u32) -> bool;
+    fn ota_unlock();
+    fn ota_report_lock();
+    fn ota_report_unlock();
+    fn ota_release_pem() -> *const c_char;
+    fn ota_record_read(data: *mut u8, size: usize) -> bool;
+    fn ota_record_write(data: *const u8, size: usize) -> bool;
+    fn ota_slot(running: bool, out: *mut Slot) -> bool;
+    fn ota_image(partition: *const c_void, out: *mut Image) -> bool;
+    fn ota_trial_pending() -> bool;
+    fn ota_services_ready() -> bool;
+    fn ota_digest_new() -> *mut c_void;
+    fn ota_digest_drop(context: *mut c_void);
+    fn ota_http_open(url: *const c_char, auth: *const c_char, len: &mut i64) -> *mut c_void;
+    fn ota_schedule_restart();
+    fn ota_spawn_download(download: *mut c_void) -> bool;
+    fn ota_finish_task();
+    fn esp_timer_get_time() -> i64;
+    fn esp_ota_begin(partition: *const c_void, size: usize, handle: &mut u32) -> c_int;
+    fn esp_ota_write(handle: u32, data: *const u8, len: usize) -> c_int;
+    fn esp_ota_end(handle: u32) -> c_int;
+    fn esp_ota_abort(handle: u32) -> c_int;
+    fn esp_ota_set_boot_partition(partition: *const c_void) -> c_int;
+    fn esp_ota_mark_app_valid_cancel_rollback() -> c_int;
+    fn esp_ota_mark_app_invalid_rollback_and_reboot() -> c_int;
+    fn esp_restart() -> !;
+    fn esp_http_client_read(client: *mut c_void, data: *mut u8, len: c_int) -> c_int;
+    fn esp_http_client_close(client: *mut c_void) -> c_int;
+    fn esp_http_client_cleanup(client: *mut c_void) -> c_int;
+    fn mbedtls_sha256(data: *const u8, len: usize, out: *mut u8, sha224: c_int) -> c_int;
+    fn mbedtls_sha256_update(context: *mut c_void, data: *const u8, len: usize) -> c_int;
+    fn mbedtls_sha256_finish(context: *mut c_void, out: *mut u8) -> c_int;
+
 }
 
-impl OtaSnapshot {
-    pub fn report(&self) -> Option<JobReport> {
-        let state = match State::from_record(self.state)? {
-            State::Empty => return None,
-            State::Waiting => JobState::AwaitingImage,
-            State::Receiving => JobState::Receiving,
-            State::Staged => JobState::Staged,
-            State::Rebooting => JobState::Rebooting,
-            State::Succeeded => JobState::Succeeded,
-            State::Failed => JobState::Failed,
-            State::RolledBack => JobState::RolledBack,
+struct Published(UnsafeCell<Option<Record>>);
+// The SDK spinlock protects the short copy of the OTA record.
+unsafe impl Sync for Published {}
+static JOB: Published = Published(UnsafeCell::new(None));
+static PROGRESS: AtomicU32 = AtomicU32::new(0);
+static BOOT_CHECKED: AtomicBool = AtomicBool::new(false);
+
+fn current() -> Option<Record> {
+    unsafe {
+        ota_report_lock();
+        let record = *JOB.0.get();
+        ota_report_unlock();
+        record
+    }
+}
+
+fn publish(record: Option<Record>) {
+    unsafe {
+        ota_report_lock();
+        *JOB.0.get() = record;
+        ota_report_unlock();
+    }
+}
+
+fn slot(running: bool) -> Option<Slot> {
+    let mut info = MaybeUninit::uninit();
+    unsafe { ota_slot(running, info.as_mut_ptr()).then(|| info.assume_init()) }
+}
+
+fn image(partition: *const c_void) -> Option<Image> {
+    let mut info = MaybeUninit::uninit();
+    unsafe { ota_image(partition, info.as_mut_ptr()).then(|| info.assume_init()) }
+}
+
+impl Image {
+    fn matches(&self, manifest: ImageManifest) -> bool {
+        CStr::from_bytes_until_nul(&self.model)
+            .is_ok_and(|name| name.to_bytes() == MODEL.as_bytes())
+            && CStr::from_bytes_until_nul(&self.version).ok()
+                == CStr::from_bytes_until_nul(&manifest.version).ok()
+            && manifest.version.contains(&0)
+            && self.epoch == manifest.epoch
+    }
+}
+
+struct Writer {
+    job: Option<Record>,
+    // The SDK mutex must be released by the task that acquired it.
+    _task: PhantomData<*mut ()>,
+}
+
+impl Writer {
+    fn acquire(wait_ms: u32) -> Option<Self> {
+        unsafe { ota_lock(wait_ms) }.then(|| Self {
+            job: current(),
+            _task: PhantomData,
+        })
+    }
+
+    fn commit(&mut self, record: Record) -> bool {
+        let bytes = record.encode();
+        if !unsafe { ota_record_write(bytes.as_ptr(), bytes.len()) } {
+            return false;
+        }
+        self.job = Some(record);
+        publish(self.job);
+        true
+    }
+
+    fn transition(&mut self, state: State, reason: &str) -> bool {
+        self.job
+            .and_then(|record| record.transition(state, reason))
+            .is_some_and(|next| self.commit(next))
+    }
+
+    fn prepare(&mut self, id: &str, jws: &str, release: Option<&str>) -> Result<Record, c_int> {
+        let target = slot(false).ok_or(422)?;
+        let running = image(ptr::null()).ok_or(422)?;
+        let pem = unsafe { CStr::from_ptr(ota_release_pem()) };
+        let verified = manifest::verify(jws, pem, release).ok_or(422)?;
+        if verified.size > target.size || verified.epoch < running.epoch {
+            return Err(422);
+        }
+        let mut hash = [0; 32];
+        if unsafe { mbedtls_sha256(jws.as_ptr(), jws.len(), hash.as_mut_ptr(), 0) } != 0 {
+            return Err(422);
+        }
+        if let Some(record) = self.job {
+            if record.id() == id {
+                return (record.manifest_hash == hash).then_some(record).ok_or(409);
+            }
+            if !record.state.can_replace() {
+                return Err(409);
+            }
+        }
+        let record = Record::new(id, hash, verified, target.address).ok_or(422)?;
+        self.commit(record).then_some(record).ok_or(503)
+    }
+
+    fn for_job(&self, id: &str) -> Result<Record, c_int> {
+        self.job.filter(|record| record.id() == id).ok_or(404)
+    }
+
+    fn stage(
+        &mut self,
+        record: Record,
+        size: usize,
+        read: impl FnMut(&mut [u8]) -> c_int,
+    ) -> Result<Record, c_int> {
+        let target = slot(false)
+            .filter(|slot| slot.address == record.offset)
+            .ok_or(422)?;
+        if size != record.manifest.size as usize {
+            return Err(422);
+        }
+        let replay = match record.state {
+            State::Waiting => false,
+            State::Staged => true,
+            _ => return Err(409),
         };
-        let id = CStr::from_bytes_until_nul(&self.id).ok()?.to_str().ok()?;
-        if !uuid(id) {
+        let Some(_maintenance) = Maintenance::acquire(200) else {
+            return Err(409);
+        };
+        PROGRESS.store(0, Ordering::Relaxed);
+        if !replay && !self.transition(State::Receiving, "") {
+            return Err(503);
+        }
+
+        let verified = verify_stream(target, &record, replay, read).is_some();
+        let persisted = replay
+            || if verified {
+                self.transition(State::Staged, "")
+            } else {
+                self.transition(State::Waiting, "image_rejected")
+            };
+        diag_event(7, verified && persisted);
+        if !persisted {
+            return Err(503);
+        }
+        if !verified {
+            return Err(422);
+        }
+        self.job.ok_or(503)
+    }
+
+    fn activate(&mut self, record: Record) -> Result<Record, c_int> {
+        if matches!(record.state, State::Rebooting | State::Succeeded) {
+            return Ok(record);
+        }
+        let target = slot(false)
+            .filter(|slot| slot.address == record.offset && record.state == State::Staged)
+            .ok_or(409)?;
+        if !self.transition(State::Rebooting, "") {
+            return Err(503);
+        }
+        if unsafe { esp_ota_set_boot_partition(target.handle) } != 0 {
+            self.transition(State::Failed, "boot_selection");
+            return Err(422);
+        }
+        unsafe { ota_schedule_restart() };
+        self.job.ok_or(503)
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        unsafe { ota_unlock() };
+    }
+}
+
+struct FlashWriter(u32);
+
+impl FlashWriter {
+    fn begin(target: Slot, size: usize) -> Option<Self> {
+        let mut handle = 0;
+        (unsafe { esp_ota_begin(target.handle, size, &mut handle) } == 0).then(|| Self(handle))
+    }
+
+    fn finish(self) -> bool {
+        let handle = self.0;
+        mem::forget(self); // ESP-IDF consumes the handle even if validation fails.
+        unsafe { esp_ota_end(handle) == 0 }
+    }
+}
+
+impl Drop for FlashWriter {
+    fn drop(&mut self) {
+        unsafe { esp_ota_abort(self.0) };
+    }
+}
+
+struct Digest(*mut c_void);
+
+impl Digest {
+    fn new() -> Option<Self> {
+        let context = unsafe { ota_digest_new() };
+        (!context.is_null()).then(|| Self(context))
+    }
+}
+
+impl Drop for Digest {
+    fn drop(&mut self) {
+        unsafe { ota_digest_drop(self.0) };
+    }
+}
+
+fn verify_stream(
+    target: Slot,
+    record: &Record,
+    replay: bool,
+    mut read: impl FnMut(&mut [u8]) -> c_int,
+) -> Option<()> {
+    let size = record.manifest.size as usize;
+    let mut bytes = [0; 2048];
+    let mut done = 0;
+    let deadline = now().saturating_add(180_000_000);
+    let digest = Digest::new()?;
+    let writer = if replay {
+        None
+    } else {
+        Some(FlashWriter::begin(target, size)?)
+    };
+
+    while done < size {
+        if now() >= deadline {
             return None;
         }
-        let mut report = JobReport::new(id.into(), state);
-        report.kind = Some(JobKind::FirmwareUpdate);
-        let reason_len = self
-            .reason
-            .iter()
-            .position(|b| *b == 0)
-            .unwrap_or(self.reason.len());
-        report.reason = (reason_len != 0)
-            .then(|| String::from_utf8_lossy(&self.reason[..reason_len]).into_owned());
-        report.active_slot = Some(
-            unsafe { CStr::from_ptr(self.active_slot) }
-                .to_string_lossy()
-                .into_owned(),
-        );
-        report.progress_percent = match state {
-            JobState::Receiving => Some(self.progress),
-            JobState::Succeeded | JobState::Staged => Some(100),
-            _ => None,
-        };
-        if state == JobState::Succeeded {
-            report.applied_version = Some(
-                unsafe { CStr::from_ptr(self.app_version) }
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+        let pending = (size - done).min(bytes.len());
+        let count = usize::try_from(read(&mut bytes[..pending])).ok()?;
+        if count == 0 || count > pending || now() >= deadline {
+            return None;
         }
-        Some(report)
+        if writer
+            .as_ref()
+            .is_some_and(|writer| unsafe { esp_ota_write(writer.0, bytes.as_ptr(), count) } != 0)
+            || unsafe { mbedtls_sha256_update(digest.0, bytes.as_ptr(), count) } != 0
+        {
+            return None;
+        }
+        done += count;
+        PROGRESS.store((100 * done / size) as u32, Ordering::Relaxed);
     }
+
+    let mut hash = [0; 32];
+    if unsafe { mbedtls_sha256_finish(digest.0, hash.as_mut_ptr()) } != 0
+        || hash != record.manifest.sha
+        || writer.is_some_and(|writer| !writer.finish())
+    {
+        return None;
+    }
+    image(target.handle)?.matches(record.manifest).then_some(())
+}
+
+struct Download {
+    id: String,
+    url: CString,
+    auth: CString,
+    _activity: Activity<'static>,
+}
+
+pub fn download(
+    id: &str,
+    jws: &str,
+    release: &str,
+    token: &str,
+    port: u16,
+    host: &CStr,
+) -> Option<JobReport> {
+    if !BOOT_CHECKED.load(Ordering::Acquire)
+        || release.is_empty()
+        || release.len() > 128
+        || matches!(release, "." | "..")
+        || !release
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"._-".contains(&ch))
+        || !uuid(token)
+        || port == 0
+    {
+        return None;
+    }
+    let host = host.to_str().ok()?;
+    let url = CString::new(format!(
+        "https://{host}:{port}/device/v1/releases/{release}/image"
+    ))
+    .ok()?;
+    let auth = CString::new(format!("Bearer {token}")).ok()?;
+    let mut writer = Writer::acquire(0)?;
+    let activity = MAINTENANCE_ACTIVITY.acquire()?;
+    let record = writer.prepare(id, jws, Some(release)).ok()?;
+    if record.state == State::Waiting {
+        let download = Box::new(Download {
+            id: id.into(),
+            url,
+            auth,
+            _activity: activity,
+        });
+        let task = Box::into_raw(download);
+        if !unsafe { ota_spawn_download(task.cast()) } {
+            drop(unsafe { Box::from_raw(task) });
+            return None;
+        }
+    }
+    Some(job_report(record))
+}
+
+struct HttpDownload(*mut c_void);
+
+impl Drop for HttpDownload {
+    fn drop(&mut self) {
+        unsafe {
+            esp_http_client_close(self.0);
+            esp_http_client_cleanup(self.0);
+        }
+    }
+}
+
+fn download_image(download: &Download) -> Option<()> {
+    let mut writer = Writer::acquire(1000)?;
+    let record = writer
+        .for_job(&download.id)
+        .ok()
+        .filter(|record| record.state == State::Waiting)?;
+    let mut len = -1;
+    let result = (|| {
+        let client =
+            unsafe { ota_http_open(download.url.as_ptr(), download.auth.as_ptr(), &mut len) };
+        if client.is_null() {
+            return None;
+        }
+        let client = HttpDownload(client);
+        let size = usize::try_from(len).ok()?;
+        writer
+            .stage(record, size, |data| unsafe {
+                esp_http_client_read(client.0, data.as_mut_ptr(), data.len() as c_int)
+            })
+            .ok()
+    })();
+    if let Some(staged) = result {
+        writer.activate(staged).ok()?;
+        Some(())
+    } else {
+        writer.transition(State::Failed, "release_download");
+        None
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn ognivo_ota_download_task(data: *mut Download) {
+    let download = unsafe { Box::from_raw(data) };
+    download_image(&download);
+    drop(download);
+    unsafe { ota_finish_task() };
+}
+
+pub fn initialize() {
+    let record = if unsafe { ota_initialize_lock() } {
+        let mut bytes = [0; RECORD_SIZE];
+        if unsafe { ota_record_read(bytes.as_mut_ptr(), bytes.len()) } {
+            Record::decode(&bytes)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    publish(record);
+}
+
+pub fn boot_health(local_management_ready: bool) {
+    let record = current();
+    let pending = unsafe { ota_trial_pending() };
+    let metadata_matches = record.is_some_and(|record| {
+        slot(true).is_some_and(|slot| slot.address == record.offset)
+            && image(ptr::null()).is_some_and(|running| running.matches(record.manifest))
+    });
+    let ready = local_management_ready && unsafe { ota_services_ready() };
+    let state = record.map_or(State::Empty, |record| record.state);
+    let action = ota::on_boot(state, pending, metadata_matches, ready);
+    if action == BootAction::RejectTrial {
+        unsafe {
+            esp_ota_mark_app_invalid_rollback_and_reboot();
+            esp_restart();
+        }
+    }
+
+    let Some(mut writer) = Writer::acquire(0) else {
+        if pending {
+            unsafe { esp_restart() };
+        }
+        return;
+    };
+    match action {
+        BootAction::ConfirmTrial => {
+            if unsafe { esp_ota_mark_app_valid_cancel_rollback() } != 0 {
+                unsafe { esp_restart() };
+            }
+            writer.transition(State::Succeeded, "");
+        }
+        BootAction::RecordSuccess => {
+            writer.transition(State::Succeeded, "");
+        }
+        BootAction::RecordRollback => {
+            writer.transition(State::RolledBack, "previous_slot");
+        }
+        BootAction::RetryUpload => {
+            writer.transition(State::Waiting, "interrupted_upload");
+        }
+        _ => (),
+    }
+    drop(writer);
+    BOOT_CHECKED.store(true, Ordering::Release);
+}
+
+fn job_report(record: Record) -> JobReport {
+    let state = match record.state {
+        State::Empty | State::Failed => JobState::Failed,
+        State::Waiting => JobState::AwaitingImage,
+        State::Receiving => JobState::Receiving,
+        State::Staged => JobState::Staged,
+        State::Rebooting => JobState::Rebooting,
+        State::Succeeded => JobState::Succeeded,
+        State::RolledBack => JobState::RolledBack,
+    };
+    let mut report = JobReport::new(record.id().into(), state);
+    report.kind = Some(JobKind::FirmwareUpdate);
+    report.reason = (!record.reason().is_empty()).then(|| record.reason().into());
+    report.active_slot = slot(true).map(|slot| {
+        unsafe { CStr::from_ptr(slot.label) }
+            .to_string_lossy()
+            .into_owned()
+    });
+    report.progress_percent = match state {
+        JobState::Receiving => Some(PROGRESS.load(Ordering::Relaxed)),
+        JobState::Succeeded | JobState::Staged => Some(100),
+        _ => None,
+    };
+    if state == JobState::Succeeded {
+        report.applied_version = image(ptr::null()).and_then(|image| {
+            CStr::from_bytes_until_nul(&image.version)
+                .ok()
+                .map(|version| version.to_string_lossy().into_owned())
+        });
+    }
+    report
+}
+
+pub fn activation_pending() -> bool {
+    current().is_some_and(|record| record.state == State::Rebooting)
 }
 
 pub fn report() -> Option<JobReport> {
-    let mut snapshot = MaybeUninit::uninit();
-    unsafe {
-        if !ota_read_report(ptr::null(), snapshot.as_mut_ptr()) {
-            return None;
-        }
-        snapshot.assume_init().report()
-    }
+    current().map(job_report)
 }
 
 #[no_mangle]
-extern "C" fn ognivo_ota_report_json(snapshot: &OtaSnapshot) -> *mut c_void {
-    snapshot.report().map_or(ptr::null_mut(), |report| {
-        as_cjson(serde_json::to_vec(&report))
-    })
+unsafe extern "C" fn ota_lookup(id: *const c_char) -> *mut c_void {
+    current()
+        .filter(|record| {
+            id.is_null() || unsafe { CStr::from_ptr(id) }.to_bytes() == record.id().as_bytes()
+        })
+        .map_or(ptr::null_mut(), |record| {
+            as_cjson(serde_json::to_vec(&job_report(record)))
+        })
 }
 
-#[no_mangle]
-extern "C" fn ognivo_ota_boot(state: u32, pending: bool, matching: bool, ready: bool) -> u32 {
-    ota::on_boot(
-        State::from_record(state).unwrap_or(State::Empty),
-        pending,
-        matching,
-        ready,
-    ) as u32
+fn now() -> i64 {
+    unsafe { esp_timer_get_time() }
 }

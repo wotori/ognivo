@@ -17,6 +17,9 @@ mod telemetry;
 mod web_access;
 mod wss;
 
+static MAINTENANCE_ACTIVITY: gateway_core::maintenance::ActivityGate =
+    gateway_core::maintenance::ActivityGate::new();
+
 extern "C" {
     #[cfg(not(feature = "idf-std"))]
     fn board_hardware_start();
@@ -29,7 +32,6 @@ extern "C" {
     fn management_start();
     fn service_ap_start();
     fn relay_start();
-    fn ota_boot_health();
     #[cfg(not(feature = "idf-std"))]
     fn abort() -> !;
 }
@@ -63,11 +65,16 @@ pub unsafe fn start_services() {
         ports_init();
         // Настройки применяются до запуска опроса, который может занять UART.
         let management_ready = provisioned && settings_init();
-        ota_boot_health();
+        ota::initialize();
         ports_start();
         if management_ready {
             management_start();
             service_ap_start();
+        }
+        // A trial image is accepted after the local management listener
+        // starts successfully. The relay and update operations wait for it.
+        ota::boot_health(management_ready);
+        if management_ready {
             relay_start();
         } else {
             board_commissioning_unavailable();

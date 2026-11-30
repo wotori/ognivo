@@ -28,7 +28,7 @@ extern "C" {
 }
 
 #[no_mangle]
-extern "C" fn diag_event(code: c_int, success: bool) {
+pub extern "C" fn diag_event(code: c_int, success: bool) {
     let codes = [
         "boot",
         "ethernet.address",

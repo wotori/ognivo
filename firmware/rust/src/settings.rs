@@ -1,14 +1,24 @@
+use crate::{diagnostics::diag_event, ota, port_access::Maintenance, MAINTENANCE_ACTIVITY};
 use alloc::{string::ToString, vec};
 use core::{
-    ffi::{c_char, CStr},
+    cell::UnsafeCell,
+    ffi::{c_char, c_int, CStr},
     ptr, slice,
+    sync::atomic::{AtomicU32, Ordering},
 };
-use gateway_core::config::{endpoint, Config, Ethernet, Serial, Snapshot};
-use gateway_core::modbus_access::ModbusAccess;
+use gateway_core::{
+    config::{endpoint, Config, Ethernet, Serial, Snapshot},
+    maintenance::Activity,
+};
+use gateway_core::{
+    modbus_access::ModbusAccess,
+    settings_schedule::{Schedule, Tick},
+};
 use gateway_protocol::wss::report::ConfigReport;
 use serde_json::{json, Value};
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct Uart {
     baud: u32,
     data: u8,
@@ -17,6 +27,7 @@ struct Uart {
     enabled: u8,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Applied {
     uart: [Uart; 2],
     dhcp: u32,
@@ -32,11 +43,20 @@ struct Applied {
 extern "C" {
     fn settings_read(buf: *mut u8, cap: usize) -> i32;
     fn settings_store(buf: *const u8, len: usize) -> i32;
-    fn settings_confirm_ready() -> bool;
-    fn settings_queue(value: *const Applied, trial: i32);
+    fn settings_storage_init() -> bool;
+    fn settings_spawn_watch() -> bool;
+    fn settings_lock(wait_ms: u32) -> bool;
+    fn settings_unlock();
+    fn settings_snapshot_lock();
+    fn settings_snapshot_unlock();
+    fn settings_rollback_failed();
+    fn settings_net_dhcp(enabled: bool) -> bool;
+    fn settings_net_address(address: u32, mask: u32, gateway: u32) -> bool;
+    fn settings_net_dns(backup: bool, address: u32) -> bool;
+    fn esp_timer_get_time() -> i64;
+    fn port_configure(port: c_int, baud: u32, bits: u8, parity: u8, stop: u8) -> bool;
     fn settings_default_host() -> *const c_char;
     fn settings_default_port() -> u16;
-    fn settings_modbus_access(out: &mut ModbusAccess);
 }
 fn uart(p: &Serial) -> Uart {
     Uart {
@@ -55,8 +75,7 @@ fn uart(p: &Serial) -> Uart {
         },
     }
 }
-fn queue(s: &Snapshot) {
-    let c = s.effective();
+fn board_config(c: &Config, revision: u32) -> Applied {
     let mut out = Applied {
         uart: [uart(&c.ports.rs232), uart(&c.ports.rs485)],
         dhcp: 1,
@@ -66,7 +85,7 @@ fn queue(s: &Snapshot) {
         dns: [0; 2],
         hosts: [[0; 128]; 2],
         ports: [0; 2],
-        revision: s.revision,
+        revision,
         modbus: ModbusAccess::from_config(&c.ports.rs485).unwrap_or_default(),
     };
     if let Ethernet::Static {
@@ -90,7 +109,233 @@ fn queue(s: &Snapshot) {
             out.ports[i] = p;
         }
     }
-    unsafe { settings_queue(&out, s.pending.is_some() as i32) }
+    out
+}
+
+impl Default for Applied {
+    fn default() -> Self {
+        Self {
+            uart: Default::default(),
+            dhcp: 0,
+            address: 0,
+            mask: 0,
+            gateway: 0,
+            dns: [0; 2],
+            hosts: [[0; 128]; 2],
+            ports: [0; 2],
+            revision: 0,
+            modbus: ModbusAccess::default(),
+        }
+    }
+}
+
+struct Runtime {
+    schedule: Schedule<Applied>,
+    installed: Option<Applied>,
+    healthy: bool,
+    trial: Option<Activity<'static>>,
+    confirmed: Option<Applied>,
+    restored_expired: bool,
+}
+
+struct ActionState(UnsafeCell<Runtime>);
+// The action mutex protects scheduling and all program/apply operations.
+unsafe impl Sync for ActionState {}
+
+static ACTIONS: ActionState = ActionState(UnsafeCell::new(Runtime {
+    schedule: Schedule::new(),
+    installed: None,
+    healthy: false,
+    trial: None,
+    confirmed: None,
+    restored_expired: false,
+}));
+
+struct Published(UnsafeCell<Option<Applied>>);
+// The SDK spinlock protects short reads and copies of the published snapshot.
+unsafe impl Sync for Published {}
+
+static PUBLISHED: Published = Published(UnsafeCell::new(None));
+static EPOCH: AtomicU32 = AtomicU32::new(0);
+
+struct Access(core::marker::PhantomData<*mut ()>);
+
+impl Access {
+    fn take(wait_ms: u32) -> Option<Self> {
+        unsafe { settings_lock(wait_ms) }.then_some(Self(core::marker::PhantomData))
+    }
+
+    fn runtime(&mut self) -> &mut Runtime {
+        unsafe { &mut *ACTIONS.0.get() }
+    }
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        unsafe { settings_unlock() };
+    }
+}
+
+fn now() -> i64 {
+    unsafe { esp_timer_get_time() }
+}
+
+fn publish(value: Option<Applied>) {
+    unsafe {
+        settings_snapshot_lock();
+        *PUBLISHED.0.get() = value;
+        EPOCH.fetch_add(1, Ordering::Release);
+        settings_snapshot_unlock();
+    }
+}
+
+fn published() -> Option<Applied> {
+    unsafe {
+        settings_snapshot_lock();
+        let value = *PUBLISHED.0.get();
+        settings_snapshot_unlock();
+        value
+    }
+}
+
+fn program(value: Applied, previous: Option<Applied>) -> bool {
+    for (index, uart) in value.uart.iter().enumerate() {
+        if !unsafe {
+            port_configure(
+                index as c_int + 1,
+                uart.baud,
+                uart.data,
+                uart.parity,
+                uart.stop,
+            )
+        } {
+            return false;
+        }
+    }
+    if previous.is_some_and(|p| {
+        p.dhcp == value.dhcp
+            && p.address == value.address
+            && p.mask == value.mask
+            && p.gateway == value.gateway
+            && p.dns == value.dns
+    }) {
+        return true;
+    }
+    unsafe {
+        settings_net_dhcp(value.dhcp != 0)
+            && (value.dhcp != 0
+                || (settings_net_address(value.address, value.mask, value.gateway)
+                    && settings_net_dns(false, value.dns[0])
+                    && settings_net_dns(true, value.dns[1])))
+    }
+}
+
+impl Runtime {
+    fn queue(&mut self, snapshot: &Snapshot, now: i64) {
+        self.confirmed = Some(board_config(&snapshot.active, snapshot.revision));
+        self.restored_expired = false;
+        self.schedule.queue(
+            board_config(snapshot.effective(), snapshot.revision),
+            snapshot.pending.is_some(),
+            now,
+        );
+    }
+
+    fn apply(&mut self, target: Applied) -> bool {
+        let Some(_maintenance) = Maintenance::acquire(50) else {
+            return false;
+        };
+        let previous = self.installed.filter(|_| self.healthy);
+        if program(target, previous) {
+            self.installed = Some(target);
+            self.healthy = true;
+            self.schedule.applied();
+            if !self.schedule.is_trial() {
+                self.trial = None;
+            }
+            publish(Some(target));
+            diag_event(4, true);
+            return true;
+        }
+
+        // Driver updates can fail between the two UARTs or midway through a
+        // network change. Restore all parameters under the same port lease.
+        let restored = self.installed.is_some_and(|value| program(value, None));
+        if self.healthy != restored {
+            self.healthy = restored;
+            publish(self.installed.filter(|_| restored));
+        }
+        diag_event(4, false);
+        false
+    }
+}
+
+#[no_mangle]
+extern "C" fn settings_init() -> bool {
+    if !unsafe { settings_storage_init() } {
+        return false;
+    }
+    let Some(mut guard) = Access::take(1000) else {
+        return false;
+    };
+    let runtime = guard.runtime();
+    if execute(runtime, "boot", "", 0, &[], now()).is_err()
+        || !runtime
+            .schedule
+            .queued()
+            .is_some_and(|target| runtime.apply(target))
+    {
+        return false;
+    }
+    drop(guard);
+    unsafe { settings_spawn_watch() }
+}
+
+#[no_mangle]
+extern "C" fn settings_watch_tick() {
+    let Some(mut guard) = Access::take(50) else {
+        return;
+    };
+    let runtime = guard.runtime();
+    let time = now();
+    match runtime.schedule.tick(time) {
+        Tick::Apply(target) => {
+            runtime.apply(target);
+        }
+        Tick::ExpireTrial => {
+            if execute(runtime, "expire", "", 0, &[], time).is_err() {
+                unsafe { settings_rollback_failed() };
+                if !runtime.restored_expired {
+                    runtime.restored_expired =
+                        runtime.confirmed.is_some_and(|value| runtime.apply(value));
+                }
+            }
+        }
+        Tick::Idle => (),
+    }
+}
+
+#[no_mangle]
+extern "C" fn settings_snapshot(out: &mut Applied) {
+    *out = published().unwrap_or_default();
+}
+
+#[no_mangle]
+pub extern "C" fn settings_ready() -> bool {
+    published().is_some()
+}
+
+#[no_mangle]
+pub extern "C" fn settings_epoch() -> u32 {
+    EPOCH.load(Ordering::Acquire)
+}
+
+#[no_mangle]
+extern "C" fn settings_port_mode(port: c_int) -> u8 {
+    if !(1..=2).contains(&port) {
+        return 0;
+    }
+    published().map_or(0, |config| config.uart[port as usize - 1].enabled)
 }
 
 fn load() -> Result<Snapshot, &'static str> {
@@ -133,7 +378,14 @@ fn job(s: &Snapshot, id: &str) -> Result<Value, &'static str> {
     };
     Ok(json!({"job_id":id,"kind":"config","state":state,"config_revision":revision}))
 }
-fn execute(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, &'static str> {
+fn execute(
+    runtime: &mut Runtime,
+    op: &str,
+    id: &str,
+    base: u32,
+    data: &[u8],
+    time: i64,
+) -> Result<Value, &'static str> {
     let mut s = load()?;
     match op {
         "boot" => {
@@ -141,7 +393,7 @@ fn execute(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, &'static
                 s.recover();
                 store(&s)?;
             }
-            queue(&s);
+            runtime.queue(&s, time);
             Ok(Value::Null)
         }
         "config" => serde_json::to_value(ConfigReport {
@@ -165,8 +417,14 @@ fn execute(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, &'static
             let was_pending = s.pending.is_some();
             s.start(base, id, c)?;
             if !was_pending && s.pending.is_some() {
+                // Hold until confirmation or rollback has reached the board.
+                let trial = MAINTENANCE_ACTIVITY.acquire().ok_or("busy")?;
+                if ota::activation_pending() {
+                    return Err("busy");
+                }
                 store(&s)?;
-                queue(&s);
+                runtime.trial = Some(trial);
+                runtime.queue(&s, time);
             }
             job(&s, id)
         }
@@ -195,12 +453,12 @@ fn execute(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, &'static
             {
                 return job(&s, &target);
             }
-            if state == "succeeded" && !unsafe { settings_confirm_ready() } {
+            if state == "succeeded" && !(runtime.healthy && runtime.schedule.can_confirm(time)) {
                 return Err("candidate_unavailable");
             }
             s.finish(&target, state)?;
             store(&s)?;
-            queue(&s);
+            runtime.queue(&s, time);
             job(&s, &target)
         }
         _ => Err("not_found"),
@@ -208,7 +466,7 @@ fn execute(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, &'static
 }
 
 #[no_mangle]
-unsafe extern "C" fn ognivo_settings(
+unsafe extern "C" fn settings_action(
     op: *const c_char,
     id: *const c_char,
     base: u32,
@@ -217,13 +475,16 @@ unsafe extern "C" fn ognivo_settings(
     out: *mut u8,
     cap: usize,
 ) -> i32 {
+    let Some(mut guard) = Access::take(1000) else {
+        return 503;
+    };
     let s = |p| CStr::from_ptr(p).to_str().unwrap_or("");
     let data = if len == 0 {
         &[][..]
     } else {
         slice::from_raw_parts(body, len)
     };
-    let (status, reply) = match execute(s(op), s(id), base, data) {
+    let (status, reply) = match execute(guard.runtime(), s(op), s(id), base, data, now()) {
         Ok(v) => (200, v),
         Err(e) => {
             let code = match e {
@@ -247,7 +508,5 @@ unsafe extern "C" fn ognivo_settings(
 
 #[no_mangle]
 pub extern "C" fn settings_permit(unit: u8, function: u8, first: u16, last: u16) -> bool {
-    let mut policy = ModbusAccess::default();
-    unsafe { settings_modbus_access(&mut policy) };
-    policy.permits(unit, function, first, last)
+    published().is_some_and(|config| config.modbus.permits(unit, function, first, last))
 }

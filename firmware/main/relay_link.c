@@ -75,7 +75,7 @@ static void relay_task(void *args)
     if (!buf) {vTaskDelete(NULL);return;}
     for (;;) {
         esp_netif_ip_info_t ip;
-        if (!trusted_time() || esp_netif_get_ip_info(ethernet,&ip)!=ESP_OK || !ip.ip.addr) {vTaskDelay(pdMS_TO_TICKS(1000));continue;}
+        if (!settings_ready() || !trusted_time() || esp_netif_get_ip_info(ethernet,&ip)!=ESP_OK || !ip.ip.addr) {vTaskDelay(pdMS_TO_TICKS(1000));continue;}
         board_settings_t cfg=settings_current();
         unsigned selected=cfg.hosts[1][0]?next++%2:0;
         esp_transport_handle_t tls=esp_transport_ssl_init();

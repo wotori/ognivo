@@ -2,6 +2,7 @@
 extern crate alloc;
 pub mod command_journal;
 pub mod config;
+pub mod maintenance;
 pub mod modbus_access;
 
 pub use gateway_protocol::MODEL;
@@ -14,5 +15,6 @@ pub mod diagnostics;
 pub mod ota;
 pub mod serial;
 pub mod service;
+pub mod settings_schedule;
 pub mod telemetry;
 pub mod web_access;

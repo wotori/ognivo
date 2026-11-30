@@ -1,133 +1,98 @@
-#include "diagnostics.h"
 #include "settings.h"
 #include "identity.h"
-#include "ports.h"
 #include <stdlib.h>
-#include <string.h>
 #include "esp_log.h"
-#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
-extern int ognivo_settings(const char*,const char*,uint32_t,const void*,size_t,char*,size_t);
-static SemaphoreHandle_t actions;
-static portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
-static board_settings_t active,candidate;
-static bool queued,active_valid;
-static uint32_t epoch;
-static int64_t apply_at,expires;
-const char *settings_default_host(void){return unit.relay_host;}
-uint16_t settings_default_port(void){return (uint16_t)atoi(unit.relay_port);}
-int settings_read(uint8_t *buf,size_t cap)
-{
-    nvs_handle_t h;
-    esp_err_t err=nvs_open_from_partition("runtime","settings",NVS_READONLY,&h);
-    if (err==ESP_ERR_NVS_NOT_FOUND) return 0;
-    if (err!=ESP_OK) return -1;
-    size_t n=cap; err=nvs_get_blob(h,"snapshot",buf,&n);nvs_close(h);
-    if (err==ESP_ERR_NVS_NOT_FOUND) return 0;
-    return err==ESP_OK?(int)n:-1;
-}
-int settings_store(const uint8_t *buf,size_t len)
-{
-    nvs_handle_t h;
-    if (nvs_open_from_partition("runtime","settings",NVS_READWRITE,&h)!=ESP_OK) return -1;
-    bool ok=nvs_set_blob(h,"snapshot",buf,len)==ESP_OK && nvs_commit(h)==ESP_OK;
-    nvs_close(h);return ok?0:-1;
-}
-// Rust calls this while the actions mutex is held.
-void settings_queue(const board_settings_t *value,int trial)
-{
-    candidate=*value; queued=true; apply_at=esp_timer_get_time()+400000;
-    expires=trial?esp_timer_get_time()+90000000:0;
-}
-board_settings_t settings_current(void){
-    portENTER_CRITICAL(&mux);board_settings_t result=active;portEXIT_CRITICAL(&mux);return result;
-}
-uint8_t settings_port_mode(int port)
-{
-    return settings_current().uart[port - 1].enabled;
-}
-bool settings_ready(void){return __atomic_load_n(&active_valid,__ATOMIC_ACQUIRE);}
-uint32_t settings_epoch(void){return __atomic_load_n(&epoch,__ATOMIC_ACQUIRE);}
+extern void settings_watch_tick(void);
+extern void settings_snapshot(board_settings_t *out);
 
-static esp_err_t setup_network(const board_settings_t *s)
-{
-    esp_netif_dhcp_status_t dhcp;
-    esp_err_t err=esp_netif_dhcpc_get_status(ethernet,&dhcp);
-    if (err!=ESP_OK) return err;
-    if (s->dhcp) {
-        if (dhcp!=ESP_NETIF_DHCP_STARTED) return esp_netif_dhcpc_start(ethernet);
-        return ESP_OK;
-    }
-    if (dhcp!=ESP_NETIF_DHCP_STOPPED && (err=esp_netif_dhcpc_stop(ethernet))!=ESP_OK) return err;
-    esp_netif_ip_info_t info={.ip.addr=s->address,.netmask.addr=s->mask,.gw.addr=s->gateway};
-    if ((err=esp_netif_set_ip_info(ethernet,&info))!=ESP_OK) return err;
-    for(int i=0;i<2;i++){
-        esp_netif_dns_info_t dns={.ip.type=ESP_IPADDR_TYPE_V4,.ip.u_addr.ip4.addr=s->dns[i]};
-        if ((err=esp_netif_set_dns_info(ethernet,i?ESP_NETIF_DNS_BACKUP:ESP_NETIF_DNS_MAIN,&dns))!=ESP_OK) return err;
-    }
-    return ESP_OK;
-}
-static bool apply(void)
-{
-    if (!port_claim_maintenance(50)) return false;
-    const board_settings_t before=settings_current();
-    bool ok=true;
-    for(int i=0;i<2;i++){
-        const uart_setting_t *u=&candidate.uart[i];
-        if (!port_configure(i+1,u->baud,u->data,u->parity,u->stop)) ok=false;
-    }
-    if (ok && (!settings_ready() || before.dhcp!=candidate.dhcp || before.address!=candidate.address ||
-        before.mask!=candidate.mask || before.gateway!=candidate.gateway || memcmp(before.dns,candidate.dns,sizeof(before.dns))!=0))
-        ok=setup_network(&candidate)==ESP_OK;
-    if (ok) {
-        portENTER_CRITICAL(&mux);active=candidate;portEXIT_CRITICAL(&mux);
-        __atomic_store_n(&active_valid,true,__ATOMIC_RELEASE);__atomic_add_fetch(&epoch,1,__ATOMIC_RELEASE);
-        diag_event(DIAG_TRIAL,true);
-        queued=false;
-    }
-    port_release_maintenance();return ok;
-}
-// The Rust settings handler calls this while holding the actions mutex.
-bool settings_confirm_ready(void)
-{
-    return !queued && (!expires || esp_timer_get_time()<expires);
-}
-int settings_action(const char *op,const char *id,uint32_t base,const void *body,size_t n,char *out,size_t cap)
-{
-    if (!actions || xSemaphoreTake(actions,pdMS_TO_TICKS(1000))!=pdTRUE) return 503;
-    int status=ognivo_settings(op,id,base,body,n,out,cap);
-    xSemaphoreGive(actions);return status;
-}
+static SemaphoreHandle_t actions;
+static portMUX_TYPE snapshot = portMUX_INITIALIZER_UNLOCKED;
+
 static void watch(void *arg)
 {
     for (;;) {
-        if (xSemaphoreTake(actions,pdMS_TO_TICKS(50))==pdTRUE) {
-            const int64_t now=esp_timer_get_time();
-            if (expires && now>=expires) {
-                char reply[384];
-                if (ognivo_settings("expire","",0,NULL,0,reply,sizeof(reply))!=200) ESP_LOGE("config","rollback storage failure");
-            }
-            if (queued && now>=apply_at) apply();
-            xSemaphoreGive(actions);
-        }
+        settings_watch_tick();
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
-bool settings_init(void)
+
+bool settings_storage_init(void)
 {
-    if (nvs_flash_init_partition("runtime")!=ESP_OK) return false;
-    actions=xSemaphoreCreateMutex();
-    char result[128];
-    if (!actions || settings_action("boot","",0,NULL,0,result,sizeof(result))!=200 || !apply()) return false;
-    return xTaskCreate(watch,"cfg-watch",8192,NULL,4,NULL)==pdPASS;
+    if (nvs_flash_init_partition("runtime") != ESP_OK) return false;
+    actions = xSemaphoreCreateMutex();
+    return actions != NULL;
 }
 
-void settings_modbus_access(modbus_access_t *out) {
-    portENTER_CRITICAL(&mux);
-    *out = active.modbus;
-    portEXIT_CRITICAL(&mux);
+bool settings_spawn_watch(void)
+{
+    return xTaskCreate(watch, "cfg-watch", 8192, NULL, 4, NULL) == pdPASS;
+}
+
+bool settings_lock(uint32_t wait_ms)
+{
+    return actions && xSemaphoreTake(actions, pdMS_TO_TICKS(wait_ms)) == pdTRUE;
+}
+
+void settings_unlock(void) { xSemaphoreGive(actions); }
+void settings_snapshot_lock(void) { portENTER_CRITICAL(&snapshot); }
+void settings_snapshot_unlock(void) { portEXIT_CRITICAL(&snapshot); }
+void settings_rollback_failed(void) { ESP_LOGE("config", "rollback storage failure"); }
+
+const char *settings_default_host(void) { return unit.relay_host; }
+uint16_t settings_default_port(void) { return (uint16_t)atoi(unit.relay_port); }
+
+int settings_read(uint8_t *buf, size_t cap)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open_from_partition("runtime", "settings", NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return 0;
+    if (err != ESP_OK) return -1;
+    size_t size = cap;
+    err = nvs_get_blob(h, "snapshot", buf, &size);
+    nvs_close(h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return 0;
+    return err == ESP_OK && size != 0 ? (int)size : -1;
+}
+
+int settings_store(const uint8_t *buf, size_t len)
+{
+    nvs_handle_t h;
+    if (nvs_open_from_partition("runtime", "settings", NVS_READWRITE, &h) != ESP_OK) return -1;
+    const bool ok = nvs_set_blob(h, "snapshot", buf, len) == ESP_OK && nvs_commit(h) == ESP_OK;
+    nvs_close(h);
+    return ok ? 0 : -1;
+}
+
+board_settings_t settings_current(void)
+{
+    board_settings_t result;
+    settings_snapshot(&result);
+    return result;
+}
+
+bool settings_net_dhcp(bool enabled)
+{
+    esp_netif_dhcp_status_t status;
+    if (esp_netif_dhcpc_get_status(ethernet, &status) != ESP_OK) return false;
+    if (enabled) {
+        return status == ESP_NETIF_DHCP_STARTED || esp_netif_dhcpc_start(ethernet) == ESP_OK;
+    }
+    return status == ESP_NETIF_DHCP_STOPPED || esp_netif_dhcpc_stop(ethernet) == ESP_OK;
+}
+
+bool settings_net_address(uint32_t address, uint32_t mask, uint32_t gateway)
+{
+    const esp_netif_ip_info_t info = {.ip.addr = address, .netmask.addr = mask, .gw.addr = gateway};
+    return esp_netif_set_ip_info(ethernet, &info) == ESP_OK;
+}
+
+bool settings_net_dns(bool backup, uint32_t address)
+{
+    const esp_netif_dns_info_t dns = {.ip.type = ESP_IPADDR_TYPE_V4, .ip.u_addr.ip4.addr = address};
+    return esp_netif_set_dns_info(ethernet, backup ? ESP_NETIF_DNS_BACKUP : ESP_NETIF_DNS_MAIN, &dns) == ESP_OK;
 }

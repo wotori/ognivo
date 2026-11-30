@@ -10,6 +10,17 @@ extern "C" {
     ) -> bool;
 }
 
+pub fn verify(jws: &str, pem: &CStr, release: Option<&str>) -> Option<ImageManifest> {
+    manifest::verify(jws, release, |message, signature| unsafe {
+        verify_p256_signature(
+            pem.as_ptr(),
+            message.as_ptr(),
+            message.len(),
+            signature.as_ptr(),
+        )
+    })
+}
+
 #[no_mangle]
 unsafe extern "C" fn manifest_verify(
     jws: *const c_char,
@@ -30,9 +41,7 @@ unsafe extern "C" fn manifest_verify(
     } else {
         return false;
     };
-    let Some(value) = manifest::verify(jws, expected, |msg, sig| {
-        verify_p256_signature(pem, msg.as_ptr(), msg.len(), sig.as_ptr())
-    }) else {
+    let Some(value) = verify(jws, CStr::from_ptr(pem), expected) else {
         return false;
     };
     *out = value;

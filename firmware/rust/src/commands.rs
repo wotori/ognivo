@@ -1,8 +1,5 @@
 use alloc::{ffi::CString, format, vec};
-use core::{
-    ffi::{c_char, c_int, CStr},
-    mem::MaybeUninit,
-};
+use core::ffi::{c_char, c_int, CStr};
 use gateway_core::{
     command_journal::{self, Decision, Request, Reservation},
     config::Config,
@@ -16,7 +13,7 @@ use gateway_protocol::{
 };
 use serde_json::Value;
 
-use crate::{command_store::CommandStore, diagnostics, ota::OtaSnapshot};
+use crate::{command_store::CommandStore, diagnostics, ota};
 
 extern "C" {
     fn relay_command_time(now: &mut i64) -> bool;
@@ -29,15 +26,6 @@ extern "C" {
         out: *mut u8,
         cap: usize,
     ) -> c_int;
-    fn ota_download(
-        id: *const c_char,
-        manifest: *const c_char,
-        release: *const c_char,
-        token: *const c_char,
-        port: u16,
-        host: *const c_char,
-        out: *mut OtaSnapshot,
-    ) -> bool;
     fn mbedtls_sha256(data: *const u8, count: usize, digest: *mut u8, sha224: c_int) -> c_int;
 }
 
@@ -160,7 +148,7 @@ fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr) -> JobReport {
             manifest,
             token,
             port,
-        } => begin_update(id, manifest, release, token, port, host)
+        } => ota::download(id, manifest, release, token, port, host)
             .unwrap_or_else(|| rejected(id, JobState::Failed, "release_rejected")),
         RemoteCommand::Diagnostics => {
             let mut response = JobReport::new(id.into(), JobState::Succeeded);
@@ -168,35 +156,5 @@ fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr) -> JobReport {
             response
         }
         RemoteCommand::Reboot => rejected(id, JobState::Failed, "unsupported_command"),
-    }
-}
-
-fn begin_update(
-    id: &str,
-    manifest: &str,
-    release: &str,
-    token: &str,
-    port: u16,
-    host: &CStr,
-) -> Option<JobReport> {
-    let [Ok(id), Ok(manifest), Ok(release), Ok(token)] =
-        [id, manifest, release, token].map(CString::new)
-    else {
-        return None;
-    };
-    let mut snapshot = MaybeUninit::<OtaSnapshot>::uninit();
-    unsafe {
-        if !ota_download(
-            id.as_ptr(),
-            manifest.as_ptr(),
-            release.as_ptr(),
-            token.as_ptr(),
-            port,
-            host.as_ptr(),
-            snapshot.as_mut_ptr(),
-        ) {
-            return None;
-        }
-        snapshot.assume_init().report()
     }
 }

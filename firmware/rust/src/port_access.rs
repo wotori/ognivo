@@ -29,6 +29,20 @@ extern "C" fn port_release_maintenance() {
     PORT_ACCESS.release_maintenance(|port| unsafe { port_release(port.into()) });
 }
 
+pub struct Maintenance(core::marker::PhantomData<*mut ()>);
+
+impl Maintenance {
+    pub fn acquire(wait_ms: u32) -> Option<Self> {
+        port_claim_maintenance(wait_ms).then_some(Self(core::marker::PhantomData))
+    }
+}
+
+impl Drop for Maintenance {
+    fn drop(&mut self) {
+        port_release_maintenance();
+    }
+}
+
 use gateway_core::serial::{LineTiming, EXCHANGE_INTERBYTE_MS, RAW_LEASE_MS, RTU_FIRST_BYTE_MS};
 
 #[repr(C)]
