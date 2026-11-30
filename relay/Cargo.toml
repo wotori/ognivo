@@ -20,3 +20,4 @@ axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 jsonwebtoken = "9.3"
 rusqlite = { version = "0.37", features=["bundled"] }
 time = { version = "0.3", features = ["parsing","formatting"] }
+base64 = "0.22"

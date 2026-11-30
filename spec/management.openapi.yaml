@@ -381,6 +381,40 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/Job' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/ports/{port}/exchange:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+      - name: port
+        in: path
+        required: true
+        schema: { enum: [rs232, rs485] }
+    post:
+      tags: [Fleet]
+      operationId: exchangeWithMeter
+      summary: Выполнить одиночный обмен через текущую сессию устройства
+      description: >-
+        RS485 принимает Modbus TCP на чтение Unit ID 1 с правом gateway.meter.read.
+        RS232 принимает до 256 байт с правом gateway.serial.exchange и собирает ответ
+        до паузы. Запрос никогда автоматически не повторяется после потери сессии.
+      security: *fleetAccess
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: &exchangeData
+              type: object
+              additionalProperties: false
+              required: [data_b64]
+              properties:
+                data_b64: { type: string, contentEncoding: base64, maxLength: 348 }
+      responses:
+        '200':
+          description: Ответ прибора
+          content:
+            application/json:
+              schema: *exchangeData
+        default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     localSession: { type: apiKey, in: cookie, name: gateway_session }

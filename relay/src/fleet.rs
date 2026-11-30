@@ -30,12 +30,12 @@ pub struct Options {
     issuer_public_pem: String,
 }
 #[derive(Deserialize)]
-struct Claims {
+pub(crate) struct Claims {
     sub: String,
     organization: String,
     scope: String,
 }
-struct Denied(u16, &'static str);
+pub(crate) struct Denied(pub u16, pub &'static str);
 impl IntoResponse for Denied {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.0).unwrap();
@@ -54,6 +54,7 @@ impl From<rusqlite::Error> for Denied {
 }
 type Reply = Result<Response, Denied>;
 pub struct Fleet {
+    pub(crate) sessions: crate::Sessions,
     db: Mutex<Connection>,
     key: DecodingKey,
     validation: Validation,
@@ -93,7 +94,7 @@ impl Fleet {
         }
         Ok(c)
     }
-    fn authorize(&self, h: &HeaderMap, id: Uuid, scope: &str) -> Result<Claims, Denied> {
+    pub(crate) fn authorize(&self, h: &HeaderMap, id: Uuid, scope: &str) -> Result<Claims, Denied> {
         let c = self.claims(h, scope)?;
         if self
             .devices
@@ -396,6 +397,7 @@ pub async fn start(
     cert: &str,
     key: &str,
     units: &[Registration],
+    sessions: crate::Sessions,
 ) -> Result<Shared, Error> {
     let opts: Options = serde_json::from_slice(&fs::read(path)?)?;
     let db = Connection::open(&opts.database)?;
@@ -420,6 +422,7 @@ pub async fn start(
     validation.validate_nbf = true;
     validation.leeway = 5;
     let f = Arc::new(Fleet {
+        sessions,
         devices,
         db: Mutex::new(db),
         validation,
@@ -427,6 +430,10 @@ pub async fn start(
     });
     let routes = Router::new()
         .route("/api/v1/devices", get(list))
+        .route(
+            "/api/v1/devices/{id}/ports/{port}/exchange",
+            post(crate::meter::exchange),
+        )
         .route("/api/v1/devices/{id}", get(device))
         .route("/api/v1/devices/{id}/config", get(config).put(put_config))
         .route("/api/v1/devices/{id}/commands", post(command))

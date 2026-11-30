@@ -1,4 +1,5 @@
 mod fleet;
+mod meter;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -45,6 +46,7 @@ fn bench_org() -> String {
 struct Session {
     generation: Uuid,
     stop: watch::Sender<bool>,
+    work: tokio::sync::mpsc::Sender<meter::Operation>,
 }
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
 
@@ -187,12 +189,17 @@ async fn serve(
     let welcome = json!({"v":1,"type":"welcome","id":Uuid::new_v4(),"reply_to":request,"session_id":generation,"body":{
         "selected_version":1,"heartbeat_interval_s":20,"max_message_bytes":MAX,"max_data_chunk_bytes":4096,
         "max_open_channels":2,"desired_config_revision":revision}});
+    let (work, mut requests) = tokio::sync::mpsc::channel::<meter::Operation>(8);
+    let mut waiting: HashMap<Uuid, tokio::sync::oneshot::Sender<Value>> = HashMap::new();
     let (stop, mut stopped) = watch::channel(false);
-    if let Some(old) = sessions
-        .lock()
-        .unwrap()
-        .insert(id, Session { generation, stop })
-    {
+    if let Some(old) = sessions.lock().unwrap().insert(
+        id,
+        Session {
+            generation,
+            stop,
+            work,
+        },
+    ) {
         let _ = old.stop.send(true);
     }
     let result:Result<(),Error>=async{
@@ -203,6 +210,13 @@ async fn serve(
         loop{tokio::select!{biased;
             _=stopped.changed()=>break,
             _=tick.tick()=>{if last.elapsed()>=Duration::from_secs(60){return Err("heartbeat timeout".into());}},
+            Some(op)=requests.recv()=>{
+                waiting.retain(|_,tx|!tx.is_closed());
+                if op.response.is_closed()||waiting.len()>=8{continue;}
+                let m=json!({"v":1,"type":op.kind,"id":op.id,"session_id":generation,"body":op.body});
+                timeout(Duration::from_secs(3),ws.send(Message::text(m.to_string()))).await??;
+                waiting.insert(op.id,op.response);
+            }
             message=ws.next()=>{
                 match message.transpose()?{
                     None|Some(Message::Close(_))=>break,
@@ -225,6 +239,12 @@ async fn serve(
                                     if let Some(mut cmd)=f.next(id)?{cmd["session_id"]=json!(generation);messages.push(cmd);}
                                 }
                                 messages
+                            }
+                            Some("serial.opened"|"serial.result"|"serial.closed"|"error")=>{
+                                if let Some(k)=msg["reply_to"].as_str().and_then(|s|Uuid::parse_str(s).ok()){
+                                    if let Some(tx)=waiting.remove(&k){let _=tx.send(msg.clone());}
+                                }
+                                vec![]
                             }
                             Some("job.result")=>{if let Some(f)=&fleet{f.result(id,&msg)?;}vec![]},
                             _=>return Err("unsupported operation".into()),
@@ -263,7 +283,7 @@ async fn main() -> Result<(), Error> {
     let sessions = Sessions::default();
     let tls = tls(cert, key, ca)?;
     let fleet = match env::var("OGNIVO_FLEET_CONFIG") {
-        Ok(path) => Some(fleet::start(&path, cert, key, &units).await?),
+        Ok(path) => Some(fleet::start(&path, cert, key, &units, sessions.clone()).await?),
         Err(_) => None,
     };
     let listener = TcpListener::bind(listen).await?;

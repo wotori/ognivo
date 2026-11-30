@@ -1,3 +1,4 @@
+#include "channels.h"
 #include "commands.h"
 #include "diagnostics.h"
 #include "identity.h"
@@ -108,31 +109,41 @@ static bool session(esp_transport_handle_t ws,char *buf)
     __atomic_store_n(&relay_online,true,__ATOMIC_RELEASE);
     diag_event(DIAG_RELAY_UP,true);
         ESP_LOGI("relay","authenticated session established");
-    for (;;) {
-        uuid_v4(request); msg=envelope("heartbeat",request,sid); b=cJSON_AddObjectToObject(msg,"body");
-        cJSON_AddStringToObject(b,"boot_id",boot_id); cJSON_AddNumberToObject(b,"uptime_ms",esp_timer_get_time()/1000);
-        cJSON_AddItemToObject(b,"status",device_status());cJSON_AddItemToObject(b,"config",device_config());
-        ok=send_message(ws,msg); cJSON_Delete(msg); if (!ok) break;
-        msg=receive(ws,buf,esp_timer_get_time()+heartbeat*1000000LL);
-        ok=number(msg,"v")==1 && !strcmp(str_field(msg,"type"),"status") && !strcmp(str_field(msg,"session_id"),sid)
-            && !strcmp(str_field(msg,"reply_to"),request);
-        cJSON_Delete(msg); if (!ok) break;
-        int64_t until=esp_timer_get_time()+heartbeat*1000000LL;
-        while(ok && esp_timer_get_time()<until && config_epoch==settings_epoch()){
-            int ready=esp_transport_poll_read(ws,200);
-            if(ready<0){ok=false;break;}
-            if(!ready)continue;
-            cJSON *command=receive(ws,buf,esp_timer_get_time()+3000000);
-            if(number(command,"v")!=1 || strcmp(str_field(command,"session_id"),sid)||!valid_uuid(str_field(command,"id"))){
-                cJSON_Delete(command);ok=false;break;
+    int64_t next=0,last_ack=esp_timer_get_time();
+    char heartbeat_requests[3][37]={0};unsigned count=0;
+    while(ok && config_epoch==settings_epoch()){
+        int64_t now=esp_timer_get_time();channels_expire(false);
+        if(now-last_ack>(int64_t)heartbeat*3000000)break;
+        if(now>=next){
+            char *current=heartbeat_requests[count++%3];uuid_v4(current);
+            msg=envelope("heartbeat",current,sid);b=cJSON_AddObjectToObject(msg,"body");
+            cJSON_AddStringToObject(b,"boot_id",boot_id);cJSON_AddNumberToObject(b,"uptime_ms",now/1000);
+            cJSON_AddItemToObject(b,"status",device_status());cJSON_AddItemToObject(b,"config",device_config());
+            ok=send_message(ws,msg);cJSON_Delete(msg);if(!ok)break;
+            next=now+(int64_t)heartbeat*1000000;
+        }
+        int ready=esp_transport_poll_read(ws,100);if(ready<0)break;if(!ready)continue;
+        cJSON *command=receive(ws,buf,now+3000000);
+        if(number(command,"v")!=1 || strcmp(str_field(command,"session_id"),sid)||!valid_uuid(str_field(command,"id"))){
+            cJSON_Delete(command);break;
+        }
+        const char *kind=str_field(command,"type");
+        if(!strcmp(kind,"status")){
+            const char *reply_to=str_field(command,"reply_to");
+            for(int i=0;i<3;i++)if(heartbeat_requests[i][0]&&!strcmp(heartbeat_requests[i],reply_to)){
+                last_ack=esp_timer_get_time();heartbeat_requests[i][0]=0;break;
             }
-            char reply_id[37];uuid_v4(reply_id);cJSON *reply=envelope("job.result",reply_id,sid);
-            cJSON_AddStringToObject(reply,"reply_to",str_field(command,"id"));
-            cJSON_AddItemToObject(reply,"body",run_remote_job(command));cJSON_Delete(command);
+        }else{
+            const char *response_type="job.result";cJSON *body;
+            if(!strncmp(kind,"serial.",7))body=channel_command(command,&response_type);
+            else body=run_remote_job(command);
+            char rid[37];uuid_v4(rid);cJSON *reply=envelope(response_type,rid,sid);
+            cJSON_AddStringToObject(reply,"reply_to",str_field(command,"id"));cJSON_AddItemToObject(reply,"body",body);
             ok=send_message(ws,reply);cJSON_Delete(reply);
         }
-        if (!ok || config_epoch!=settings_epoch()) break;
+        cJSON_Delete(command);
     }
+    channels_expire(true);
     diag_event(DIAG_RELAY_DOWN,false);
         __atomic_store_n(&relay_online,false,__ATOMIC_RELEASE);
     return true;

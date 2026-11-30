@@ -63,3 +63,20 @@ unsafe extern "C" fn ognivo_modbus(data: *const u8, size: usize, out: *mut u8) -
     };
     response.map_or(-1, |x| x as i32)
 }
+
+#[no_mangle]
+unsafe extern "C" fn ognivo_allowed_read(data: *const u8, size: usize) -> bool {
+    if size != 8 {
+        return false;
+    }
+    let bytes = core::slice::from_raw_parts(data, size);
+    bytes[0] == 1
+        && Read::checked(
+            bytes[0],
+            bytes[1],
+            u16::from_be_bytes([bytes[2], bytes[3]]),
+            u16::from_be_bytes([bytes[4], bytes[5]]),
+        )
+        .is_ok()
+        && modbus::crc16(&bytes[..6]).to_le_bytes() == bytes[6..]
+}

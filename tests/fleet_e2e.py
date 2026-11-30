@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa,padding
 from websockets.asyncio.client import connect
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 from bench_identity import build
+from meteor_exchange import crc16,exchange_rtu
 
 
 def segment(data):
@@ -84,6 +85,19 @@ async def exercise(tmp):
                 if http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation":break
                 await asyncio.sleep(.025)
             assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"
+            wire=bytes.fromhex("01040000000271cb")
+            payload=bytes.fromhex("01040400ed0218")
+            expected=payload+crc16(payload)
+            future=asyncio.create_task(asyncio.to_thread(exchange_rtu,url.removesuffix("/api/v1/devices"),device,wire,jwt(issuer,"bench","gateway.meter.read"),context))
+            for kind,answer in [("serial.open","serial.opened"),("serial.exchange","serial.result"),("serial.close","serial.closed")]:
+                message=json.loads(await asyncio.wait_for(ws.recv(),5))
+                assert message["type"]==kind and message["session_id"]==sid
+                result={"channel_id":message["body"]["channel_id"]}
+                if kind=="serial.exchange":
+                    assert base64.b64decode(message["body"]["data_b64"])==wire
+                    result.update(status="ok",data_b64=base64.b64encode(expected).decode())
+                await ws.send(json.dumps(env(answer,result)|{"reply_to":message["id"],"session_id":sid}))
+            assert await future==expected
         p.terminate();p.wait(4);p,url,wsurl=start()
         assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"
         assert http("GET",path)[1]["desired_revision"]==1
