@@ -1,5 +1,6 @@
 #![no_std]
 extern crate alloc;
+pub mod command_journal;
 pub mod config;
 pub mod modbus_access;
 

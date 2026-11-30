@@ -1,6 +1,6 @@
 set(ognivo_main "${CMAKE_CURRENT_LIST_DIR}")
 set(ognivo_adapters board.c ports.c identity.c settings.c channels.c
-    spool.c relay_link.c web_api.c ota.c signature.c service_ap.c)
+    spool.c relay_link.c command_store.c web_api.c ota.c signature.c service_ap.c)
 list(TRANSFORM ognivo_adapters PREPEND "${ognivo_main}/")
 set(ognivo_web "${ognivo_main}/../../web")
 

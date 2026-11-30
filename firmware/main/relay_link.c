@@ -103,10 +103,10 @@ static bool session(esp_transport_handle_t ws,char *buf,const char *relay_host)
     cJSON_AddStringToObject(b,"boot_id",boot_id); cJSON_AddStringToObject(b,"uplink","ethernet");
     uint32_t config_epoch=settings_epoch();
     cJSON_AddNumberToObject(b,"config_revision",settings_current().revision);
-    const int v[]={1}; const char *ports[]={"rs232","rs485"}; const char *caps[]={"status","web_config","signed_ota","remote_config","raw","exchange","modbus_gateway","telemetry"};
+    const int v[]={1}; const char *ports[]={"rs232","rs485"}; const char *caps[]={"status","web_config","signed_ota","remote_config","raw","exchange","modbus_gateway","telemetry","durable_jobs"};
     cJSON_AddItemToObject(b,"supported_versions",cJSON_CreateIntArray(v,1));
     cJSON_AddItemToObject(b,"ports",cJSON_CreateStringArray(ports,2));
-    cJSON_AddItemToObject(b,"capabilities",cJSON_CreateStringArray(caps,8));
+    cJSON_AddItemToObject(b,"capabilities",cJSON_CreateStringArray(caps,sizeof(caps)/sizeof(caps[0])));
     bool ok=send_message(ws,msg,FRAME_LIMIT); cJSON_Delete(msg);
     if (!ok) return false;
     size_t received=receive(ws,buf,FRAME_LIMIT,esp_timer_get_time()+5000000);

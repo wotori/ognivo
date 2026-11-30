@@ -3,6 +3,7 @@ extern crate alloc;
 #[cfg(not(feature = "idf-std"))]
 mod allocator;
 mod channels;
+mod command_store;
 mod commands;
 mod diagnostics;
 mod manifest;

@@ -213,14 +213,23 @@ impl Fleet {
         tx.commit()?;
         Ok(())
     }
-    pub fn next(&self, id: Uuid) -> Result<Option<Value>, Error> {
+    pub fn resume_unanswered(&self, id: Uuid) -> Result<(), Error> {
+        self.db.lock().unwrap().execute(
+            "UPDATE jobs SET state='queued' WHERE device=? AND durable_dispatch=1
+             AND result IS NULL AND expires>? AND state IN ('applying','unknown_outcome')",
+            params![id.to_string(), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn next(&self, id: Uuid, durable: bool) -> Result<Option<Value>, Error> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         tx.execute(
             "UPDATE jobs SET state='expired' WHERE device=? AND state='queued' AND expires<=?",
             params![id.to_string(), now()],
         )?;
-        let row:Option<(String,String,String)>=tx.query_row("SELECT id,wire,request FROM jobs WHERE device=? AND state='queued' AND coalesce(unixepoch(json_extract(request,'$.not_before')),0)<=unixepoch() ORDER BY rowid LIMIT 1",[id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let row:Option<(String,String,String)>=tx.query_row("SELECT id,wire,request FROM jobs WHERE device=? AND state='queued' AND (durable_dispatch=0 OR ?) AND coalesce(unixepoch(json_extract(request,'$.not_before')),0)<=unixepoch() ORDER BY rowid LIMIT 1",params![id.to_string(),durable],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let Some((key, wire, raw)) = row else {
             tx.commit()?;
             return Ok(None);
@@ -228,8 +237,8 @@ impl Fleet {
         let mut body: Value = serde_json::from_str(&raw)?;
         body["job_id"] = json!(key);
         tx.execute(
-            "UPDATE jobs SET state='applying' WHERE device=? AND id=?",
-            params![id.to_string(), key],
+            "UPDATE jobs SET state='applying',durable_dispatch=? WHERE device=? AND id=?",
+            params![durable, id.to_string(), key],
         )?;
         tx.commit()?;
         Ok(Some(json!({"v":1,"type":wire,"id":key,"body":body})))
@@ -533,9 +542,20 @@ pub async fn start(
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
        CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,status TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,desired TEXT,report TEXT);
        CREATE TABLE IF NOT EXISTS measurements(device TEXT,record TEXT,payload TEXT NOT NULL,PRIMARY KEY(device,record));
-       CREATE TABLE IF NOT EXISTS jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,result TEXT,PRIMARY KEY(device,id));
+       CREATE TABLE IF NOT EXISTS jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,result TEXT,durable_dispatch INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(device,id));
        UPDATE devices SET status=json_set(status,'$.link','offline');
        UPDATE jobs SET state='unknown_outcome' WHERE state='applying';")?;
+    let has_durable_dispatch: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='durable_dispatch')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_durable_dispatch {
+        db.execute(
+            "ALTER TABLE jobs ADD COLUMN durable_dispatch INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     let mut devices = HashMap::new();
     for u in units {
         devices.insert(u.device_id, (u.organization.clone(), u.serial.clone()));

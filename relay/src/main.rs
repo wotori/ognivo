@@ -153,6 +153,11 @@ async fn serve(
     };
     let (request, info) = validate_hello(&text, id, serial)?;
     let revision = info.config_revision;
+    let durable_jobs = info
+        .capabilities
+        .iter()
+        .any(|cap| cap == wss::CAP_DURABLE_JOBS);
+    let mut resume_jobs = durable_jobs;
     let generation = Uuid::new_v4();
     let negotiated = wss::Welcome {
         selected_version: wss::VERSION,
@@ -216,7 +221,11 @@ async fn serve(
                                         if status["device_id"]!=id.to_string() || status["serial"]!=*serial {return Err("status identity mismatch".into());}
                                         f.observe(id,status,msg["body"].get("config"))?;
                                     }
-                                    if let Some(mut cmd)=f.next(id)?{cmd["session_id"]=json!(generation);messages.push(cmd);}
+                                    if resume_jobs {
+                                        f.resume_unanswered(id)?;
+                                        resume_jobs = false;
+                                    }
+                                    if let Some(mut cmd)=f.next(id,durable_jobs)?{cmd["session_id"]=json!(generation);messages.push(cmd);}
                                 }
                                 messages
                             }

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import ssl
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -113,6 +114,11 @@ async def exercise(tmp):
     image=Path(__file__).resolve().parents[1]/"dist"/f"ognivo-puls-g1-{version}-app.bin"
     release_id=f"ognivo-puls-g1-{version}";manifest=tmp/"release.jws"
     manifest.write_bytes(sign(image.read_bytes(),version,serialization.load_pem_private_key((d/"release.key").read_bytes(),password=None)))
+    # Start from the deployed jobs schema to exercise its additive migration.
+    with sqlite3.connect(tmp / "fleet.db") as db:
+        db.execute("""CREATE TABLE jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,
+            kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,
+            result TEXT,PRIMARY KEY(device,id))""")
     options=tmp/"fleet.json";options.write_text(json.dumps({"database":str(tmp/"fleet.db"),"listen":"127.0.0.1:0",
        "issuer":"bench","audience":"fleet","issuer_public_pem":str(public),"releases":{release_id:{"image":str(image),"manifest":str(manifest)}}}))
     cmd=[sys.argv[1],"127.0.0.1:0",d/"relay.pem",d/"relay.key",d/"ca.pem",d/"registry.json"]
@@ -181,7 +187,6 @@ async def exercise(tmp):
                 packet=env("telemetry.batch",{"records":[record]})|{"session_id":sid}
                 await ws.send(json.dumps(packet));ack=json.loads(await ws.recv())
                 assert ack["type"]=="telemetry.ack" and ack["reply_to"]==packet["id"] and ack["body"]["record_ids"]==[record["record_id"]]
-            import sqlite3
             with sqlite3.connect(tmp/"fleet.db") as db:assert db.execute("SELECT COUNT(*) FROM measurements").fetchone()[0]==1
             update=str(uuid.uuid4());up={"Idempotency-Key":update}
             update_body={"release_id":release_id,"expires_at":body["expires_at"]}
@@ -205,12 +210,68 @@ async def exercise(tmp):
             assert http("GET","/"+device+"/jobs/"+update)[1]["state"]=="succeeded"
 
 
+            legacy_job = str(uuid.uuid4())
+            diagnose = {"kind": "diagnostics.collect", "expires_at": body["expires_at"]}
+            assert http("POST", f"/{device}/commands", diagnose,
+                        extra={"Idempotency-Key": legacy_job})[0] == 202
+            await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
+            assert json.loads(await ws.recv())["type"] == "status"
+            assert json.loads(await ws.recv())["id"] == legacy_job
+
+        async def ready(ws, durable):
+            capabilities = ["remote_config", "durable_jobs"] if durable else ["remote_config"]
+            handshake = hello | {"id": str(uuid.uuid4()),
+                                 "body": hello["body"] | {"capabilities": capabilities}}
+            await ws.send(json.dumps(handshake))
+            session = json.loads(await ws.recv())["session_id"]
+            await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": session}))
+            assert json.loads(await ws.recv())["type"] == "status"
+            return session
+
+        async def expect_idle(ws):
+            try:
+                note = await asyncio.wait_for(ws.recv(), .2)
+            except asyncio.TimeoutError:
+                return
+            raise AssertionError(f"Unexpected replay: {note}")
+
         p.terminate();p.wait(4);p,url,wsurl=start()
         assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"
         assert http("GET",path)[1]["desired_revision"]==1
+        assert http("GET", f"/{device}/jobs/{legacy_job}")[1]["state"] == "unknown_outcome"
+
+        durable_job = str(uuid.uuid4())
+        assert http("POST", f"/{device}/commands", diagnose,
+                    extra={"Idempotency-Key": durable_job})[0] == 202
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
+            await ready(ws, True)
+            original = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            assert original["id"] == durable_job
+
+        p.terminate();p.wait(4);p,url,wsurl=start()
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
+            await ready(ws, False)
+            await expect_idle(ws)
+
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
+            sid = await ready(ws, True)
+            retry = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            assert retry == original | {"session_id": sid}
+            result = env("job.result", {"job_id": durable_job, "state": "unknown_outcome",
+                                        "reason": "interrupted_command"})
+            await ws.send(json.dumps(result | {"session_id": sid, "reply_to": durable_job}))
+            for _ in range(20):
+                if http("GET", f"/{device}/jobs/{durable_job}")[1].get("reason") == "interrupted_command":
+                    break
+                await asyncio.sleep(.025)
+            assert http("GET", f"/{device}/jobs/{durable_job}")[1].get("reason") == "interrupted_command"
+
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
+            await ready(ws, True)
+            await expect_idle(ws)
     finally:
         p.terminate();p.wait(4)
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as d:asyncio.run(exercise(Path(d)))
-    print("Fleet HTTPS/WSS, JWT, tenant permissions, raw stream, revision, idempotency, delivery and restart passed")
+    print("Fleet HTTPS/WSS, JWT, tenant permissions, raw stream, revision, idempotency, delivery and durable replay passed")

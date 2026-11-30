@@ -1,13 +1,16 @@
 use alloc::{ffi::CString, string::ToString, vec};
 use core::{
-    ffi::{c_char, c_int, c_void},
+    ffi::{c_char, c_int, c_void, CStr},
     ptr, slice,
 };
+use gateway_core::command_journal::{self, Decision, Request, Reservation};
 use gateway_protocol::{
     deadline,
     wss::{Frame, RemoteCommand, MAX_MESSAGE_BYTES},
 };
 use serde_json::{json, Value};
+
+use crate::command_store::CommandStore;
 
 extern "C" {
     fn relay_command_time(now: &mut i64) -> bool;
@@ -32,6 +35,9 @@ extern "C" {
     fn cJSON_Parse(json: *const c_char) -> *mut c_void;
     fn cJSON_AddItemToObject(object: *mut c_void, name: *const c_char, item: *mut c_void) -> c_int;
     fn cJSON_Delete(item: *mut c_void);
+    fn cJSON_PrintUnformatted(item: *const c_void) -> *mut c_char;
+    fn cJSON_free(item: *mut c_void);
+    fn mbedtls_sha256(data: *const u8, count: usize, digest: *mut u8, sha224: c_int) -> c_int;
 }
 
 fn cjson(value: Value) -> *mut c_void {
@@ -93,14 +99,74 @@ unsafe extern "C" fn run_remote_job(
         return rejected(id, "failed", "invalid_job");
     };
     let mut now = 0;
-    let live = deadline::parse(job.expires_at).is_some_and(
-        |expiry| unsafe { relay_command_time(&mut now) } && deadline::is_live(expiry, now),
-    );
-    if !live {
+    let Some(expires) = deadline::parse(job.expires_at).filter(|&expiry| {
+        (unsafe { relay_command_time(&mut now) }) && deadline::is_live(expiry, now)
+    }) else {
         return rejected(id, "expired", "deadline");
+    };
+    let Some(request) = journal_request(&frame, expires) else {
+        return rejected(id, "failed", "invalid_job");
+    };
+    // The relay task serializes calls to this function. Commit the reservation
+    // before a command can change configuration or start an update.
+    let Ok(mut store) = CommandStore::open() else {
+        return rejected(id, "failed", "command_storage");
+    };
+    match command_journal::reserve(&mut store, request, now) {
+        Ok(Decision::Execute(reservation)) => {
+            let response = execute(id, job.command, host);
+            if persist_result(reservation, &mut store, response) {
+                response
+            } else {
+                unsafe { cJSON_Delete(response) };
+                rejected(id, "unknown_outcome", "result_storage")
+            }
+        }
+        Ok(Decision::Replay(result)) => {
+            let replayed = CString::new(result).map_or(ptr::null_mut(), |json| unsafe {
+                cJSON_Parse(json.as_ptr())
+            });
+            if replayed.is_null() {
+                rejected(id, "unknown_outcome", "result_storage")
+            } else {
+                replayed
+            }
+        }
+        Ok(Decision::Interrupted) => rejected(id, "unknown_outcome", "interrupted_command"),
+        Ok(Decision::Conflict) => rejected(id, "failed", "conflict"),
+        Ok(Decision::Busy) => rejected(id, "failed", "busy"),
+        Ok(Decision::Expired) => rejected(id, "expired", "deadline"),
+        Err(_) => rejected(id, "failed", "command_storage"),
     }
+}
 
-    match job.command {
+fn journal_request(frame: &Frame<'_>, expires: i64) -> Option<Request> {
+    let mut body: Value = serde_json::from_str(frame.body.get()).ok()?;
+    body.sort_all_objects();
+    let encoded = serde_json::to_vec(&(frame.kind, body)).ok()?;
+    let mut fingerprint = [0; 32];
+    if unsafe { mbedtls_sha256(encoded.as_ptr(), encoded.len(), fingerprint.as_mut_ptr(), 0) } != 0
+    {
+        return None;
+    }
+    Request::new(frame.id, fingerprint, expires)
+}
+
+fn persist_result(reservation: Reservation, store: &mut CommandStore, result: *mut c_void) -> bool {
+    if result.is_null() {
+        return false;
+    }
+    let json = unsafe { cJSON_PrintUnformatted(result) };
+    if json.is_null() {
+        return false;
+    }
+    let persisted = reservation.finish(store, unsafe { CStr::from_ptr(json) }.to_bytes());
+    unsafe { cJSON_free(json.cast()) };
+    persisted.is_ok()
+}
+
+fn execute(id: &str, command: RemoteCommand<'_>, host: *const c_char) -> *mut c_void {
+    match command {
         RemoteCommand::Apply {
             revision,
             config: value,
