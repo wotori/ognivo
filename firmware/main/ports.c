@@ -1,12 +1,15 @@
 #include "ports.h"
 #include "identity.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lwip/netdb.h"
 #include "lwip/sockets.h"
 #include "nvs.h"
 
@@ -150,14 +153,101 @@ void board_sample(int status, int16_t t, uint16_t rh)
     else ESP_LOGD("sht30", "no valid sample");
 }
 
+static bool wired_address(struct in_addr *address)
+{
+    esp_netif_ip_info_t ip;
+    if (!ethernet || esp_netif_get_ip_info(ethernet, &ip) != ESP_OK || !ip.ip.addr) return false;
+    address->s_addr = ip.ip.addr;
+    return true;
+}
+
+static int listen_on(const struct sockaddr_in *addr)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int reuse = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (bind(fd, (const struct sockaddr *)addr, sizeof(*addr)) == 0 && listen(fd, 1) == 0) return fd;
+    close(fd);
+    return -1;
+}
+
 int ports_tcp_listen(uint16_t port)
 {
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port)};
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(fd, 1) == 0) return fd;
-    close(fd);
-    return -1;
+    return listen_on(&addr);
+}
+
+int ports_tcp_listen_wired(uint16_t port)
+{
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port)};
+    return wired_address(&addr.sin_addr) ? listen_on(&addr) : -1;
+}
+
+static int wait_socket(int fd, bool write, uint32_t ms)
+{
+    // lwIP may offset socket descriptors (and its FD macros account for that).
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(fd, &fds);
+    struct timeval timeout = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
+    return select(fd + 1, write ? NULL : &fds, write ? &fds : NULL, NULL, &timeout);
+}
+
+int ports_tcp_poll(int fd, uint32_t ms) { return wait_socket(fd, false, ms); }
+
+static bool send_timeout(int fd)
+{
+    struct timeval timeout = {.tv_sec = 2};
+    return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
+}
+
+static bool data_keepalive(int fd)
+{
+    int enabled = 1, idle = 15, interval = 5, count = 3;
+    return setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count)) == 0;
+}
+
+static bool start_tcp(int fd, const struct sockaddr *peer, socklen_t len)
+{
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) return false;
+    if (connect(fd, peer, len) != 0) {
+        int pending = 0;
+        socklen_t size = sizeof(pending);
+        if (errno != EINPROGRESS || wait_socket(fd, true, 2000) <= 0 ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &pending, &size) != 0 || pending != 0) return false;
+    }
+    return fcntl(fd, F_SETFL, 0) == 0 && send_timeout(fd) && data_keepalive(fd);
+}
+
+int ports_tcp_connect(const char *host, uint16_t port)
+{
+    struct sockaddr_in local = {.sin_family = AF_INET};
+    if (!wired_address(&local.sin_addr)) return -1;
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
+    char service[6];
+    snprintf(service, sizeof(service), "%u", (unsigned)port);
+    struct addrinfo *peers;
+    if (getaddrinfo(host, service, &hints, &peers) != 0) return -1;
+    int connected = -1;
+    for (struct addrinfo *peer = peers; peer; peer = peer->ai_next) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) break;
+        if (bind(fd, (const struct sockaddr *)&local, sizeof(local)) == 0 &&
+            start_tcp(fd, peer->ai_addr, peer->ai_addrlen)) {
+            connected = fd;
+            break;
+        }
+        close(fd);
+    }
+    freeaddrinfo(peers);
+    return connected;
 }
 
 int ports_tcp_accept(int fd, uint32_t *address)
@@ -166,9 +256,7 @@ int ports_tcp_accept(int fd, uint32_t *address)
     socklen_t len = sizeof(peer);
     int client = accept(fd, (struct sockaddr *)&peer, &len);
     if (client < 0) return -1;
-    struct timeval timeout = {.tv_sec = 2};
-    if (len != sizeof(peer) || peer.sin_family != AF_INET ||
-        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+    if (len != sizeof(peer) || peer.sin_family != AF_INET || !send_timeout(client) || !data_keepalive(client)) {
         close(client);
         return -1;
     }
@@ -222,6 +310,11 @@ void ports_launch_tcp(TaskFunction_t raw, TaskFunction_t modbus)
 {
     ESP_ERROR_CHECK(xTaskCreate(raw, "raw232", 5120, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreate(modbus, "modbus", 5120, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+}
+
+bool ports_launch_profile(TaskFunction_t task, uintptr_t index)
+{
+    return xTaskCreate(task, "tcp-profile", 5120, (void *)index, 4, NULL) == pdPASS;
 }
 
 void ports_launch_sensor(TaskFunction_t poll, bool uncommissioned)

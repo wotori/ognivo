@@ -12,8 +12,6 @@ typedef struct {
 typedef struct {
     uart_setting_t uart[2];
     uint32_t dhcp,address,mask,gateway,dns[2];
-    char hosts[2][128];
-    uint16_t ports[2];
     uint32_t revision;
     modbus_access_t modbus;
 } board_settings_t;

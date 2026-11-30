@@ -20,6 +20,10 @@ impl AccessGate {
         }
     }
 
+    pub fn maintenance_pending(&self) -> bool {
+        self.maintenance.load(Ordering::Acquire)
+    }
+
     pub fn claim(&self, lock: impl FnOnce() -> bool, unlock: impl FnOnce()) -> bool {
         if self.maintenance.load(Ordering::Acquire) || !lock() {
             return false;

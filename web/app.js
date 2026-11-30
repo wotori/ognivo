@@ -21,7 +21,7 @@ function editField(parent,title,id,values) {
   const label=document.createElement("label"); label.textContent=title;
   const field=document.createElement(values?"select":"input"); field.id=id;
   if(values) for(const value of values) field.add(new Option(String(value),String(value)));
-  else {field.type="number";field.min=300;field.max=115200;field.required=true;}
+  else {field.type="number";field.min=300;field.max=230400;field.required=true;}
   label.append(field);parent.append(label);
 }
 for(const port of ["rs232","rs485"]) {
@@ -33,11 +33,77 @@ for(const port of ["rs232","rs485"]) {
   editField(group,"Чётность",port+"_parity",["none","even","odd"]);
   editField(group,"Стоповые биты",port+"_stop_bits",[1,2]);el("uartForms").append(group);
 }
+const words=value=>value.split(/[,\n]+/).map(s=>s.trim()).filter(Boolean);
+const profiles=Array.from({length:3},(_,index)=>{
+  const group=el("connectionTemplate").content.firstElementChild.cloneNode(true);
+  group.querySelector("legend").textContent="Подключение "+(index+1);
+  group.id="connection"+(index+1);el("connectionForms").append(group);
+  return group;
+});
+const fields=group=>Object.fromEntries(Array.from(group.querySelectorAll("[name]"),field=>[field.name,field]));
+function showProfile(group,f) {
+  const active=!!f.transport.value, modbus=f.protocol.value==="modbus_tcp";
+  if(modbus) f.port.value="rs485";
+  for(const [name,show] of Object.entries({options:active,client:active&&f.transport.value==="client",
+      server:active&&f.transport.value==="server",raw:active&&!modbus,modbus:active&&modbus,
+      hex:active&&!modbus&&f.identityMode.value==="hex",eldis:active&&!modbus&&f.identityMode.value==="eldis"})) {
+    const pane=group.querySelector("[data-"+name+"]");
+    pane.hidden=!show;
+    if(name!=="options") pane.querySelectorAll("input, textarea, select").forEach(field=>field.disabled=!show);
+  }
+  f.port.disabled=!active||modbus;
+}
+function drawProfile(group,c) {
+  const f=fields(group),t=c?.transport;
+  f.transport.value=t?.mode||"";
+  f.enabled.checked=c?.enabled??true;
+  f.protocol.value=c?.protocol||"raw";f.port.value=c?.port||"rs232";
+  f.addresses.value=(t?.addresses||[]).map(a=>a.host+":"+a.port).join("\n");
+  f.tcpPort.value=t?.tcp_port??"";f.sources.value=(t?.allowed_sources||[]).join(", ");
+  f.utcHours.value=(c?.utc_hours||[]).join(", ");
+  f.idleMs.value=c?.frame?.idle_ms??150;f.maxBytes.value=c?.frame?.max_bytes??256;
+  f.identityMode.value=c?.eldis_serial_hex?"eldis":c?.identification_hex?"hex":"";
+  f.identification.value=c?.identification_hex||"";
+  f.eldisSerial.value=c?.eldis_serial_hex?.serial_number??"";
+  f.eldisCustomId.value=c?.eldis_serial_hex?.custom_id_hex||"";
+  showProfile(group,f);
+}
+function readProfile(group) {
+  const f=fields(group);
+  showProfile(group,f);
+  const mode=f.transport.value;
+  if(!mode) return null;
+  const c={enabled:f.enabled.checked,port:f.port.value,protocol:f.protocol.value,transport:{mode}};
+  if(mode==="server") {
+    c.transport.tcp_port=Number(f.tcpPort.value);
+    c.transport.allowed_sources=words(f.sources.value);
+  } else {
+    c.transport.addresses=words(f.addresses.value).map(value=>{
+      const [host,port,extra]=value.split(":");
+      return {host,port:extra===undefined?Number(port):0};
+    });
+  }
+  const hours=words(f.utcHours.value).map(Number);
+  if(hours.length) c.utc_hours=hours;
+  if(c.protocol==="raw") {
+    c.frame={idle_ms:Number(f.idleMs.value),max_bytes:Number(f.maxBytes.value)};
+    if(f.identityMode.value==="hex") c.identification_hex=f.identification.value.trim();
+    if(f.identityMode.value==="eldis") c.eldis_serial_hex={
+      serial_number:Number(f.eldisSerial.value),custom_id_hex:f.eldisCustomId.value.trim()
+    };
+  }
+  return c;
+}
+for(const group of profiles) drawProfile(group);
 function drawSettings(c) {
   const net=c.network.ethernet;
   el("netmode").value=net.mode;el("staticip").hidden=net.mode!=="static";
   el("ip").value=net.address||"";el("prefix").value=net.prefix_length||24;el("gw").value=net.gateway||"";el("dns").value=(net.dns||[]).join(", ");
   el("primary").value=c.relay.endpoints[0];el("secondary").value=c.relay.endpoints[1]||"";
+  el("relayBackups").value=c.relay.endpoints.slice(2).join("\n");
+  el("relayIdentification").value=c.relay.identification_hex||"";
+  el("relayChunk").value=c.relay.serial_chunk_bytes??"";
+  profiles.forEach((group,index)=>drawProfile(group,c.connections?.[index]));
   for(const [port,conf] of Object.entries(c.ports)) for(const key of ["mode","baud_rate","data_bits","parity","stop_bits"]) el(port+"_"+key).value=conf[key];
 }
 function updateJson() {
@@ -48,7 +114,13 @@ function updateJson() {
     if(el("gw").value.trim()) net.gateway=el("gw").value.trim();
     net.dns=el("dns").value.split(",").map(x=>x.trim()).filter(Boolean);
   }
-  c.network.ethernet=net; c.relay.endpoints=[el("primary").value.trim(),el("secondary").value.trim()].filter(Boolean);
+  c.network.ethernet=net;
+  c.relay.endpoints=[el("primary").value.trim(),el("secondary").value.trim(),...words(el("relayBackups").value)].filter(Boolean);
+  const identity=el("relayIdentification").value.trim(),chunk=el("relayChunk").value;
+  if(identity) c.relay.identification_hex=identity;else delete c.relay.identification_hex;
+  if(chunk) c.relay.serial_chunk_bytes=Number(chunk);else delete c.relay.serial_chunk_bytes;
+  const connections=profiles.map(readProfile).filter(Boolean);
+  if(connections.length) c.connections=connections;else delete c.connections;
   for(const port of ["rs232","rs485"])for(const key of ["mode","baud_rate","data_bits","parity","stop_bits"]) {
     const v=el(port+"_"+key).value;c.ports[port][key]=["mode","parity"].includes(key)?v:Number(v);
   }
@@ -66,6 +138,10 @@ async function refresh(){
   for(const [key,val] of Object.entries({"Серийный номер":status.serial,"Прошивка":status.fw_version,"Слот":status.active_slot,"Relay":status.link,"Время":status.time_quality,"Ревизия":cfg.active_revision})){
     entries(facts,"dt",[key]);entries(facts,"dd",[val]);
   }
+  const profileStates={disabled:"Отключено",waiting:"Ожидание",connecting:"Подключение",listening:"Ожидает клиента",online:"Подключено"};
+  (status.tcp_connections||[]).forEach((state,index)=>{
+    entries(facts,"dt",["TCP "+(index+1)]);entries(facts,"dd",[profileStates[state]||state]);
+  });
   el("ports").replaceChildren();
   for(const [port,v] of Object.entries(status.ports)){const row=document.createElement("tr");entries(row,"td",[port,v.state,v.rx_bytes,v.tx_bytes,v.timeouts]);el("ports").append(row);}
   revision=cfg.active_revision;el("conf").value=JSON.stringify(cfg.active_config,null,2);drawSettings(cfg.active_config);

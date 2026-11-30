@@ -1,7 +1,11 @@
 //! Confirmed and candidate configurations share one atomic storage record.
+use crate::connection::{valid_hex, valid_host, Connection, Protocol, MAX_CONNECTIONS};
 use alloc::{format, string::String, vec::Vec};
 use core::net::Ipv4Addr;
+use gateway_protocol::wss::{Port, MAX_CHUNK_BYTES};
 use serde::{Deserialize, Serialize};
+
+pub const MAX_RELAY_ENDPOINTS: usize = 9;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,6 +14,8 @@ pub struct Config {
     pub network: Network,
     pub relay: Relay,
     pub ports: Ports,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<Connection>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +39,10 @@ pub enum Ethernet {
 pub struct Relay {
     pub policy: String,
     pub endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_chunk_bytes: Option<u16>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,15 +105,7 @@ pub fn endpoint(uri: &str) -> Option<(&str, u16)> {
         Some((h, p)) => (h, p.parse::<u16>().ok()?),
         None => (authority, 443),
     };
-    let name = host.len() <= 127
-        && host.split('.').all(|part| {
-            !part.is_empty()
-                && part.len() <= 63
-                && !part.starts_with('-')
-                && !part.ends_with('-')
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-    (port > 0 && name).then_some((host, port))
+    (port > 0 && valid_host(host)).then_some((host, port))
 }
 impl Config {
     pub fn bench(host: &str, port: u16) -> Self {
@@ -125,6 +127,8 @@ impl Config {
             relay: Relay {
                 policy: "mtls".into(),
                 endpoints: alloc::vec![format!("wss://{host}:{port}/device/v1/connect")],
+                identification_hex: None,
+                serial_chunk_bytes: None,
             },
             ports: Ports {
                 rs485: Serial {
@@ -133,14 +137,33 @@ impl Config {
                 },
                 rs232,
             },
+            connections: Vec::new(),
         }
     }
     pub fn valid(&self) -> bool {
         if self.schema_version != 1
             || !matches!(self.relay.policy.as_str(), "mtls" | "vpn_required")
-            || !(1..=2).contains(&self.relay.endpoints.len())
-            || self.relay.endpoints.iter().any(|e| endpoint(e).is_none())
-            || self.relay.endpoints.len() == 2 && self.relay.endpoints[0] == self.relay.endpoints[1]
+            || !(1..=MAX_RELAY_ENDPOINTS).contains(&self.relay.endpoints.len())
+            || self.relay.endpoints.iter().enumerate().any(|(i, entry)| {
+                endpoint(entry).is_none() || self.relay.endpoints[..i].contains(entry)
+            })
+            || self
+                .relay
+                .identification_hex
+                .as_deref()
+                .is_some_and(|id| !valid_hex(id, 64))
+            || self
+                .relay
+                .serial_chunk_bytes
+                .is_some_and(|size| !(256..=MAX_CHUNK_BYTES).contains(&(size as usize)))
+            || self.connections.len() > MAX_CONNECTIONS
+            || self.connections.iter().enumerate().any(|(i, profile)| {
+                !profile.valid()
+                    || (profile.enabled && !self.connection_port_valid(profile))
+                    || self.connections[..i]
+                        .iter()
+                        .any(|other| profile.conflicts_with(other))
+            })
         {
             return false;
         }
@@ -172,7 +195,7 @@ impl Config {
             }
         }
         let uart = |p: &Serial| {
-            (300..=115200).contains(&p.baud_rate)
+            (300..=230400).contains(&p.baud_rate)
                 && matches!(p.data_bits, 7 | 8)
                 && matches!(p.parity.as_str(), "none" | "odd" | "even")
                 && matches!(p.stop_bits, 1 | 2)
@@ -186,7 +209,18 @@ impl Config {
             && self.ports.rs485.valid_permissions()
             && uart(&self.ports.rs232)
             && uart(&self.ports.rs485)
-            && (self.ports.rs485.mode == "disabled" || self.ports.rs485.data_bits == 8)
+            && (self.ports.rs485.mode != "modbus_gateway" || self.ports.rs485.data_bits == 8)
+    }
+
+    fn connection_port_valid(&self, connection: &Connection) -> bool {
+        let port = match connection.port {
+            Port::Rs232 => &self.ports.rs232,
+            Port::Rs485 => &self.ports.rs485,
+        };
+        match connection.protocol {
+            Protocol::Raw => port.mode == "raw",
+            Protocol::ModbusTcp => port.mode == "modbus_gateway",
+        }
     }
 }
 

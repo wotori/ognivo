@@ -11,7 +11,7 @@ ROOT=Path(__file__).resolve().parents[1]
 CFG={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy":"mtls","endpoints":["wss://relay.test/device/v1/connect"]},
      "ports":{p:{"mode":mode,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p, mode in [("rs232","raw"),("rs485","modbus_gateway")]}}
 port={"state":"idle","rx_bytes":8,"tx_bytes":9,"timeouts":0}
-state={"valid":False,"job":None,"confirmed":False}
+state={"valid":False,"job":None,"confirmed":False,"config":CFG}
 class Quiet(SimpleHTTPRequestHandler):
     def log_message(self,*args):pass
 def mocked(route):
@@ -24,10 +24,26 @@ def mocked(route):
     elif path=="status":
         reply({"serial":"G1-TEST","fw_version":"0.1.0","active_slot":"ota_0","link":"online","time_quality":"trusted","ports":{"rs232":port,"rs485":port}})
     elif path=="config":
-        reply({"active_revision":int(state["confirmed"]),"active_config":CFG,"trial_job_id":state["job"]})
+        reply({"active_revision":int(state["confirmed"]),"active_config":state["config"],"trial_job_id":state["job"]})
     elif path=="config/trials":
         assert req.headers["x-csrf-token"]=="token" and req.headers["if-match"]=='"0"'
-        assert req.post_data_json["config"]==CFG
+        assert req.post_data_json["config"] == {
+            **CFG,
+            "relay": {"policy": "mtls", "endpoints": [CFG["relay"]["endpoints"][0],
+                "wss://backup.test/device/v1/connect", "wss://reserve.test/device/v1/connect"],
+                "identification_hex": "a500", "serial_chunk_bytes": 512},
+            "connections": [
+                {"enabled": True, "port": "rs232", "protocol": "raw",
+                 "transport": {"mode": "client", "addresses": [{"host": "one.test", "port": 4201},
+                     {"host": "two.test", "port": 4202}]}, "utc_hours": [8, 18],
+                 "frame": {"idle_ms": 150, "max_bytes": 768},
+                 "eldis_serial_hex": {"serial_number": 305419896,
+                     "custom_id_hex": "00000000000000000000000000000002"}},
+                {"enabled": True, "port": "rs485", "protocol": "modbus_tcp",
+                 "transport": {"mode": "server", "tcp_port": 4502, "allowed_sources": ["192.0.2.9"]}}
+            ],
+        }
+        state["config"]=req.post_data_json["config"]
         state["job"]=req.headers["idempotency-key"];reply({"job_id":state["job"],"state":"awaiting_confirmation"},202)
     elif path.endswith("/confirm"):
         assert state["job"] in path;state.update(job=None,confirmed=True);reply({"state":"succeeded"},202)
@@ -46,10 +62,35 @@ def main():
             page.get_by_role("button",name="Войти").click()
             page.get_by_text("G1-TEST").wait_for()
             assert page.locator("#ports tr").count()==2
+            page.get_by_text("Расширенные параметры relay").click()
+            page.locator("#secondary").fill("wss://backup.test/device/v1/connect")
+            page.locator("#relayBackups").fill("wss://reserve.test/device/v1/connect")
+            page.locator("#relayIdentification").fill("a500")
+            page.locator("#relayChunk").fill("512")
+            page.locator("#tcpProfiles summary").click()
+            first = page.locator("#connection1")
+            first.locator('[name=transport]').select_option("client")
+            first.locator('[name=addresses]').fill("one.test:4201\ntwo.test:4202")
+            first.locator('[name=utcHours]').fill("8, 18")
+            first.locator('[name=maxBytes]').fill("768")
+            first.locator('[name=identityMode]').select_option("hex")
+            first.locator('[name=identification]').fill("0002")
+            assert page.evaluate("JSON.parse(document.getElementById('conf').value).connections[0].identification_hex") == "0002"
+            first.locator('[name=identityMode]').select_option("eldis")
+            first.locator('[name=eldisSerial]').fill("305419896")
+            first.locator('[name=eldisCustomId]').fill("00000000000000000000000000000002")
+            second = page.locator("#connection2")
+            second.locator('[name=transport]').select_option("server")
+            second.locator('[name=protocol]').select_option("modbus_tcp")
+            second.locator('[name=tcpPort]').fill("4502")
+            second.locator('[name=sources]').fill("192.0.2.9")
             page.get_by_role("button",name="Применить на 90 секунд").click()
             page.get_by_role("button",name="Подтвердить настройки").click()
             page.wait_for_function("document.getElementById('trial').hidden")
             assert state["confirmed"] and not errors,errors
+            assert first.locator('[name=identityMode]').input_value() == "eldis"
+            assert first.locator('[name=eldisSerial]').input_value() == "305419896"
+            assert second.locator('[name=port]').input_value() == "rs485"
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), page.evaluate("Array.from(document.querySelectorAll('*')).filter(n=>n.getBoundingClientRect().right>innerWidth).map(n=>[n.tagName,n.id,n.offsetWidth])")
             page.get_by_role("button",name="Выйти").click()
             page.locator("#login").wait_for();browser.close()

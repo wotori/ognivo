@@ -13,7 +13,7 @@ pub enum Tick<T> {
     ExpireTrial,
 }
 
-impl<T: Copy> Schedule<T> {
+impl<T: Clone> Schedule<T> {
     pub const fn new() -> Self {
         Self {
             queued: None,
@@ -32,14 +32,14 @@ impl<T: Copy> Schedule<T> {
         if self.expires_at.is_some_and(|until| now >= until) {
             return Tick::ExpireTrial;
         }
-        match self.queued {
-            Some(value) if now >= self.apply_at => Tick::Apply(value),
+        match self.queued.as_ref() {
+            Some(value) if now >= self.apply_at => Tick::Apply(value.clone()),
             _ => Tick::Idle,
         }
     }
 
     pub fn queued(&self) -> Option<T> {
-        self.queued
+        self.queued.clone()
     }
 
     pub fn applied(&mut self) {
@@ -55,7 +55,7 @@ impl<T: Copy> Schedule<T> {
     }
 }
 
-impl<T: Copy> Default for Schedule<T> {
+impl<T: Clone> Default for Schedule<T> {
     fn default() -> Self {
         Self::new()
     }

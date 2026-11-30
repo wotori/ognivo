@@ -50,6 +50,24 @@ pub fn write(port: c_int, data: &[u8]) -> bool {
     (unsafe { port_write(port, data.as_ptr(), data.len()) }) == data.len() as c_int
 }
 
+// For transparent streams, keep writes within the UART driver's drain-time budget.
+pub fn write_stream(port: c_int, mut data: &[u8]) -> bool {
+    let mut timing = PortTiming::default();
+    unsafe { port_line(port, &mut timing) };
+    let line = timing.line();
+    while !data.is_empty() {
+        let mut count = data.len();
+        while count > 1 && !line.allows_write(count) {
+            count /= 2;
+        }
+        if !write(port, &data[..count]) {
+            return false;
+        }
+        data = &data[count..];
+    }
+    true
+}
+
 pub fn flush(port: c_int) -> bool {
     unsafe { port_flush_input(port) == 0 }
 }

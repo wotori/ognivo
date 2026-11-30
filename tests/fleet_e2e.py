@@ -145,6 +145,17 @@ async def exercise(tmp):
         assert http("GET","",token=jwt(issuer,"bench","gateway.read",-60))[0]==401
         config={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy":"mtls","endpoints":["wss://relay.test/device/v1/connect"]},
                 "ports":{p:{"mode":m,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p,m in [("rs232","raw"),("rs485","modbus_gateway")]}}
+        config["relay"].update(
+            endpoints=[f"wss://relay{i}.test/device/v1/connect" for i in range(3)],
+            identification_hex="01a500", serial_chunk_bytes=256)
+        config["connections"] = [
+            {"enabled": True, "port": "rs232", "protocol": "raw",
+             "transport": {"mode": "client", "addresses": [
+                 {"host": "collector.test", "port": 4201}, {"host": "backup.test", "port": 4201}
+             ]}, "identification_hex": "0002", "frame": {"idle_ms": 150, "max_bytes": 256}},
+            {"enabled": True, "port": "rs485", "protocol": "modbus_tcp",
+             "transport": {"mode": "server", "tcp_port": 4502, "allowed_sources": ["192.0.2.9"]}},
+        ]
         key=str(uuid.uuid4());hdr={"If-Match":'"0"',"Idempotency-Key":key}
         body={"expires_at":(datetime.now(timezone.utc)+timedelta(minutes=2)).isoformat(),"base_revision":0,"config":config}
         path="/"+device+"/config"
@@ -158,11 +169,17 @@ async def exercise(tmp):
             env=lambda kind,b:{"type":kind,"id":str(uuid.uuid4()),"v":1,"body":b}
             hello=env("hello",{"device_id":device,"serial":serial,"model":"ognivo-puls-g1","hw_revision":"bench-1","fw_version":"0.1.0",
                 "boot_id":str(uuid.uuid4()),"supported_versions":[1],"capabilities":["remote_config"],"config_revision":0,"ports":["rs232","rs485"]})
-            await ws.send(json.dumps(hello));sid=json.loads(await ws.recv())["session_id"]
+            hello["body"].update(identification_hex="01a500", serial_chunk_bytes=256)
+            await ws.send(json.dumps(hello))
+            welcome = json.loads(await ws.recv())
+            assert welcome["body"]["max_data_chunk_bytes"] == 256
+            sid = welcome["session_id"]
             reported=http("GET","/"+device)[1]
             await ws.send(json.dumps(env("heartbeat",{"status":reported,"config":{"active_revision":0,"active_config":config}})|{"session_id":sid}))
             assert json.loads(await ws.recv())["type"]=="status"
             command=json.loads(await asyncio.wait_for(ws.recv(),4));assert command["id"]==key and command["body"]["desired_revision"]==1
+            assert command["body"]["config"]["connections"] == config["connections"]
+            assert command["body"]["config"]["relay"] == config["relay"]
             await ws.send(json.dumps(env("job.result",{"job_id":key,"state":"awaiting_confirmation","config_revision":1})|{"session_id":sid,"reply_to":key}))
             for _ in range(20):
                 if http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation":break

@@ -2,6 +2,7 @@
 extern crate alloc;
 pub mod command_journal;
 pub mod config;
+pub mod connection;
 pub mod maintenance;
 pub mod modbus_access;
 

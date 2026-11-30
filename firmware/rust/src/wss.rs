@@ -1,7 +1,8 @@
 mod transport;
 
-use alloc::vec::Vec;
+use alloc::{ffi::CString, vec::Vec};
 use core::ffi::{c_void, CStr};
+use gateway_core::config::{endpoint, Relay};
 use gateway_protocol::wss::{self, report::Heartbeat, Frame, Welcome, MAX_MESSAGE_BYTES};
 
 use crate::{
@@ -98,16 +99,20 @@ fn session(
     buffer: &mut Buffer,
     relay_host: &CStr,
     configuration_epoch: u32,
+    relay: &Relay,
 ) -> bool {
     let request = PacketId::new();
     let snapshot = DeviceSnapshot::read();
     let boot_id = snapshot.boot_id();
+    let mut hello = snapshot.hello();
+    hello.identification_hex = relay.identification_hex.clone();
+    hello.serial_chunk_bytes = relay.serial_chunk_bytes;
     if !transport.send(wss::encode(
         "hello",
         request.as_str(),
         None,
         None,
-        snapshot.hello(),
+        hello,
         MAX_MESSAGE_BYTES,
     )) {
         return false;
@@ -115,7 +120,7 @@ fn session(
     let Ok(welcome) = transport.receive(buffer, MAX_MESSAGE_BYTES, now() + 5_000_000) else {
         return false;
     };
-    let Ok(config) = welcome.welcome(request.as_str()) else {
+    let Ok(mut config) = welcome.welcome(request.as_str()) else {
         return false;
     };
     let Some(session_id) = welcome.session_id.map(alloc::string::String::from) else {
@@ -123,6 +128,9 @@ fn session(
     };
     if settings::settings_epoch() != configuration_epoch {
         return false;
+    }
+    if let Some(max) = relay.serial_chunk_bytes {
+        config.max_data_chunk_bytes = config.max_data_chunk_bytes.min(usize::from(max));
     }
     let _online = Online::start();
     let channels = Channels::new(config.max_open_channels, config.max_data_chunk_bytes);
@@ -282,29 +290,29 @@ impl ActiveSession<'_> {
 
 struct Retry {
     backoff_ms: u32,
-    use_backup: bool,
+    cursor: usize,
 }
 
 impl Retry {
     const fn new() -> Self {
         Self {
             backoff_ms: 1_000,
-            use_backup: false,
+            cursor: 0,
         }
     }
 
-    fn endpoint(&mut self, has_backup: bool) -> usize {
-        if !has_backup {
-            return 0;
-        }
-        let selection = usize::from(self.use_backup);
-        self.use_backup = !self.use_backup;
+    fn endpoint(&mut self, count: usize) -> usize {
+        let selection = self.cursor % count;
+        self.cursor = (selection + 1) % count;
         selection
     }
 
     fn delay(&mut self, connected: bool, jitter: u32) -> u32 {
         if connected {
             self.backoff_ms = 1_000;
+        }
+        if !connected && self.cursor != 0 {
+            return 250 + jitter % 250;
         }
         let wait = self.backoff_ms + jitter % 500;
         self.backoff_ms = (self.backoff_ms * 2).min(60_000);
@@ -325,19 +333,25 @@ extern "C" fn task(_: *mut c_void) {
     buffer.resize(MAX_MESSAGE_BYTES, 0);
     let buffer: &mut Buffer = buffer.as_mut_slice().try_into().expect("relay buffer size");
     let mut retry = Retry::new();
+    let mut previous_epoch = None;
     loop {
-        let config = settings::relay_settings()
+        let config = settings::links()
             .filter(|_| identity::trusted_time() && (unsafe { relay_ethernet_ready() }));
-        let Some(config) = config else {
+        let Some((links, epoch)) = config else {
             serial_io::delay(1_000);
             continue;
         };
-        let slot = retry.endpoint(config.hosts[1][0] != 0);
-        let connected = CStr::from_bytes_until_nul(&config.hosts[slot])
-            .ok()
-            .and_then(|host| {
-                let transport = Transport::connect(host, config.ports[slot])?;
-                Some(session(transport, buffer, host, config.epoch))
+        if previous_epoch != Some(epoch) {
+            previous_epoch = Some(epoch);
+            retry = Retry::new();
+        }
+        let relay = &links.relay;
+        let slot = retry.endpoint(relay.endpoints.len());
+        let connected = endpoint(&relay.endpoints[slot])
+            .and_then(|(host, port)| {
+                let host = CString::new(host).ok()?;
+                let transport = Transport::connect(&host, port)?;
+                Some(session(transport, buffer, &host, epoch, relay))
             })
             .unwrap_or(false);
         let mut jitter = [0; 4];
@@ -353,10 +367,11 @@ mod tests {
     #[test]
     fn alternates_provisioned_endpoints_and_caps_backoff() {
         let mut retry = Retry::new();
-        assert_eq!(retry.endpoint(false), 0);
-        assert_eq!(retry.endpoint(true), 0);
-        assert_eq!(retry.endpoint(true), 1);
-        assert_eq!(retry.endpoint(true), 0);
+        assert_eq!(retry.endpoint(3), 0);
+        assert_eq!(retry.delay(false, 502), 252);
+        assert_eq!(retry.endpoint(3), 1);
+        assert_eq!(retry.endpoint(3), 2);
+        assert_eq!(retry.endpoint(1), 0);
         for ms in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
             assert_eq!(retry.delay(false, 502), ms + 2);
         }

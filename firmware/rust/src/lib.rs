@@ -5,6 +5,7 @@ mod allocator;
 mod channels;
 mod command_store;
 mod commands;
+mod connections;
 mod diagnostics;
 mod identity;
 mod manifest;
@@ -75,6 +76,7 @@ pub unsafe fn start_services() {
         // starts successfully. The relay and update operations wait for it.
         ota::boot_health(management_ready);
         if management_ready {
+            connections::start();
             wss::start();
         } else {
             board_commissioning_unavailable();

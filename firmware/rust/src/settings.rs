@@ -1,12 +1,13 @@
 use crate::{diagnostics::diag_event, ota, port_access::Maintenance, MAINTENANCE_ACTIVITY};
-use alloc::{string::ToString, vec};
+use alloc::{string::ToString, sync::Arc, vec, vec::Vec};
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, c_int, CStr},
     sync::atomic::{AtomicU32, Ordering},
 };
 use gateway_core::{
-    config::{endpoint, Config, Ethernet, Serial, Snapshot},
+    config::{Config, Ethernet, Relay, Serial, Snapshot},
+    connection::Connection,
     maintenance::Activity,
 };
 use gateway_core::{
@@ -26,7 +27,7 @@ struct Uart {
     enabled: u8,
 }
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Applied {
     uart: [Uart; 2],
     dhcp: u32,
@@ -34,8 +35,6 @@ struct Applied {
     mask: u32,
     gateway: u32,
     dns: [u32; 2],
-    hosts: [[u8; 128]; 2],
-    ports: [u16; 2],
     revision: u32,
     modbus: ModbusAccess,
 }
@@ -82,8 +81,6 @@ fn board_config(c: &Config, revision: u32) -> Applied {
         mask: 0,
         gateway: 0,
         dns: [0; 2],
-        hosts: [[0; 128]; 2],
-        ports: [0; 2],
         revision,
         modbus: ModbusAccess::from_config(&c.ports.rs485).unwrap_or_default(),
     };
@@ -102,38 +99,38 @@ fn board_config(c: &Config, revision: u32) -> Applied {
             out.dns[i] = u32::from(*ip).to_be();
         }
     }
-    for (i, uri) in c.relay.endpoints.iter().enumerate() {
-        if let Some((h, p)) = endpoint(uri) {
-            out.hosts[i][..h.len()].copy_from_slice(h.as_bytes());
-            out.ports[i] = p;
-        }
-    }
     out
 }
 
-impl Default for Applied {
-    fn default() -> Self {
+pub struct Links {
+    pub relay: Relay,
+    pub profiles: Vec<Connection>,
+}
+
+#[derive(Clone)]
+struct Plan {
+    board: Applied,
+    links: Arc<Links>,
+}
+
+impl Plan {
+    fn new(config: &Config, revision: u32) -> Self {
         Self {
-            uart: Default::default(),
-            dhcp: 0,
-            address: 0,
-            mask: 0,
-            gateway: 0,
-            dns: [0; 2],
-            hosts: [[0; 128]; 2],
-            ports: [0; 2],
-            revision: 0,
-            modbus: ModbusAccess::default(),
+            board: board_config(config, revision),
+            links: Arc::new(Links {
+                relay: config.relay.clone(),
+                profiles: config.connections.clone(),
+            }),
         }
     }
 }
 
 struct Runtime {
-    schedule: Schedule<Applied>,
-    installed: Option<Applied>,
+    schedule: Schedule<Plan>,
+    installed: Option<Plan>,
     healthy: bool,
     trial: Option<Activity<'static>>,
-    confirmed: Option<Applied>,
+    confirmed: Option<Plan>,
     restored_expired: bool,
 }
 
@@ -150,7 +147,7 @@ static ACTIONS: ActionState = ActionState(UnsafeCell::new(Runtime {
     restored_expired: false,
 }));
 
-struct Published(UnsafeCell<Option<Applied>>);
+struct Published(UnsafeCell<Option<Plan>>);
 // The SDK spinlock protects short reads and copies of the published snapshot.
 unsafe impl Sync for Published {}
 
@@ -179,42 +176,39 @@ fn now() -> i64 {
     unsafe { esp_timer_get_time() }
 }
 
-fn publish(value: Option<Applied>) {
-    unsafe {
+fn publish(value: Option<Plan>) {
+    let links = value.as_ref().map(|p| p.links.clone());
+    let old = unsafe {
         settings_snapshot_lock();
-        *PUBLISHED.0.get() = value;
+        let old = core::mem::replace(&mut *PUBLISHED.0.get(), value);
         EPOCH.fetch_add(1, Ordering::Release);
         settings_snapshot_unlock();
-    }
-}
-
-fn applied_snapshot() -> (Option<Applied>, u32) {
-    unsafe {
-        settings_snapshot_lock();
-        let snapshot = (*PUBLISHED.0.get(), EPOCH.load(Ordering::Relaxed));
-        settings_snapshot_unlock();
-        snapshot
+        old
+    };
+    drop(old);
+    if let Some(links) = links {
+        crate::connections::launch(&links.profiles);
     }
 }
 
 fn published() -> Option<Applied> {
-    applied_snapshot().0
+    unsafe {
+        settings_snapshot_lock();
+        let value = (*PUBLISHED.0.get()).as_ref().map(|p| p.board);
+        settings_snapshot_unlock();
+        value
+    }
 }
 
-pub struct RelaySettings {
-    pub hosts: [[u8; 128]; 2],
-    pub ports: [u16; 2],
-    pub epoch: u32,
-}
-
-pub fn relay_settings() -> Option<RelaySettings> {
-    let (applied, epoch) = applied_snapshot();
-    let applied = applied?;
-    Some(RelaySettings {
-        hosts: applied.hosts,
-        ports: applied.ports,
-        epoch,
-    })
+pub fn links() -> Option<(Arc<Links>, u32)> {
+    unsafe {
+        settings_snapshot_lock();
+        let value = (*PUBLISHED.0.get())
+            .as_ref()
+            .map(|p| (p.links.clone(), EPOCH.load(Ordering::Relaxed)));
+        settings_snapshot_unlock();
+        value
+    }
 }
 
 fn program(value: Applied, previous: Option<Applied>) -> bool {
@@ -251,22 +245,26 @@ fn program(value: Applied, previous: Option<Applied>) -> bool {
 
 impl Runtime {
     fn queue(&mut self, snapshot: &Snapshot, now: i64) {
-        self.confirmed = Some(board_config(&snapshot.active, snapshot.revision));
+        self.confirmed = Some(Plan::new(&snapshot.active, snapshot.revision));
         self.restored_expired = false;
         self.schedule.queue(
-            board_config(snapshot.effective(), snapshot.revision),
+            Plan::new(snapshot.effective(), snapshot.revision),
             snapshot.pending.is_some(),
             now,
         );
     }
 
-    fn apply(&mut self, target: Applied) -> bool {
+    fn apply(&mut self, target: Plan) -> bool {
         let Some(_maintenance) = Maintenance::acquire(50) else {
             return false;
         };
-        let previous = self.installed.filter(|_| self.healthy);
-        if program(target, previous) {
-            self.installed = Some(target);
+        let previous = self
+            .installed
+            .as_ref()
+            .filter(|_| self.healthy)
+            .map(|p| p.board);
+        if program(target.board, previous) {
+            self.installed = Some(target.clone());
             self.healthy = true;
             self.schedule.applied();
             if !self.schedule.is_trial() {
@@ -279,10 +277,13 @@ impl Runtime {
 
         // Driver updates can fail between the two UARTs or midway through a
         // network change. Restore all parameters under the same port lease.
-        let restored = self.installed.is_some_and(|value| program(value, None));
+        let restored = self
+            .installed
+            .as_ref()
+            .is_some_and(|value| program(value.board, None));
         if self.healthy != restored {
             self.healthy = restored;
-            publish(self.installed.filter(|_| restored));
+            publish(self.installed.clone().filter(|_| restored));
         }
         diag_event(4, false);
         false
@@ -325,8 +326,10 @@ extern "C" fn settings_watch_tick() {
             if execute(runtime, "expire", "", 0, &[], time).is_err() {
                 unsafe { settings_rollback_failed() };
                 if !runtime.restored_expired {
-                    runtime.restored_expired =
-                        runtime.confirmed.is_some_and(|value| runtime.apply(value));
+                    runtime.restored_expired = runtime
+                        .confirmed
+                        .clone()
+                        .is_some_and(|value| runtime.apply(value));
                 }
             }
         }

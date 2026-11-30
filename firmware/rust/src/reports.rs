@@ -123,11 +123,18 @@ impl DeviceSnapshot {
             config_revision: self.revision,
             build_id: Some(self.build_id()),
             uplink: Some("ethernet".into()),
+            identification_hex: None,
+            serial_chunk_bytes: None,
         }
     }
 
     pub fn status(&self) -> DeviceStatus {
         let [rs232, rs485] = self.ports.map(PortStatus::from);
+        let mut additional = alloc::collections::BTreeMap::new();
+        let connections = crate::connections::status();
+        if !connections.is_empty() {
+            additional.insert("tcp_connections".into(), serde_json::json!(connections));
+        }
         DeviceStatus {
             device_id: self.string(self.id),
             serial: self.string(self.serial),
@@ -152,7 +159,7 @@ impl DeviceSnapshot {
             free_internal_bytes: Some(self.internal_free),
             minimum_internal_bytes: Some(self.internal_minimum),
             free_psram_bytes: Some(self.psram_free),
-            additional: Default::default(),
+            additional,
         }
     }
 }

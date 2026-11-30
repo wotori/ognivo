@@ -8,6 +8,10 @@ extern "C" {
     fn port_release(port: c_int);
 }
 
+pub fn maintenance_pending() -> bool {
+    PORT_ACCESS.maintenance_pending()
+}
+
 pub fn claim(port: c_int, wait_ms: u32) -> bool {
     PORT_ACCESS.claim(
         || unsafe { port_lock(port, wait_ms) },

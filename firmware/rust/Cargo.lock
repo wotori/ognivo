@@ -16,7 +16,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "gateway-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gateway-protocol",
  "serde",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-protocol"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "base64",
  "serde",
@@ -52,7 +52,7 @@ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "ognivo-device"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gateway-core",
  "gateway-protocol",

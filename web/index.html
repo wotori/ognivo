@@ -14,8 +14,45 @@
 <section><h2>Конфигурация</h2><form id="configure">
 <label>Адрес Ethernet<select id="netmode"><option value="dhcp">Автоматически (DHCP)</option><option value="static">Статический адрес</option></select></label>
 <div id="staticip" hidden><label>IPv4<input id="ip" placeholder="192.168.1.20"></label><label>Длина префикса<input id="prefix" type="number" min="1" max="32"></label><label>Шлюз<input id="gw" placeholder="192.168.1.1"></label><label>DNS через запятую<input id="dns"></label></div>
-<label>Основной relay<input id="primary" type="url" required></label><label>Резервный relay<input id="secondary" type="url"></label>
+<label>Основной relay<input id="primary" type="url" required></label><label>Первый резервный relay<input id="secondary" type="url"></label>
+<details><summary>Расширенные параметры relay</summary>
+<label>Дополнительные резервные адреса<textarea id="relayBackups" rows="3" spellcheck="false" placeholder="По одному WSS-адресу на строку, до 7"></textarea></label>
+<label>Идентификатор relay (HEX)<input id="relayIdentification" maxlength="128" spellcheck="false"></label>
+<label>Лимит данных в WSS-сообщении, байт<input id="relayChunk" type="number" min="256" max="4096" placeholder="4096"></label>
+</details>
 <div id="uartForms"></div>
+<details id="tcpProfiles"><summary>Профили TCP для приборов</summary><div id="connectionForms"></div></details>
+<template id="connectionTemplate"><fieldset>
+<legend></legend>
+<label>Тип подключения<select name="transport"><option value="">Без профиля</option><option value="client">TCP-клиент</option><option value="server">TCP-сервер</option></select></label>
+<div data-options hidden>
+<label class="check"><input name="enabled" type="checkbox" checked> Подключение активно</label>
+<label>Протокол<select name="protocol"><option value="raw">Прозрачный режим</option><option value="modbus_tcp">Modbus TCP → RTU</option></select></label>
+<label>Интерфейс<select name="port"><option value="rs232">RS-232</option><option value="rs485">RS-485</option></select></label>
+<div data-client>
+<label>Основной и резервные адреса<textarea name="addresses" rows="3" placeholder="meter.example:4002, по одному на строку" spellcheck="false"></textarea></label>
+</div>
+<div data-server hidden>
+<label>Порт TCP<input name="tcpPort" type="number" min="1" max="65535"></label>
+<label>Разрешённые IPv4 через запятую<input name="sources" spellcheck="false"></label>
+</div>
+<label>Часы работы по UTC<input name="utcHours" placeholder="Пусто — круглосуточно, или 8, 9, 10" spellcheck="false"></label>
+<div data-raw>
+<label>Тишина перед отправкой пакета, мс<input name="idleMs" type="number" min="0" max="1000" value="150"></label>
+<label>Максимум данных в пакете, байт<input name="maxBytes" type="number" min="1" max="1024" value="256"></label>
+<label>Идентификация<select name="identityMode">
+<option value="">Без преамбулы</option><option value="hex">Готовая преамбула (HEX)</option>
+<option value="eldis">ЭЛДИС · серийный номер и HEX</option>
+</select></label>
+<div data-hex hidden><label>Преамбула (HEX)<input name="identification" maxlength="384" spellcheck="false"></label></div>
+<div data-eldis hidden>
+<label>Серийный номер<input name="eldisSerial" type="number" min="1" max="4294967295"></label>
+<label>Идентификатор (32 HEX-символа)<input name="eldisCustomId" maxlength="32" spellcheck="false"></label>
+</div>
+</div>
+<p data-modbus hidden>RS-485 · до 256 байт RTU и 260 байт TCP</p>
+</div>
+</fieldset></template>
 <details id="advanced"><summary>Расширенная конфигурация JSON</summary><label>Полная конфигурация<textarea id="conf" required spellcheck="false" rows="15"></textarea></label></details><button>Применить на 90 секунд</button></form>
 <div id="trial" hidden><p id="trialState"></p><button id="confirm">Подтвердить настройки</button> <button id="cancel">Вернуть прежние</button></div></section>
 <section><h2>Диагностика</h2><button id="events">Показать журнал</button><pre id="eventlog"></pre></section>

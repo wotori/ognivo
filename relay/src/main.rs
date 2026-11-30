@@ -44,6 +44,7 @@ fn bench_org() -> String {
 }
 struct Session {
     generation: Uuid,
+    serial_chunk_bytes: usize,
     stop: watch::Sender<bool>,
     work: tokio::sync::mpsc::Sender<meter::Operation>,
     samples: tokio::sync::broadcast::Sender<Value>,
@@ -159,11 +160,14 @@ async fn serve(
         .any(|cap| cap == wss::CAP_DURABLE_JOBS);
     let mut resume_jobs = durable_jobs;
     let generation = Uuid::new_v4();
+    let serial_chunk_bytes = info
+        .serial_chunk_bytes
+        .map_or(wss::MAX_CHUNK_BYTES, usize::from);
     let negotiated = wss::Welcome {
         selected_version: wss::VERSION,
         heartbeat_interval_s: 20,
         max_message_bytes: MAX,
-        max_data_chunk_bytes: wss::MAX_CHUNK_BYTES,
+        max_data_chunk_bytes: serial_chunk_bytes,
         max_open_channels: wss::MAX_OPEN_CHANNELS,
         desired_config_revision: revision,
         telemetry: fleet.is_some(),
@@ -187,6 +191,7 @@ async fn serve(
         id,
         Session {
             generation,
+            serial_chunk_bytes,
             stop,
             work,
             samples: samples.clone(),
@@ -239,19 +244,19 @@ async fn serve(
                                 messages
                             }
                             "serial.data"=>{
-                                frame.validate_relay_input().map_err(|_|"invalid serial data")?;
+                                frame.validate_relay_input(serial_chunk_bytes).map_err(|_|"invalid serial data")?;
                                 let _=samples.send(serde_json::from_str(frame.body.get())?);
                                 vec![]
                             },
                             "serial.opened"|"serial.result"|"serial.closed"|"error"=>{
-                                frame.validate_relay_input().map_err(|_|"invalid serial result")?;
+                                frame.validate_relay_input(serial_chunk_bytes).map_err(|_|"invalid serial result")?;
                                 if let Some(k)=frame.reply_to.and_then(|s|Uuid::parse_str(s).ok()){
                                     if let Some(tx)=waiting.remove(&k){let _=tx.send(serde_json::from_str(&txt)?);}
                                 }
                                 vec![]
                             }
                             "telemetry.batch"=>{
-                                frame.validate_relay_input().map_err(|_|"invalid telemetry")?;
+                                frame.validate_relay_input(serial_chunk_bytes).map_err(|_|"invalid telemetry")?;
                                 let f=fleet.as_ref().ok_or("telemetry not negotiated")?;
                                 let ids=f.store_batch(id,&serde_json::from_str(frame.body.get())?)?;
                                 vec![json!({"v":1,"type":"telemetry.ack","id":Uuid::new_v4(),"session_id":generation,"reply_to":frame.id,"body":{"record_ids":ids}})]

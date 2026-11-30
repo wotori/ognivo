@@ -192,6 +192,8 @@ mod tests {
     }
     #[test]
     fn rejects_broadcast_write_wrap_and_oversize() {
+        assert_eq!(tcp_length(&[0, 0, 0, 0, 0, 254]), Ok(MAX_TCP));
+        assert_eq!(tcp_length(&[0, 0, 0, 0, 0, 255]), Err(Error::Length));
         assert_eq!(Read::checked(0, 4, 0, 1), Err(Error::Unit));
         assert_eq!(Read::checked(1, 16, 0, 1), Err(Error::Function));
         assert_eq!(Read::checked(1, 4, 65535, 2), Err(Error::Value));

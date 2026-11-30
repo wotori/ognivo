@@ -106,6 +106,10 @@ pub struct Hello {
     pub build_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uplink: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_chunk_bytes: Option<u16>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -252,6 +256,15 @@ impl<'a> Frame<'a> {
             || ports.len() > 2
             || ports.len() == 2 && ports[0] == ports[1]
             || hello.capabilities.len() > 32
+            || hello.identification_hex.as_deref().is_some_and(|id| {
+                id.is_empty()
+                    || id.len() > 128
+                    || !id.len().is_multiple_of(2)
+                    || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            || hello
+                .serial_chunk_bytes
+                .is_some_and(|size| !(256..=MAX_CHUNK_BYTES).contains(&(size as usize)))
         {
             return Err(WireError::Payload);
         }
@@ -429,7 +442,7 @@ impl<'a> Frame<'a> {
     }
 
     /// Проверяет данные устройства до маршрутизации к оператору или в хранилище.
-    pub fn validate_relay_input(&self) -> Result<(), WireError> {
+    pub fn validate_relay_input(&self, chunk_limit: usize) -> Result<(), WireError> {
         let raw = self.body.get();
         let valid = match self.kind {
             "heartbeat" | "status" => return self.heartbeat::<serde_json::Value>().map(|_| ()),
@@ -446,7 +459,7 @@ impl<'a> Frame<'a> {
             "serial.data" => {
                 let data: serial::Data<'_> =
                     serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
-                data.valid(MAX_CHUNK_BYTES)
+                data.valid(chunk_limit.min(MAX_CHUNK_BYTES))
             }
             "serial.opened" | "serial.closed" => {
                 let b: serial::Channel<'_> =
@@ -497,6 +510,8 @@ mod message_tests {
         );
         assert!(frame.validate_device_input(2).is_ok());
         assert_eq!(frame.validate_device_input(1), Err(WireError::Payload));
+        assert!(frame.validate_relay_input(2).is_ok());
+        assert_eq!(frame.validate_relay_input(1), Err(WireError::Payload));
         assert!(Frame::decode(wire, wire.len() - 1).is_err());
         let duplicate = core::str::from_utf8(wire)
             .unwrap()

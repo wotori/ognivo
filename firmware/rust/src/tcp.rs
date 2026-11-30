@@ -4,7 +4,7 @@ use crate::{
     serial_io,
     settings::{settings_permit, settings_port_mode},
 };
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_char, c_int, c_void, CStr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use gateway_core::serial::RAW_LEASE_MS;
 use gateway_protocol::modbus::{tcp_length, MAX_TCP, SHT30};
@@ -20,6 +20,9 @@ extern "C" {
     fn ports_launch_tcp(raw: Task, modbus: Task);
     fn ports_launch_sensor(poll: Task, uncommissioned: bool);
     fn ports_tcp_listen(port: u16) -> c_int;
+    fn ports_tcp_listen_wired(port: u16) -> c_int;
+    fn ports_tcp_connect(host: *const c_char, port: u16) -> c_int;
+    fn ports_tcp_poll(fd: c_int, timeout_ms: u32) -> c_int;
     fn ports_tcp_accept(fd: c_int, peer: &mut u32) -> c_int;
     fn ports_tcp_addresses(fd: c_int, local: &mut u32, wired: &mut u32) -> bool;
     fn ports_tcp_recv(fd: c_int, data: *mut u8, count: usize, timeout_ms: u32) -> c_int;
@@ -59,7 +62,7 @@ extern "C" fn sensor_task(uncommissioned: *mut c_void) {
     }
 }
 
-struct Socket(c_int);
+pub(crate) struct Socket(c_int);
 
 impl Socket {
     fn from_fd(fd: c_int) -> Option<Self> {
@@ -69,20 +72,33 @@ impl Socket {
         Some(Self(fd))
     }
 
-    fn accept(&self) -> Option<(Self, u32)> {
+    pub(crate) fn listen_wired(port: u16) -> Option<Self> {
+        Self::from_fd(unsafe { ports_tcp_listen_wired(port) })
+    }
+
+    pub(crate) fn connect(host: &CStr, port: u16) -> Option<Self> {
+        Self::from_fd(unsafe { ports_tcp_connect(host.as_ptr(), port) })
+    }
+
+    pub(crate) fn readable(&self, timeout_ms: u32) -> Option<bool> {
+        let result = unsafe { ports_tcp_poll(self.0, timeout_ms) };
+        (result >= 0).then_some(result > 0)
+    }
+
+    pub(crate) fn accept(&self) -> Option<(Self, u32)> {
         let mut peer = 0;
         let fd = unsafe { ports_tcp_accept(self.0, &mut peer) };
         Some((Self::from_fd(fd)?, peer))
     }
 
-    fn wired(&self) -> bool {
+    pub(crate) fn wired(&self) -> bool {
         let (mut local, mut wired) = (0, 0);
         (unsafe { ports_tcp_addresses(self.0, &mut local, &mut wired) })
             && wired != 0
             && local == wired
     }
 
-    fn receive(&self, buffer: &mut [u8], timeout_ms: u32) -> c_int {
+    pub(crate) fn receive(&self, buffer: &mut [u8], timeout_ms: u32) -> c_int {
         unsafe { ports_tcp_recv(self.0, buffer.as_mut_ptr(), buffer.len(), timeout_ms) }
     }
 
@@ -90,7 +106,7 @@ impl Socket {
         receive_exact(buffer, now, |buffer, wait| self.receive(buffer, wait))
     }
 
-    fn send_all(&self, mut buffer: &[u8]) -> bool {
+    pub(crate) fn send_all(&self, mut buffer: &[u8]) -> bool {
         while !buffer.is_empty() {
             let count = unsafe { ports_tcp_send(self.0, buffer.as_ptr(), buffer.len()) };
             if count <= 0 || count as usize > buffer.len() {
@@ -108,7 +124,7 @@ impl Drop for Socket {
     }
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     unsafe { esp_timer_get_time() }
 }
 
@@ -147,18 +163,32 @@ fn listener(port: u16, serve: fn(&Socket)) -> ! {
 }
 
 fn serve_modbus(socket: &Socket) {
+    serve_modbus_frames(socket, || true, false);
+}
+
+pub(crate) fn serve_modbus_frames(socket: &Socket, active: impl Fn() -> bool, stay_idle: bool) {
     let (mut request, mut reply) = ([0; MAX_TCP], [0; MAX_TCP]);
-    while socket.receive_exact(&mut request[..6]) {
+    while active() {
+        if stay_idle {
+            match socket.readable(150) {
+                Some(false) => continue,
+                Some(true) => (),
+                None => break,
+            }
+        }
+        if !socket.receive_exact(&mut request[..6]) {
+            break;
+        }
         let Ok(size) = tcp_length(&request[..6]) else {
             break;
         };
-        if !socket.receive_exact(&mut request[6..size]) {
+        if !socket.receive_exact(&mut request[6..size]) || !active() {
             break;
         }
         let Some(lease) = Lease::acquire(2, 250) else {
             break;
         };
-        if settings_port_mode(2) != 2 {
+        if settings_port_mode(2) != 2 || !active() {
             break;
         }
         let count = modbus::tcp_reply(&request[..size], &mut reply);

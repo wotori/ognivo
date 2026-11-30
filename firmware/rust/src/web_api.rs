@@ -279,7 +279,7 @@ fn start_trial(request: &Request) -> Response {
         .header(c"If-Match", &mut match_buf)
         .ok_or((428, "revision_required"))?;
     let revision = revision(header).ok_or((412, "stale_revision"))?;
-    let body = request.body(4096).ok_or((422, "invalid_config"))?;
+    let body = request.body(8192).ok_or((422, "invalid_config"))?;
     let result = settings::action("start", id, revision, &body)?;
     request.json(202, serde_json::to_vec(&result))
 }
