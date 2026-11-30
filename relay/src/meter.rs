@@ -124,3 +124,61 @@ pub async fn exchange(
     };
     Ok(Json(json!({"data_b64":STANDARD.encode(response)})).into_response())
 }
+
+pub async fn stream(
+    State(f): State<Arc<Fleet>>,
+    Path((id, port)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+    upgrade: axum::extract::WebSocketUpgrade,
+) -> Result<Response, Denied> {
+    let claims = f.authorize(&headers, id, "gateway.serial.raw")?;
+    if !matches!(port.as_str(), "rs232" | "rs485") {
+        return Err(Denied(422, "unknown_port"));
+    }
+    let (tx, mut samples) = {
+        let sessions = f.sessions.lock().unwrap();
+        let s = sessions.get(&id).ok_or(Denied(503, "offline"))?;
+        (s.work.clone(), s.samples.subscribe())
+    };
+    let channel = Uuid::new_v4().to_string();
+    let ttl = (claims.exp - time::OffsetDateTime::now_utc().unix_timestamp()).clamp(0, 60) as u64;
+    if ttl < 1 {
+        return Err(Denied(401, "token_expired"));
+    }
+    let opened = request(
+        &tx,
+        "serial.open",
+        json!({"port_id":port,"mode":"raw","channel_id":channel,"lease_ms":ttl*1000}),
+    )
+    .await?;
+    if opened["type"] != "serial.opened" || opened["body"]["channel_id"] != channel {
+        return Err(Denied(502, "invalid_channel"));
+    }
+    let limit = tokio::time::Instant::now() + Duration::from_secs(ttl);
+    Ok(upgrade.max_frame_size(4096).max_message_size(4096).on_upgrade(move|mut socket|async move{
+        use axum::extract::ws::Message;
+        let (mut incoming,mut outgoing)=(0u64,0u64);
+        loop{tokio::select!{
+            _=tokio::time::sleep_until(limit)=>break,
+            message=socket.recv()=>match message{
+                Some(Ok(Message::Binary(bytes))) if !bytes.is_empty() && bytes.len()<=4096=>{
+                    let sent=request(&tx,"serial.data",json!({"channel_id":channel,"seq":outgoing,"data_b64":STANDARD.encode(&bytes)})).await;
+                    if !sent.is_ok_and(|m|m["type"]=="serial.result"&&m["body"]["status"]=="ok"&&m["body"]["channel_id"]==channel){break;}
+                    outgoing+=1;
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,
+                _=>break,
+            },
+            sample=samples.recv()=>{
+                let Ok(row)=sample else{break};
+                if row["channel_id"]!=channel{continue;}
+                if row["seq"].as_u64()!=Some(incoming){break;}
+                let Ok(data)=STANDARD.decode(row["data_b64"].as_str().unwrap_or(""))else{break};
+                if data.is_empty()||data.len()>4096{break;}
+                if !matches!(tokio::time::timeout(Duration::from_secs(3),socket.send(Message::Binary(data.into()))).await,Ok(Ok(()))){break;}
+                incoming+=1;
+            }
+        }}
+        let _=request(&tx,"serial.close",json!({"channel_id":channel})).await;
+    }))
+}

@@ -66,7 +66,7 @@ fn default_units() -> Vec<u8> {
     alloc::vec![1]
 }
 impl Serial {
-    fn valid_permissions(&self) -> bool {
+    pub(crate) fn valid_permissions(&self) -> bool {
         self.allowed_unit_ids.len() <= 247
             && self
                 .allowed_unit_ids
@@ -180,7 +180,7 @@ impl Config {
         matches!(self.ports.rs232.mode.as_str(), "raw" | "disabled")
             && matches!(
                 self.ports.rs485.mode.as_str(),
-                "modbus_gateway" | "disabled"
+                "modbus_gateway" | "raw" | "disabled"
             )
             && self.ports.rs232.valid_permissions()
             && self.ports.rs485.valid_permissions()

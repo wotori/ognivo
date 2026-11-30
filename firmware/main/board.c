@@ -1,13 +1,8 @@
 #include "bootloader_random.h"
-#include "spool.h"
 #include "diagnostics.h"
 #include "board.h"
 #include "ports.h"
 #include "identity.h"
-#include "settings.h"
-#include "service_ap.h"
-#include "ota.h"
-esp_netif_t *ethernet;
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "driver/uart.h"
@@ -17,13 +12,14 @@ esp_netif_t *ethernet;
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
-#include "esp_ota_ops.h"
 #include "nvs_flash.h"
+
+esp_netif_t *ethernet;
 
 static void got_address(void *ctx, esp_event_base_t base, int32_t id, void *data)
 {
     diag_event(DIAG_ETHERNET_IP,true);
-        const ip_event_got_ip_t *event = data;
+    const ip_event_got_ip_t *event = data;
     ESP_LOGI("ethernet", "DHCP " IPSTR, IP2STR(&event->ip_info.ip));
 }
 
@@ -72,7 +68,7 @@ static void start_uart(uart_port_t port, int tx, int rx, int direction)
     }
 }
 
-void board_start(void)
+void board_hardware_start(void)
 {
     bootloader_random_enable();
     ESP_ERROR_CHECK(nvs_flash_init());
@@ -82,15 +78,9 @@ void board_start(void)
     start_uart(UART_NUM_2, RS485_TX, RS485_RX, RS485_DIR);
     start_ethernet();
     diag_event(DIAG_BOOT,true);
-        bool provisioned = identity_init();
-    spool_start();
-    ports_start();
-    if (provisioned && settings_init()) { management_start(); service_ap_start(); relay_start(); }
-    else ESP_LOGW("commissioning","factory or runtime unavailable, management disabled");
-    ota_boot_health();
 }
 
-void app_main(void)
+void board_commissioning_unavailable(void)
 {
-    ognivo_start();
+    ESP_LOGW("commissioning", "factory or runtime unavailable, management disabled");
 }

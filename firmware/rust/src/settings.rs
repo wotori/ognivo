@@ -4,6 +4,7 @@ use core::{
     ptr, slice,
 };
 use gateway_core::config::{endpoint, Config, Ethernet, Serial, Snapshot};
+use gateway_core::modbus_access::ModbusAccess;
 use serde_json::{json, Value};
 
 #[repr(C)]
@@ -13,13 +14,6 @@ struct Uart {
     parity: u8,
     stop: u8,
     enabled: u8,
-}
-#[repr(C)]
-struct Range {
-    first: u16,
-    last: u16,
-    unit: u8,
-    pad: u8,
 }
 #[repr(C)]
 struct Applied {
@@ -32,9 +26,7 @@ struct Applied {
     hosts: [[u8; 128]; 2],
     ports: [u16; 2],
     revision: u32,
-    units: [u8; 32],
-    writes: u32,
-    ranges: [Range; 16],
+    modbus: ModbusAccess,
 }
 extern "C" {
     fn settings_read(buf: *mut u8, cap: usize) -> i32;
@@ -42,6 +34,7 @@ extern "C" {
     fn settings_queue(value: *const Applied, trial: i32);
     fn settings_default_host() -> *const c_char;
     fn settings_default_port() -> u16;
+    fn settings_modbus_access(out: &mut ModbusAccess);
 }
 fn uart(p: &Serial) -> Uart {
     Uart {
@@ -53,7 +46,11 @@ fn uart(p: &Serial) -> Uart {
             _ => 0,
         },
         stop: p.stop_bits,
-        enabled: (p.mode != "disabled") as u8,
+        enabled: match p.mode.as_str() {
+            "raw" => 1,
+            "modbus_gateway" => 2,
+            _ => 0,
+        },
     }
 }
 fn queue(s: &Snapshot) {
@@ -68,30 +65,8 @@ fn queue(s: &Snapshot) {
         hosts: [[0; 128]; 2],
         ports: [0; 2],
         revision: s.revision,
-        units: [0; 32],
-        writes: 0,
-        ranges: core::array::from_fn(|_| Range {
-            first: 0,
-            last: 0,
-            unit: 0,
-            pad: 0,
-        }),
+        modbus: ModbusAccess::from_config(&c.ports.rs485).unwrap_or_default(),
     };
-    let policy = &c.ports.rs485;
-    for u in &policy.allowed_unit_ids {
-        out.units[(u / 8) as usize] |= 1 << (u % 8);
-    }
-    for f in &policy.allowed_write_functions {
-        out.writes |= 1 << f;
-    }
-    for (i, r) in policy.write_ranges.iter().enumerate() {
-        out.ranges[i] = Range {
-            unit: r.unit_id,
-            first: r.first_address,
-            last: r.last_address,
-            pad: 0,
-        };
-    }
     if let Ethernet::Static {
         address,
         prefix_length,
@@ -249,4 +224,11 @@ unsafe extern "C" fn ognivo_settings(
     ptr::copy_nonoverlapping(encoded.as_ptr(), out, encoded.len());
     *out.add(encoded.len()) = 0;
     status
+}
+
+#[no_mangle]
+pub extern "C" fn settings_permit(unit: u8, function: u8, first: u16, last: u16) -> bool {
+    let mut policy = ModbusAccess::default();
+    unsafe { settings_modbus_access(&mut policy) };
+    policy.permits(unit, function, first, last)
 }

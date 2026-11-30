@@ -415,6 +415,27 @@ paths:
             application/json:
               schema: *exchangeData
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/ports/{port}/stream:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+      - name: port
+        in: path
+        required: true
+        schema: { enum: [rs232, rs485] }
+    get:
+      tags: [Fleet]
+      operationId: streamSerialPort
+      summary: Открыть двунаправленный поток последовательного порта через WebSocket
+      description: >-
+        Требуется право gateway.serial.raw для организации устройства. Порт должен
+        работать в режиме raw. WebSocket передаёт бинарные блоки размером до 4096
+        байт. Аренда действует до 60 секунд и заканчивается при закрытии канала,
+        замене сессии или истечении токена. Запись автоматически не повторяется.
+      security: *fleetAccess
+      responses:
+        '101': { description: Установлено соединение WebSocket. }
+        default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     localSession: { type: apiKey, in: cookie, name: gateway_session }

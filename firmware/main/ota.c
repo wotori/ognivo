@@ -71,8 +71,7 @@ static int stage(size_t size,read_chunk_t read_chunk,void *source){
     const esp_partition_t *slot=esp_ota_get_next_update_partition(NULL);
     if(!slot||slot->address!=job.offset||size!=job.manifest.size)return 422;
     if(job.state!=WAITING&&job.state!=STAGED)return 409;
-    if(!port_claim(1,200))return 409;
-    if(!port_claim(2,200)){port_release(1);return 409;}
+    if(!port_claim_maintenance(200))return 409;
     __atomic_store_n(&progress,0,__ATOMIC_RELAXED);
     bool replay=job.state==STAGED;
     bool ok=replay||transition(RECEIVING,"");esp_ota_handle_t handle=0;
@@ -92,7 +91,7 @@ static int stage(size_t size,read_chunk_t read_chunk,void *source){
         strncmp(app.project_name,"ognivo-puls-g1",sizeof(app.project_name))==0&&
         strncmp(app.version,job.manifest.version,sizeof(app.version))==0&&app.secure_version==job.manifest.epoch;
     if(!replay&&!transition(ok?STAGED:WAITING,ok?"":"image_rejected"))ok=false;
-    port_release(2);port_release(1);diag_event(DIAG_OTA,ok);
+    port_release_maintenance();diag_event(DIAG_OTA,ok);
     return ok?200:422;
 }
 static int read_browser(void *r,char *buf,size_t n){return httpd_req_recv(r,buf,n);}

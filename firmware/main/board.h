@@ -12,5 +12,5 @@
 #define RS485_RX 16
 #define RS485_DIR 17
 
-void ognivo_start(void);
-void board_start(void);
+void board_hardware_start(void);
+void board_commissioning_unavailable(void);

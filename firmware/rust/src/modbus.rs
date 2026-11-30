@@ -1,9 +1,9 @@
+use crate::settings::settings_permit;
 use core::ffi::c_int;
 use gateway_protocol::modbus::{self, Error, Read, MAX_RTU, MAX_TCP, SHT30};
 
 extern "C" {
     fn bus_rtu(port: c_int, tx: *const u8, len: usize, reply: *mut u8, cap: usize) -> i32;
-    fn settings_permit(unit: u8, function: u8, first: u16, last: u16) -> bool;
     fn port_crc_error(port: c_int);
     fn board_sample(status: i32, temperature: i16, humidity: u16);
 }

@@ -70,8 +70,7 @@ static esp_err_t setup_network(const board_settings_t *s)
 }
 static bool apply(void)
 {
-    if (!port_claim(1,50)) return false;
-    if (!port_claim(2,50)){port_release(1);return false;}
+    if (!port_claim_maintenance(50)) return false;
     const board_settings_t before=settings_current();
     bool ok=true;
     for(int i=0;i<2;i++){
@@ -89,7 +88,7 @@ static bool apply(void)
         diag_event(DIAG_TRIAL,true);
         queued=false;
     }
-    port_release(2);port_release(1);return ok;
+    port_release_maintenance();return ok;
 }
 int settings_action(const char *op,const char *id,uint32_t base,const void *body,size_t n,char *out,size_t cap)
 {
@@ -125,12 +124,8 @@ bool settings_init(void)
     return xTaskCreate(watch,"cfg-watch",8192,NULL,4,NULL)==pdPASS;
 }
 
-bool settings_permit(uint8_t unit_id,uint8_t function,uint16_t first,uint16_t last){
-    if(!settings_ready()||unit_id==0||unit_id>247||function>16)return false;
-    board_settings_t s=settings_current();
-    if(!(s.units[unit_id/8]&(1U<<(unit_id%8))))return false;
-    if(function>=1 && function<=4)return true;
-    if(!(s.writes&(1U<<function)))return false;
-    for(int i=0;i<16;i++)if(s.ranges[i].unit==unit_id && first>=s.ranges[i].first && last<=s.ranges[i].last)return true;
-    return false;
+void settings_modbus_access(modbus_access_t *out) {
+    portENTER_CRITICAL(&mux);
+    *out = active.modbus;
+    portEXIT_CRITICAL(&mux);
 }

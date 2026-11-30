@@ -1,6 +1,7 @@
 mod fleet;
 mod meter;
 use futures_util::{SinkExt, StreamExt};
+use gateway_protocol::wss::{self, MAX_MESSAGE_BYTES as MAX, SUBPROTOCOL};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -30,8 +31,6 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 use x509_parser::prelude::*;
 type Error = Box<dyn std::error::Error + Send + Sync>;
-const SUBPROTOCOL: &str = "meteor.gateway.v1";
-const MAX: usize = 16384;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registration {
@@ -47,6 +46,7 @@ struct Session {
     generation: Uuid,
     stop: watch::Sender<bool>,
     work: tokio::sync::mpsc::Sender<meter::Operation>,
+    samples: tokio::sync::broadcast::Sender<Value>,
 }
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
 
@@ -98,7 +98,7 @@ struct Hello {
     v: u8,
     #[serde(rename = "type")]
     kind: String,
-    id: Uuid,
+    id: String,
     body: HelloBody,
 }
 #[derive(Deserialize)]
@@ -117,12 +117,12 @@ struct HelloBody {
 fn validate_hello(text: &str, id: Uuid, serial: &str) -> Result<(Uuid, HelloBody), Error> {
     let hello: Hello = serde_json::from_str(text)?;
     let b = &hello.body;
-    if hello.v != 1
+    if !wss::valid_envelope(hello.v, &hello.kind, &hello.id)
         || hello.kind != "hello"
         || b.device_id != id
         || b.serial != serial
         || b.model != gateway_protocol::MODEL
-        || !b.supported_versions.contains(&1)
+        || !b.supported_versions.contains(&wss::VERSION)
         || b.fw_version.is_empty()
         || b.hw_revision.is_empty()
         || b.boot_id.is_nil()
@@ -135,7 +135,7 @@ fn validate_hello(text: &str, id: Uuid, serial: &str) -> Result<(Uuid, HelloBody
     {
         return Err("invalid hello".into());
     }
-    Ok((hello.id, hello.body))
+    Ok((hello.id.parse()?, hello.body))
 }
 #[allow(clippy::result_large_err)]
 fn upgrade(req: &Request, mut res: Response) -> Result<Response, ErrorResponse> {
@@ -186,9 +186,10 @@ async fn serve(
     let (request, info) = validate_hello(&text, id, serial)?;
     let revision = info.config_revision;
     let generation = Uuid::new_v4();
-    let welcome = json!({"v":1,"type":"welcome","id":Uuid::new_v4(),"reply_to":request,"session_id":generation,"body":{
-        "telemetry":fleet.is_some(),"selected_version":1,"heartbeat_interval_s":20,"max_message_bytes":MAX,"max_data_chunk_bytes":4096,
-        "max_open_channels":2,"desired_config_revision":revision}});
+    let welcome = json!({"v":wss::VERSION,"type":"welcome","id":Uuid::new_v4(),"reply_to":request,"session_id":generation,"body":{
+        "telemetry":fleet.is_some(),"selected_version":wss::VERSION,"heartbeat_interval_s":20,"max_message_bytes":MAX,
+        "max_data_chunk_bytes":wss::MAX_CHUNK_BYTES,"max_open_channels":wss::MAX_OPEN_CHANNELS,"desired_config_revision":revision}});
+    let (samples, _) = tokio::sync::broadcast::channel(32);
     let (work, mut requests) = tokio::sync::mpsc::channel::<meter::Operation>(8);
     let mut waiting: HashMap<Uuid, tokio::sync::oneshot::Sender<Value>> = HashMap::new();
     let (stop, mut stopped) = watch::channel(false);
@@ -198,6 +199,7 @@ async fn serve(
             generation,
             stop,
             work,
+            samples: samples.clone(),
         },
     ) {
         let _ = old.stop.send(true);
@@ -223,7 +225,8 @@ async fn serve(
                     Some(Message::Ping(_) | Message::Pong(_))=>continue,
                     Some(Message::Text(txt))=>{
                         let msg:Value=serde_json::from_str(&txt)?;
-                        if msg["v"]!=1 || msg["id"].as_str().and_then(|s|Uuid::parse_str(s).ok()).is_none() ||
+                        let version=msg["v"].as_u64().and_then(|v|u8::try_from(v).ok()).unwrap_or_default();
+                        if !wss::valid_envelope(version,msg["type"].as_str().unwrap_or_default(),msg["id"].as_str().unwrap_or_default()) ||
                            msg["session_id"].as_str().and_then(|s|Uuid::parse_str(s).ok())!=Some(generation) {return Err("invalid session envelope".into());}
                         let response={let owners=sessions.lock().unwrap();
                         if owners.get(&id).is_none_or(|s|s.generation!=generation){return Err("superseded session".into());}
@@ -241,6 +244,7 @@ async fn serve(
                                 }
                                 messages
                             }
+                            Some("serial.data")=>{let _=samples.send(msg["body"].clone());vec![]},
                             Some("serial.opened"|"serial.result"|"serial.closed"|"error")=>{
                                 if let Some(k)=msg["reply_to"].as_str().and_then(|s|Uuid::parse_str(s).ok()){
                                     if let Some(tx)=waiting.remove(&k){let _=tx.send(msg.clone());}

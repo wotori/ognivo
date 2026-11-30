@@ -17,6 +17,7 @@ import uuid
 from cryptography.hazmat.primitives import hashes,serialization
 from cryptography.hazmat.primitives.asymmetric import rsa,padding
 from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 from bench_identity import build
 from meteor_exchange import crc16,exchange_rtu
@@ -32,6 +33,77 @@ def jwt(key,org,scope,expiry=300):
                               "organization":org,"scope":scope}).encode())
     msg=header+b"."+claims
     return (msg+b"."+segment(key.sign(msg,padding.PKCS1v15(),hashes.SHA256()))).decode()
+
+async def exercise_raw_stream(url, device, context, issuer, simulator, session_id, envelope):
+    stream_url = url.replace("https://", "wss://", 1) + f"/{device}/ports/rs232/stream"
+
+    def stream(token=None):
+        headers = {"Authorization": "Bearer " + token} if token else None
+        return connect(stream_url, ssl=context, additional_headers=headers, proxy=None, open_timeout=5)
+
+    for token, status in [
+        (None, 401),
+        (jwt(issuer, "bench", "gateway.meter.read"), 403),
+        (jwt(issuer, "other", "gateway.serial.raw"), 404),
+    ]:
+        try:
+            async with stream(token):
+                raise AssertionError(f"Unauthorized raw stream connected, expected HTTP {status}")
+        except InvalidStatus as error:
+            assert error.response.status_code == status, error.response
+
+    to_device = [bytes(range(256)), b"\x00\xff\x00"]
+    from_device = [b"\xfe\x00\x81\r\n", b"\x00\x03\x80"]
+
+    async def fleet_exchange():
+        async with stream(jwt(issuer, "bench", "gateway.serial.raw")) as socket:
+            for data in to_device:
+                await socket.send(data)
+            for expected in from_device:
+                assert await asyncio.wait_for(socket.recv(), 5) == expected
+
+    async def expect_operation(kind):
+        message = json.loads(await asyncio.wait_for(simulator.recv(), 5))
+        assert message["type"] == kind and message["session_id"] == session_id, message
+        return message
+
+    async def send(kind, body, replies_to=None):
+        message = envelope(kind, body) | {"session_id": session_id}
+        if replies_to:
+            message["reply_to"] = replies_to["id"]
+        await simulator.send(json.dumps(message))
+
+    fleet_client = asyncio.create_task(fleet_exchange())
+    try:
+        opened = await expect_operation("serial.open")
+        channel = opened["body"]["channel_id"]
+        uuid.UUID(channel)
+        assert opened["body"]["port_id"] == "rs232" and opened["body"]["mode"] == "raw"
+        assert 0 < opened["body"]["lease_ms"] <= 60000
+        await send("serial.opened", {"channel_id": channel}, opened)
+
+        for sequence, expected in enumerate(to_device):
+            write = await expect_operation("serial.data")
+            assert write["body"]["channel_id"] == channel and write["body"]["seq"] == sequence
+            assert base64.b64decode(write["body"]["data_b64"], validate=True) == expected
+            await send("serial.result", {"channel_id": channel, "status": "ok"}, write)
+
+        await send("serial.data", {"channel_id": str(uuid.uuid4()), "seq": 0, "data_b64": "AA=="})
+        for sequence, data in enumerate(from_device):
+            await send("serial.data", {
+                "channel_id": channel,
+                "seq": sequence,
+                "data_b64": base64.b64encode(data).decode(),
+            })
+
+        closed = await expect_operation("serial.close")
+        assert closed["body"]["channel_id"] == channel
+        await send("serial.closed", {"channel_id": channel}, closed)
+        await asyncio.wait_for(fleet_client, 5)
+    finally:
+        if not fleet_client.done():
+            fleet_client.cancel()
+        await asyncio.gather(fleet_client, return_exceptions=True)
 
 async def exercise(tmp):
     d=tmp/"unit";device,serial=build(d,"127.0.0.1",8443)
@@ -103,6 +175,7 @@ async def exercise(tmp):
                     result.update(status="ok",data_b64=base64.b64encode(expected).decode())
                 await ws.send(json.dumps(env(answer,result)|{"reply_to":message["id"],"session_id":sid}))
             assert await future==expected
+            await exercise_raw_stream(url, device, context, issuer, ws, sid, env)
             record={"record_id":str(uuid.uuid4()),"boot_id":hello["body"]["boot_id"],"profile_id":"sht30","unit_id":1,"quality":"good","monotonic_ms":250,"utc_epoch":None,"temperature_c":23.7,"humidity_percent":53.6}
             for _ in range(2):
                 packet=env("telemetry.batch",{"records":[record]})|{"session_id":sid}
@@ -140,4 +213,4 @@ async def exercise(tmp):
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as d:asyncio.run(exercise(Path(d)))
-    print("Fleet HTTPS/WSS, JWT, tenant permissions, revision, idempotency, delivery and restart passed")
+    print("Fleet HTTPS/WSS, JWT, tenant permissions, raw stream, revision, idempotency, delivery and restart passed")

@@ -27,7 +27,7 @@ function editField(parent,title,id,values) {
 for(const port of ["rs232","rs485"]) {
   const group=document.createElement("fieldset"), legend=document.createElement("legend");
   legend.textContent=port.toUpperCase();group.append(legend);
-  editField(group,"Режим",port+"_mode",[port==="rs232"?"raw":"modbus_gateway","disabled"]);
+  editField(group,"Режим",port+"_mode",port==="rs232"?["raw","disabled"]:["modbus_gateway","raw","disabled"]);
   editField(group,"Скорость, бит/с",port+"_baud_rate");
   editField(group,"Биты данных",port+"_data_bits",[7,8]);
   editField(group,"Чётность",port+"_parity",["none","even","odd"]);

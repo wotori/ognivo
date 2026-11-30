@@ -5,12 +5,17 @@
 
 typedef struct { uint32_t baud; uint8_t data, parity, stop, enabled; } uart_setting_t;
 typedef struct {
+    uint8_t units[32];
+    uint32_t writes;
+    struct { uint16_t first, last; uint8_t unit, reserved; } ranges[16];
+} modbus_access_t;
+typedef struct {
     uart_setting_t uart[2];
     uint32_t dhcp,address,mask,gateway,dns[2];
     char hosts[2][128];
     uint16_t ports[2];
     uint32_t revision;
-    uint8_t units[32];uint32_t writes;struct {uint16_t first,last;uint8_t unit,pad;} ranges[16];
+    modbus_access_t modbus;
 } board_settings_t;
 bool settings_init(void);
 uint32_t settings_epoch(void);

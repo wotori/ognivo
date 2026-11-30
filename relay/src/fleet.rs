@@ -43,6 +43,7 @@ pub struct Options {
 }
 #[derive(Deserialize)]
 pub(crate) struct Claims {
+    pub(crate) exp: i64,
     sub: String,
     organization: String,
     scope: String,
@@ -588,6 +589,10 @@ pub async fn start(
     });
     let routes = Router::new()
         .route("/api/v1/devices", get(list))
+        .route(
+            "/api/v1/devices/{id}/ports/{port}/stream",
+            get(crate::meter::stream),
+        )
         .route("/api/v1/devices/{id}/updates", post(schedule))
         .route("/device/v1/releases/{release}/image", get(download))
         .route(

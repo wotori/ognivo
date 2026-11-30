@@ -36,7 +36,10 @@ port_stats_t port_stats(int p)
     portEXIT_CRITICAL(&stats_lock);
     return copy;
 }
-int port_claim(int p, unsigned ms) { return xSemaphoreTake(lock[p], pdMS_TO_TICKS(ms)) == pdTRUE; }
+bool port_lock(int p, uint32_t ms)
+{
+    return (p == 1 || p == 2) && xSemaphoreTake(lock[p], pdMS_TO_TICKS(ms)) == pdTRUE;
+}
 void port_release(int p) { xSemaphoreGive(lock[p]); }
 
 int port_read(int p, void *buf, size_t cap, unsigned ms)
@@ -86,7 +89,7 @@ void board_sample(int status, int16_t t, uint16_t rh)
 static void poll_sensor(void *args)
 {
     for (;;) {
-        if (port_claim(2, 10)) { if (!settings_ready() || settings_current().uart[1].enabled) ognivo_sample(); port_release(2); }
+        if (port_claim(2, 10)) { if (!settings_ready() || (settings_current().uart[1].enabled==2 && settings_permit(1,4,0,1))) ognivo_sample(); port_release(2); }
         vTaskDelay(pdMS_TO_TICKS(10000));
     }
 }
@@ -119,7 +122,7 @@ static void serve_modbus(int fd)
         int size = ognivo_tcp_length(req);
         if (size < 8 || size > sizeof(req) || recv_exact(fd,req+6,size-6)<0) break;
         if (!port_claim(2,250)) break;
-        int count = settings_ready() && settings_current().uart[1].enabled ? ognivo_modbus(req,size,reply) : -1;
+        int count = settings_ready() && settings_current().uart[1].enabled==2 ? ognivo_modbus(req,size,reply) : -1;
         port_release(2);
         if (count <= 0 || !send_all(fd,reply,count)) break;
     }
@@ -169,10 +172,13 @@ static void listener(void *arg)
     }
 }
 
-void ports_start(void)
+void ports_init(void)
 {
     for (int p=1;p<=2;p++) { lock[p]=xSemaphoreCreateMutex(); ESP_ERROR_CHECK(lock[p]?ESP_OK:ESP_ERR_NO_MEM); }
     for(int p=1;p<=2;p++)ESP_ERROR_CHECK(xTaskCreate(monitor_uart,p==1?"uart1-events":"uart2-events",2048,(void*)(intptr_t)p,5,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
+}
+void ports_start(void)
+{
     nvs_handle_t h;
     if (nvs_open_from_partition("factory","board",NVS_READONLY,&h) == ESP_OK) {
         char ip[16]; size_t size=sizeof(ip);
