@@ -1,0 +1,16 @@
+#pragma once
+#include <stdint.h>
+#define ETH_MOSI 11
+#define ETH_MISO 12
+#define ETH_CLK 13
+#define ETH_CS 14
+#define ETH_RST 9
+#define ETH_IRQ 10
+#define RS232_TX 1
+#define RS232_RX 2
+#define RS485_TX 15
+#define RS485_RX 16
+#define RS485_DIR 17
+
+void ognivo_start(void);
+void board_start(void);

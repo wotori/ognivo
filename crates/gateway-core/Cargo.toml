@@ -1,0 +1,7 @@
+[package]
+name = "gateway-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gateway-protocol = { path = "../gateway-protocol" }
