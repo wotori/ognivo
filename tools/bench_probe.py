@@ -244,6 +244,28 @@ def compare(current, previous):
     }
 
 
+def verify_rollback(current, previous, job, requested_id):
+    restored = ("device", "revision", "config", "slot", "image")
+    if previous["format"] != current["format"] or any(
+        current[key] != previous[key] for key in restored
+    ):
+        raise ValueError("the previous application, slot and configuration must be restored")
+    if (
+        job["job_id"] != requested_id
+        or job["kind"] != "firmware_update"
+        or job["state"] != "rolled_back"
+        or job["reason"] != "previous_slot"
+        or job["active_slot"] != current["slot"]
+    ):
+        raise ValueError("firmware job did not record rollback to the previous slot")
+    return {
+        "job_id": requested_id,
+        "state": job["state"],
+        "reason": job["reason"],
+        "active_slot": job["active_slot"],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, help="gateway HTTPS name on the wired bench network")
@@ -251,8 +273,11 @@ def main():
     parser.add_argument("--image", required=True, type=Path)
     parser.add_argument("--rounds", default=10, type=int)
     parser.add_argument("--previous", type=Path, help="probe JSON for the other build")
+    parser.add_argument("--rollback-job", type=uuid.UUID, help="verify this OTA job against --previous")
     parser.add_argument("--out", required=True, type=Path, help="new JSON evidence file")
     args = parser.parse_args()
+    if args.rollback_job and args.previous is None:
+        parser.error("--rollback-job requires --previous")
     if not 1 <= args.rounds <= 20:
         parser.error("--rounds must be between 1 and 20")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,126}", args.host):
@@ -264,8 +289,12 @@ def main():
         with Gateway(args.host, args.ca) as gateway:
             gateway.login(getpass("Gateway admin password: "))
             evidence = run(gateway, args.host, expected, args.rounds)
-        if previous is not None:
-            evidence["comparison"] = compare(evidence, previous)
+            if args.rollback_job:
+                job_id = str(args.rollback_job)
+                job, _ = gateway.request("GET", f"/api/v1/jobs/{job_id}", 200)
+                evidence["rollback"] = verify_rollback(evidence, previous, job, job_id)
+            elif previous is not None:
+                evidence["comparison"] = compare(evidence, previous)
         with args.out.open("x") as report:
             json.dump(evidence, report, indent=2)
             report.write("\n")

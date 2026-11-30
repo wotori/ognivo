@@ -82,4 +82,32 @@ python tools/sign_release.py "dist/ognivo-puls-g1-$ver-app.bin" secrets/g1/relea
        --previous secrets/g1/m5-cmake.json --out secrets/g1/m5-cargo.json
    ```
 
-Дополните отчёт наблюдениями по W5500 и DHCP, таймингами RS-485 DE/RTS с логического анализатора, результатами конфликта WSS и прямого TCP и исходом OTA при обрыве питания. При испытании отката зафиксируйте предыдущий слот и идентификатор приложения, состояние задания после возврата и доступность прежней ревизии настроек. [Критерии M5](../TODO.md#m5-подтвердить-эквивалентность-на-железе-и-переключить-основную-сборку) · [OTA и откат ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/release-v5.5/esp32s3/api-reference/system/ota.html)
+Дополните отчёт наблюдениями по W5500 и DHCP, таймингами RS-485 DE/RTS с логического анализатора, результатами конфликта WSS и прямого TCP и исходом OTA при обрыве питания. [Критерии M5](../TODO.md#m5-подтвердить-эквивалентность-на-железе-и-переключить-основную-сборку) · [OTA и откат ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/release-v5.5/esp32s3/api-reference/system/ota.html)
+
+
+## Проверить откат после обрыва питания
+
+Используйте изолированную плату с проверенной конфигурацией и подтверждённой рабочей сборкой. Сохраните её отчёт `bench_probe.py` и соответствующий `-app.bin`. После успешного сравнения M5 для этого подходят `m5-cargo.json` и обычный Cargo-образ.
+
+Соберите и подпишите стендовый вариант. Этот режим создаёт приложение и контрольную сумму в `.local/bench-ota-hold/`.
+
+```sh
+bash tools/build-esp-idf.sh --bench-ota-hold
+ver=$(cat VERSION)
+lab=".local/bench-ota-hold/ognivo-puls-g1-$ver-esp-idf-bench-ota-hold"
+python tools/sign_release.py "$lab-app.bin" secrets/g1/release.key "$lab.jws" --version "$ver"
+```
+
+1. Откройте USB-журнал и загрузите стендовый JWS и приложение через браузер. Сохраните `job_id` из ответа `POST /api/v1/firmware/jobs` во вкладке Network инструментов разработчика. Дождитесь `staged`, затем активируйте образ.
+2. Дождитесь сообщения `OGNIVO BENCH OTA: PENDING_VERIFY, ready for power cut`. Приложение остаётся в этом состоянии до отключения питания. Отключите питание платы и восстановите его. Загрузчик выбирает предыдущую рабочую сборку. [Механизм отката ESP-IDF для ESP32-S3](https://docs.espressif.com/projects/esp-idf/en/v5.4.3/esp32s3/api-reference/system/ota.html)
+3. Установите UTC в сервисном окне и дождитесь возврата relay. В примере подставьте сохранённый идентификатор задания. Скрипт сверит восстановленный образ, слот и конфигурацию с предыдущим отчётом и проверит, что журнал задания зафиксировал `rolled_back`.
+
+   ```sh
+   job='<job_id>'
+   python tools/bench_probe.py --host g1-example.test --ca secrets/g1/ca.pem \
+       --image "dist/ognivo-puls-g1-$ver-esp-idf-app.bin" \
+       --previous secrets/g1/m5-cargo.json --rollback-job "$job" \
+       --out secrets/g1/m5-rollback.json
+   ```
+
+Для отдельной проверки обрыва во время записи отключите питание в ходе незавершённого PUT образа. После загрузки прежнего приложения проверьте задание в `/api/v1/jobs/{jobId}` и повторите запись с исходным JWS. Журнал должен вернуться в `awaiting_image`, а активный образ и подтверждённая конфигурация должны сохраниться. [Сценарии M5](../TODO.md#m5-подтвердить-эквивалентность-на-железе-и-переключить-основную-сборку)

@@ -3,6 +3,9 @@ name = "ognivo-puls-g1"
 version = "0.1.10"
 edition = "2021"
 
+[features]
+bench-ota-hold = ["ognivo-device/bench-ota-hold"]
+
 [dependencies]
 ognivo-device = { path = "../rust", features = ["idf-std"] }
 esp-idf-svc = "=0.53.0"

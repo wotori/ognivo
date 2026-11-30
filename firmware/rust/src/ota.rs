@@ -445,9 +445,27 @@ pub fn initialize() {
     publish(record);
 }
 
+#[cfg(feature = "bench-ota-hold")]
+fn hold_trial_for_power_cut() -> ! {
+    extern "C" {
+        fn esp_rom_printf(format: *const c_char, ...) -> c_int;
+    }
+
+    unsafe {
+        esp_rom_printf(c"OGNIVO BENCH OTA: PENDING_VERIFY, ready for power cut\n".as_ptr());
+    }
+    loop {
+        crate::serial_io::delay(1000);
+    }
+}
+
 pub fn boot_health(local_management_ready: bool) {
     let record = current();
     let pending = unsafe { ota_trial_pending() };
+    #[cfg(feature = "bench-ota-hold")]
+    if pending {
+        hold_trial_for_power_cut();
+    }
     let metadata_matches = record.is_some_and(|record| {
         slot(true).is_some_and(|slot| slot.address == record.offset)
             && image(ptr::null()).is_some_and(|running| running.matches(record.manifest))

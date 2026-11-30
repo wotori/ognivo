@@ -47,6 +47,23 @@ class BenchProbeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "confirmed configuration"):
             bench_probe.compare(current, prior)
 
+    def test_rollback_checks_journal_entry_and_restored_state(self):
+        before = {
+            "format": 1, "device": "board", "revision": 4, "config": "settings",
+            "slot": "ota_1", "image": {"build_id": "known"},
+        }
+        after = copy.deepcopy(before)
+        job = {
+            "job_id": "ota-job", "kind": "firmware_update", "state": "rolled_back",
+            "active_slot": "ota_1", "reason": "previous_slot",
+        }
+        self.assertEqual(bench_probe.verify_rollback(after, before, job, "ota-job")["state"], "rolled_back")
+        with self.assertRaisesRegex(ValueError, "did not record rollback"):
+            bench_probe.verify_rollback(after, before, {**job, "state": "rebooting"}, "ota-job")
+        for field, different in (("slot", "ota_0"), ("config", "other-settings"), ("image", {"build_id": "other"})):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "must be restored"):
+                bench_probe.verify_rollback({**after, field: different}, before, job, "ota-job")
+
     def test_sht30_validates_a_fragmented_modbus_reply(self):
         socket = Mock()
         packet = struct.pack(">HHHBBBHH", 5, 0, 7, 1, 4, 4, 215, 523)

@@ -9,6 +9,8 @@ crate-type = ["staticlib", "rlib"]
 [features]
 # Use the Rust standard library and startup provided by the ESP-IDF executable.
 idf-std = []
+# Standalone lab image that pauses before confirming the first OTA boot.
+bench-ota-hold = []
 
 [dependencies]
 serde_json = { version = "1", default-features = false, features=["alloc"] }
