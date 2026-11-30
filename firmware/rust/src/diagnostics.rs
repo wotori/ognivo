@@ -1,12 +1,7 @@
 use alloc::vec::Vec;
-use core::{
-    cell::UnsafeCell,
-    ffi::{c_int, c_void},
-};
+use core::{cell::UnsafeCell, ffi::c_int};
 use gateway_core::diagnostics::Journal;
 use gateway_protocol::wss::report::{Diagnostic, Level};
-
-use crate::reports::as_cjson;
 
 #[derive(Clone, Copy)]
 struct Event {
@@ -75,9 +70,4 @@ pub fn events() -> Vec<Diagnostic> {
             monotonic_ms: event.ms as u64,
         })
         .collect()
-}
-
-#[no_mangle]
-extern "C" fn diag_events() -> *mut c_void {
-    as_cjson(serde_json::to_vec(&events()))
 }

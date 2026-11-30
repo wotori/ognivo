@@ -1,9 +1,8 @@
-use alloc::{ffi::CString, string::String, vec::Vec};
+use alloc::string::String;
 use core::{
-    ffi::{c_char, c_void, CStr},
+    ffi::{c_char, CStr},
     fmt::Write,
     mem::MaybeUninit,
-    ptr,
 };
 use gateway_protocol::{
     wss::{
@@ -47,14 +46,6 @@ pub struct DeviceSnapshot {
 
 extern "C" {
     fn device_snapshot(out: *mut DeviceSnapshot);
-    fn cJSON_Parse(data: *const c_char) -> *mut c_void;
-}
-
-pub fn as_cjson(encoded: serde_json::Result<Vec<u8>>) -> *mut c_void {
-    let Some(encoded) = encoded.ok().and_then(|bytes| CString::new(bytes).ok()) else {
-        return ptr::null_mut();
-    };
-    unsafe { cJSON_Parse(encoded.as_ptr()) }
 }
 
 impl From<PortSnapshot> for PortStatus {
@@ -159,9 +150,4 @@ impl DeviceSnapshot {
             additional: Default::default(),
         }
     }
-}
-
-#[no_mangle]
-extern "C" fn device_status() -> *mut c_void {
-    as_cjson(serde_json::to_vec(&DeviceSnapshot::read().status()))
 }

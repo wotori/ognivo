@@ -6,6 +6,7 @@ mod channels;
 mod command_store;
 mod commands;
 mod diagnostics;
+mod identity;
 mod manifest;
 mod modbus;
 mod ota;
@@ -17,6 +18,7 @@ mod settings;
 mod tcp;
 mod telemetry;
 mod web_access;
+mod web_api;
 mod wss;
 
 static MAINTENANCE_ACTIVITY: gateway_core::maintenance::ActivityGate =
@@ -26,7 +28,6 @@ extern "C" {
     #[cfg(not(feature = "idf-std"))]
     fn board_hardware_start();
     fn board_commissioning_unavailable();
-    fn identity_init() -> bool;
     fn spool_start();
     fn ports_init();
     fn settings_init() -> bool;
@@ -61,7 +62,7 @@ pub extern "C" fn app_main() {
 /// hardware resources must outlive the firmware services.
 pub unsafe fn start_services() {
     unsafe {
-        let provisioned = identity_init();
+        let provisioned = identity::start();
         spool_start();
         ports_init();
         // Настройки применяются до запуска опроса, который может занять UART.

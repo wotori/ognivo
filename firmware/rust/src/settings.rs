@@ -3,7 +3,6 @@ use alloc::{string::ToString, vec};
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, c_int, CStr},
-    ptr, slice,
     sync::atomic::{AtomicU32, Ordering},
 };
 use gateway_core::{
@@ -464,45 +463,18 @@ fn execute(
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn settings_action(
-    op: *const c_char,
-    id: *const c_char,
-    base: u32,
-    body: *const u8,
-    len: usize,
-    out: *mut u8,
-    cap: usize,
-) -> i32 {
-    let Some(mut guard) = Access::take(1000) else {
-        return 503;
-    };
-    let s = |p| CStr::from_ptr(p).to_str().unwrap_or("");
-    let data = if len == 0 {
-        &[][..]
-    } else {
-        slice::from_raw_parts(body, len)
-    };
-    let (status, reply) = match execute(guard.runtime(), s(op), s(id), base, data, now()) {
-        Ok(v) => (200, v),
-        Err(e) => {
-            let code = match e {
-                "stale_revision" => 412,
-                "busy" | "conflict" | "no_such_trial" | "candidate_unavailable" => 409,
-                "not_found" => 404,
-                "storage" | "identity" => 503,
-                _ => 422,
-            };
-            (code, json!({"title":e,"status":code,"code":e}))
-        }
-    };
-    let encoded = reply.to_string();
-    if encoded.len() + 1 > cap {
-        return 503;
-    }
-    ptr::copy_nonoverlapping(encoded.as_ptr(), out, encoded.len());
-    *out.add(encoded.len()) = 0;
-    status
+pub fn action(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, (i32, &'static str)> {
+    let mut guard = Access::take(1000).ok_or((503, "storage"))?;
+    execute(guard.runtime(), op, id, base, data, now()).map_err(|error| {
+        let status = match error {
+            "stale_revision" => 412,
+            "busy" | "conflict" | "no_such_trial" | "candidate_unavailable" => 409,
+            "not_found" => 404,
+            "storage" | "identity" => 503,
+            _ => 422,
+        };
+        (status, error)
+    })
 }
 
 pub fn settings_permit(unit: u8, function: u8, first: u16, last: u16) -> bool {

@@ -1,36 +1,16 @@
 #include "identity.h"
-#include <ctype.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/time.h>
-#include "esp_random.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 
 device_identity_t unit;
 char boot_id[37];
-static bool time_set;
+char *identity_boot_id(void) { return boot_id; }
+const char *identity_device_id(void) { return unit.id; }
 
-void uuid_v4(char out[37])
+bool identity_load(void)
 {
-    uint8_t b[16];
-    esp_fill_random(b,sizeof(b));
-    b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128;
-    snprintf(out,37,"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-        b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
-}
-bool valid_uuid(const char *s)
-{
-    if (!s || strlen(s)!=36) return false;
-    for (int i=0;i<36;i++) {
-        if (i==8||i==13||i==18||i==23) { if (s[i]!='-') return false; }
-        else if (!isxdigit((unsigned char)s[i])) return false;
-    }
-    return true;
-}
-bool identity_init(void)
-{
-    uuid_v4(boot_id);
     if (nvs_flash_init_partition("factory")!=ESP_OK) return false;
     nvs_handle_t h;
     if (nvs_open_from_partition("factory","board",NVS_READONLY,&h)!=ESP_OK) return false;
@@ -41,24 +21,35 @@ bool identity_init(void)
     LOAD(local_cert,"local_cert"); LOAD(local_key,"local_key"); LOAD(client_cert,"client_cert"); LOAD(client_key,"client_key");
     LOAD(ca,"ca"); LOAD(release_pub,"release_pub");
     nvs_close(h);
-    return ok && valid_uuid(unit.id);
+    return ok;
 }
 
-bool trusted_time(void) { return __atomic_load_n(&time_set,__ATOMIC_ACQUIRE); }
-bool service_set_time(int64_t epoch)
+bool identity_clock_floor(int64_t *floor)
 {
-    if (epoch < 1704067200 || epoch > 4102444799) return false;
     nvs_handle_t h;
-    if (nvs_open("clock",NVS_READWRITE,&h)!=ESP_OK) return false;
-    int64_t floor=0;
-    esp_err_t err=nvs_get_i64(h,"floor",&floor);
-    bool ok=(err==ESP_OK || err==ESP_ERR_NVS_NOT_FOUND) && epoch>=floor;
-    if (ok) ok=nvs_set_i64(h,"floor",epoch)==ESP_OK && nvs_commit(h)==ESP_OK;
-    nvs_close(h);
-    if (ok) {
-        struct timeval tv={.tv_sec=epoch};
-        ok=settimeofday(&tv,NULL)==0;
-        __atomic_store_n(&time_set,ok,__ATOMIC_RELEASE);
+    esp_err_t error = nvs_open("clock", NVS_READONLY, &h);
+    if (error == ESP_OK) {
+        error = nvs_get_i64(h, "floor", floor);
+        nvs_close(h);
     }
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        *floor = 0;
+        return true;
+    }
+    return error == ESP_OK;
+}
+
+bool identity_store_clock_floor(int64_t epoch)
+{
+    nvs_handle_t h;
+    if (nvs_open("clock", NVS_READWRITE, &h) != ESP_OK) return false;
+    bool ok = nvs_set_i64(h, "floor", epoch) == ESP_OK && nvs_commit(h) == ESP_OK;
+    nvs_close(h);
     return ok;
+}
+
+bool identity_set_clock(int64_t epoch)
+{
+    struct timeval time = {.tv_sec = epoch};
+    return settimeofday(&time, NULL) == 0;
 }

@@ -28,6 +28,7 @@ pub fn session_cookie(cookies: &[u8]) -> Option<&[u8; TOKEN_LEN]> {
 
 type Token = [u8; TOKEN_LEN];
 
+#[derive(Clone)]
 pub struct Session {
     pub token: Token,
     pub csrf: Token,

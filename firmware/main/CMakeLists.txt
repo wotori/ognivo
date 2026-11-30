@@ -8,7 +8,7 @@ idf_component_register(
     SRCS ${ognivo_adapters}
     INCLUDE_DIRS "${ognivo_main}"
     REQUIRES esp_eth esp_netif esp_event esp_driver_spi esp_driver_gpio esp_driver_uart
-             nvs_flash app_update esp_timer json tcp_transport esp_app_format
+             nvs_flash app_update esp_timer tcp_transport esp_app_format
              esp_https_server esp_http_client esp_wifi esp_psram bootloader_support mbedtls
     EMBED_TXTFILES "${ognivo_web}/index.html" "${ognivo_web}/app.js" "${ognivo_web}/style.css"
     WHOLE_ARCHIVE

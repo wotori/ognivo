@@ -20,12 +20,9 @@ use gateway_protocol::{
     MODEL,
 };
 
-use crate::{
-    diagnostics::diag_event, manifest, port_access::Maintenance, reports::as_cjson,
-    MAINTENANCE_ACTIVITY,
-};
+use crate::{diagnostics::diag_event, manifest, port_access::Maintenance, MAINTENANCE_ACTIVITY};
 
-mod http;
+pub mod http;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -532,17 +529,6 @@ pub fn activation_pending() -> bool {
 
 pub fn report() -> Option<JobReport> {
     current().map(job_report)
-}
-
-#[no_mangle]
-unsafe extern "C" fn ota_lookup(id: *const c_char) -> *mut c_void {
-    current()
-        .filter(|record| {
-            id.is_null() || unsafe { CStr::from_ptr(id) }.to_bytes() == record.id().as_bytes()
-        })
-        .map_or(ptr::null_mut(), |record| {
-            as_cjson(serde_json::to_vec(&job_report(record)))
-        })
 }
 
 fn now() -> i64 {

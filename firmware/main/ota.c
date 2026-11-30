@@ -1,4 +1,3 @@
-#include "ota.h"
 #include "identity.h"
 #include "settings.h"
 #include "driver/uart.h"
@@ -24,7 +23,6 @@ typedef struct {
     char model[32], version[32];
 } ota_image_t;
 
-extern esp_err_t ognivo_ota_http(httpd_req_t *,const char *,size_t,unsigned);
 extern void ognivo_ota_download_task(void *);
 
 static SemaphoreHandle_t writers;
@@ -151,9 +149,3 @@ bool ota_spawn_download(void *download)
 }
 
 void ota_finish_task(void) { vTaskDelete(NULL); }
-
-esp_err_t ota_route(httpd_req_t *r)
-{
-    const unsigned method = r->method == HTTP_POST ? 1 : r->method == HTTP_PUT ? 2 : 0;
-    return ognivo_ota_http(r, r->uri, r->content_len, method);
-}

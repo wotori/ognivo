@@ -1,5 +1,5 @@
-use alloc::{ffi::CString, format, vec};
-use core::ffi::{c_char, c_int, CStr};
+use alloc::format;
+use core::ffi::{c_int, CStr};
 use gateway_core::{
     command_journal::{self, Decision, Request, Reservation},
     config::Config,
@@ -13,45 +13,15 @@ use gateway_protocol::{
 };
 use serde_json::Value;
 
-use crate::{command_store::CommandStore, diagnostics, ota};
+use crate::{command_store::CommandStore, diagnostics, ota, settings};
 
 extern "C" {
     fn relay_command_time(now: &mut i64) -> bool;
-    fn settings_action(
-        op: *const c_char,
-        id: *const c_char,
-        base: u32,
-        data: *const u8,
-        len: usize,
-        out: *mut u8,
-        cap: usize,
-    ) -> c_int;
     fn mbedtls_sha256(data: *const u8, count: usize, digest: *mut u8, sha224: c_int) -> c_int;
 }
 
-fn config(op: &CStr, id: &str, base: u32, data: &[u8]) -> Option<Value> {
-    let mut out = vec![0; 6144];
-    let id = CString::new(id).ok()?;
-    let code = unsafe {
-        settings_action(
-            op.as_ptr(),
-            id.as_ptr(),
-            base,
-            data.as_ptr(),
-            data.len(),
-            out.as_mut_ptr(),
-            out.len(),
-        )
-    };
-    if code != 200 {
-        return None;
-    }
-    let size = out.iter().position(|ch| *ch == 0)?;
-    serde_json::from_slice(&out[..size]).ok()
-}
-
 pub fn config_report() -> Option<ConfigReport<Config>> {
-    serde_json::from_value(config(c"config", "", 0, &[])?).ok()
+    serde_json::from_value(settings::action("config", "", 0, &[]).ok()?).ok()
 }
 
 fn rejected(id: &str, state: JobState, reason: &str) -> JobReport {
@@ -133,15 +103,18 @@ fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr) -> JobReport {
             config: value,
         } => {
             let payload = format!("{{\"config\":{}}}", value.get());
-            config_result(id, config(c"start", id, revision, payload.as_bytes()))
+            config_result(
+                id,
+                settings::action("start", id, revision, payload.as_bytes()).ok(),
+            )
         }
         RemoteCommand::Finish {
             confirm,
             target,
             revision,
         } => {
-            let op = if confirm { c"confirm_at" } else { c"cancel_at" };
-            config_result(id, config(op, target, revision, &[]))
+            let op = if confirm { "confirm_at" } else { "cancel_at" };
+            config_result(id, settings::action(op, target, revision, &[]).ok())
         }
         RemoteCommand::Update {
             release,
