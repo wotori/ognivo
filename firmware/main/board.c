@@ -1,7 +1,9 @@
+#include "diagnostics.h"
 #include "board.h"
 #include "ports.h"
 #include "identity.h"
 #include "settings.h"
+#include "service_ap.h"
 esp_netif_t *ethernet;
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -17,7 +19,8 @@ esp_netif_t *ethernet;
 
 static void got_address(void *ctx, esp_event_base_t base, int32_t id, void *data)
 {
-    const ip_event_got_ip_t *event = data;
+    diag_event(DIAG_ETHERNET_IP,true);
+        const ip_event_got_ip_t *event = data;
     ESP_LOGI("ethernet", "DHCP " IPSTR, IP2STR(&event->ip_info.ip));
 }
 
@@ -74,9 +77,10 @@ void board_start(void)
     start_uart(UART_NUM_1, RS232_TX, RS232_RX, UART_PIN_NO_CHANGE);
     start_uart(UART_NUM_2, RS485_TX, RS485_RX, RS485_DIR);
     start_ethernet();
-    bool provisioned = identity_init();
+    diag_event(DIAG_BOOT,true);
+        bool provisioned = identity_init();
     ports_start();
-    if (provisioned && settings_init()) relay_start();
+    if (provisioned && settings_init()) { management_start(); service_ap_start(); relay_start(); }
     else ESP_LOGW("commissioning","factory partition empty, management disabled");
 }
 

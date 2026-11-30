@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Огниво · Пульс G1</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
+<header><strong>Огниво</strong><span>Пульс G1</span><button id="logout" hidden>Выйти</button></header>
+<main><p id="notice" role="status" aria-live="polite"></p>
+<section id="auth"><h1>Вход в шлюз</h1><form id="login">
+<label>Пользователь<input name="username" value="admin" autocomplete="username" required></label>
+<label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+<button>Войти</button></form></section>
+<section id="change" hidden><h1>Пароль администратора</h1><form id="newpass"><label>Новый пароль, от 12 символов<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label><button>Сохранить пароль</button></form></section>
+<div id="dashboard" hidden>
+<section><h1>Состояние шлюза</h1><dl id="facts"></dl><button id="refresh">Обновить</button> <button id="clock">Передать время с компьютера</button></section>
+<section><h2>Последовательные порты</h2><div class="scroll"><table><thead><tr><th>Порт</th><th>Состояние</th><th>Приём, байт</th><th>Передача, байт</th><th>Тайм-ауты</th></tr></thead><tbody id="ports"></tbody></table></div></section>
+<section><h2>Конфигурация</h2><form id="configure"><label>Настройки сети и портов (JSON)<textarea id="conf" required spellcheck="false" rows="15"></textarea></label><button>Применить на 90 секунд</button></form>
+<div id="trial" hidden><p id="trialState"></p><button id="confirm">Подтвердить настройки</button> <button id="cancel">Вернуть прежние</button></div></section>
+<section><h2>Прошивка</h2><form id="firmware"><label>Подписанный манифест (.jws)<input name="manifest" type="file" accept=".jws" required></label>
+<label>Образ приложения (.bin)<input name="image" type="file" accept=".bin" required></label><button>Проверить и загрузить</button></form>
+<p id="otaState"></p><button id="activate" hidden>Активировать и перезагрузить</button></section>
+</div></main></html>

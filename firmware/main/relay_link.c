@@ -1,3 +1,4 @@
+#include "diagnostics.h"
 #include "identity.h"
 #include "ports.h"
 #include "settings.h"
@@ -104,7 +105,8 @@ static bool session(esp_transport_handle_t ws,char *buf)
     if (ok) strlcpy(sid,str_field(msg,"session_id"),sizeof(sid));
     cJSON_Delete(msg); if (!ok) return false;
     __atomic_store_n(&relay_online,true,__ATOMIC_RELEASE);
-    ESP_LOGI("relay","authenticated session established");
+    diag_event(DIAG_RELAY_UP,true);
+        ESP_LOGI("relay","authenticated session established");
     for (;;) {
         uuid_v4(request); msg=envelope("heartbeat",request,sid); b=cJSON_AddObjectToObject(msg,"body");
         cJSON_AddStringToObject(b,"boot_id",boot_id); cJSON_AddNumberToObject(b,"uptime_ms",esp_timer_get_time()/1000);
@@ -116,7 +118,8 @@ static bool session(esp_transport_handle_t ws,char *buf)
         for (int i=0;i<heartbeat*10 && config_epoch==settings_epoch();i++) vTaskDelay(pdMS_TO_TICKS(100));
         if (config_epoch!=settings_epoch()) break;
     }
-    __atomic_store_n(&relay_online,false,__ATOMIC_RELEASE);
+    diag_event(DIAG_RELAY_DOWN,false);
+        __atomic_store_n(&relay_online,false,__ATOMIC_RELEASE);
     return true;
 }
 static void relay_task(void *args)

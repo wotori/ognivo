@@ -1,5 +1,6 @@
 #include "ports.h"
 #include "settings.h"
+#include "identity.h"
 #include <errno.h>
 #include <string.h>
 #include "driver/uart.h"
@@ -140,7 +141,9 @@ static void listener(void *arg)
                 socklen_t plen = sizeof(peer);
                 int client = accept(fd,(struct sockaddr *)&peer,&plen);
                 if (client < 0) break;
-                if (peer.sin_addr.s_addr == bench_peer) {
+                struct sockaddr_in dst; socklen_t dlen=sizeof(dst); esp_netif_ip_info_t ip;
+                if (peer.sin_addr.s_addr == bench_peer && getsockname(client,(struct sockaddr *)&dst,&dlen)==0 &&
+                    esp_netif_get_ip_info(ethernet,&ip)==ESP_OK && dst.sin_addr.s_addr==ip.ip.addr) {
                     struct timeval timeout = {.tv_sec=2};
                     setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
                     setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));

@@ -1,3 +1,4 @@
+#include "diagnostics.h"
 #include "settings.h"
 #include "identity.h"
 #include "ports.h"
@@ -85,6 +86,7 @@ static bool apply(void)
     if (ok) {
         portENTER_CRITICAL(&mux);active=candidate;portEXIT_CRITICAL(&mux);
         __atomic_store_n(&active_valid,true,__ATOMIC_RELEASE);__atomic_add_fetch(&epoch,1,__ATOMIC_RELEASE);
+        diag_event(DIAG_TRIAL,true);
         queued=false;
     }
     port_release(2);port_release(1);return ok;
