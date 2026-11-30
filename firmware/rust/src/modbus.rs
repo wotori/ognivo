@@ -97,12 +97,10 @@ unsafe extern "C" fn ognivo_modbus(data: *const u8, size: usize, out: *mut u8) -
     response.map_or(-1, |x| x as i32)
 }
 
-#[no_mangle]
-unsafe extern "C" fn ognivo_allowed_read(data: *const u8, size: usize) -> bool {
-    if size != 8 {
+pub fn allowed_read(bytes: &[u8]) -> bool {
+    if bytes.len() != 8 {
         return false;
     }
-    let bytes = core::slice::from_raw_parts(data, size);
     settings_permit(bytes[0], bytes[1], 0, 0)
         && Read::checked(
             bytes[0],

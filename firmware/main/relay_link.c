@@ -1,16 +1,9 @@
-#include "ota.h"
-#include "spool.h"
-#include "channels.h"
-#include "commands.h"
 #include "diagnostics.h"
 #include "identity.h"
-#include "ports.h"
 #include "settings.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "cJSON.h"
-#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -20,14 +13,7 @@
 #include "freertos/task.h"
 
 #define FRAME_LIMIT 16384
-typedef struct {
-    uint32_t heartbeat;
-    size_t message_limit, chunk_limit, port_limit;
-    bool telemetry;
-    char sid[37];
-} negotiation_t;
-extern bool ognivo_wss_negotiate(const uint8_t *, size_t, const char *, negotiation_t *);
-extern bool ognivo_wss_validate(const uint8_t *, size_t, const negotiation_t *);
+extern bool ognivo_relay_session(esp_transport_handle_t ws, uint8_t *buf, const char *relay_host);
 bool relay_online;
 bool relay_command_time(int64_t *now)
 {
@@ -35,23 +21,22 @@ bool relay_command_time(int64_t *now)
     *now = time(NULL);
     return true;
 }
-static const char *str_field(const cJSON *o,const char *key)
+bool relay_send_text(esp_transport_handle_t ws, const uint8_t *data, size_t size)
 {
-    const char *s=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(o,key));
-    return s?s:"";
-}
-static bool send_message(esp_transport_handle_t ws,cJSON *message,size_t limit)
-{
-    char *s=cJSON_PrintUnformatted(message);
-    if (!s) return false;
-    size_t n=strlen(s);
-    bool ok=n<=limit && esp_transport_ws_send_raw(ws,WS_TRANSPORT_OPCODES_FIN|WS_TRANSPORT_OPCODES_TEXT,s,n,3000)==(int)n;
-    free(s);
-    return ok;
+    return esp_transport_ws_send_raw(ws, WS_TRANSPORT_OPCODES_FIN | WS_TRANSPORT_OPCODES_TEXT,
+        (const char *)data, size, 3000) == (int)size;
 }
 
-static size_t receive(esp_transport_handle_t ws,char *buf,size_t limit,int64_t until)
+void relay_link_changed(bool online)
 {
+    __atomic_store_n(&relay_online, online, __ATOMIC_RELEASE);
+    diag_event(online ? DIAG_RELAY_UP : DIAG_RELAY_DOWN, online);
+    if (online) ESP_LOGI("relay", "authenticated session established");
+}
+
+size_t relay_receive(esp_transport_handle_t ws,uint8_t *data,size_t limit,int64_t until)
+{
+    char *buf = (char *)data;
     size_t used=0;
     bool continuing=false;
     while (esp_timer_get_time()<until && used<limit) {
@@ -83,101 +68,10 @@ static size_t receive(esp_transport_handle_t ws,char *buf,size_t limit,int64_t u
     return 0;
 }
 
-static cJSON *envelope(const char *type,const char *id,const char *session)
-{
-    cJSON *o=cJSON_CreateObject();
-    cJSON_AddNumberToObject(o,"v",1); cJSON_AddStringToObject(o,"type",type); cJSON_AddStringToObject(o,"id",id);
-    if (session) cJSON_AddStringToObject(o,"session_id",session);
-    return o;
-}
-static bool session(esp_transport_handle_t ws,char *buf,const char *relay_host)
-{
-    char request[37]; uuid_v4(request);
-    cJSON *msg=envelope("hello",request,NULL);
-    cJSON *b=cJSON_AddObjectToObject(msg,"body");
-    cJSON_AddStringToObject(b,"device_id",unit.id); cJSON_AddStringToObject(b,"serial",unit.serial);
-    cJSON_AddStringToObject(b,"model","ognivo-puls-g1"); cJSON_AddStringToObject(b,"hw_revision","bench-1");
-    const esp_app_desc_t *app=esp_app_get_description();
-    char build[17]; for (int i=0;i<8;i++) snprintf(build+2*i,3,"%02x",app->app_elf_sha256[i]);
-    cJSON_AddStringToObject(b,"fw_version",app->version); cJSON_AddStringToObject(b,"build_id",build);
-    cJSON_AddStringToObject(b,"boot_id",boot_id); cJSON_AddStringToObject(b,"uplink","ethernet");
-    uint32_t config_epoch=settings_epoch();
-    cJSON_AddNumberToObject(b,"config_revision",settings_current().revision);
-    const int v[]={1}; const char *ports[]={"rs232","rs485"}; const char *caps[]={"status","web_config","signed_ota","remote_config","raw","exchange","modbus_gateway","telemetry","durable_jobs"};
-    cJSON_AddItemToObject(b,"supported_versions",cJSON_CreateIntArray(v,1));
-    cJSON_AddItemToObject(b,"ports",cJSON_CreateStringArray(ports,2));
-    cJSON_AddItemToObject(b,"capabilities",cJSON_CreateStringArray(caps,sizeof(caps)/sizeof(caps[0])));
-    bool ok=send_message(ws,msg,FRAME_LIMIT); cJSON_Delete(msg);
-    if (!ok) return false;
-    size_t received=receive(ws,buf,FRAME_LIMIT,esp_timer_get_time()+5000000);
-    negotiation_t cfg;
-    if(!received || !ognivo_wss_negotiate((const uint8_t *)buf,received,request,&cfg)) return false;
-    const char *sid=cfg.sid;
-    char batch_id[37]={0};
-    ognivo_channels_t *channels=ognivo_channels_new(cfg.port_limit,cfg.chunk_limit);
-    __atomic_store_n(&relay_online,true,__ATOMIC_RELEASE);
-    diag_event(DIAG_RELAY_UP,true);
-        ESP_LOGI("relay","authenticated session established");
-    int64_t next=0,last_ack=esp_timer_get_time();
-    char heartbeat_requests[3][37]={0};unsigned count=0;
-    while(ok && config_epoch==settings_epoch()){
-        int64_t now=esp_timer_get_time();ognivo_channels_expire(channels);
-        if(now-last_ack>(int64_t)cfg.heartbeat*3000000)break;
-        if(now>=next){
-            char *current=heartbeat_requests[count++%3];uuid_v4(current);
-            msg=envelope("heartbeat",current,sid);b=cJSON_AddObjectToObject(msg,"body");
-            cJSON_AddStringToObject(b,"boot_id",boot_id);cJSON_AddNumberToObject(b,"uptime_ms",now/1000);
-            cJSON *update=ota_lookup(NULL);if(update)cJSON_AddItemToObject(b,"firmware_job",update);
-            cJSON_AddItemToObject(b,"status",device_status());cJSON_AddItemToObject(b,"config",device_config());
-            ok=send_message(ws,msg,cfg.message_limit);cJSON_Delete(msg);if(!ok)break;
-            if(cfg.telemetry){
-                cJSON *batch=spool_batch();
-                if(batch){if(!batch_id[0])uuid_v4(batch_id);cJSON *packet=envelope("telemetry.batch",batch_id,sid);
-                    cJSON_AddItemToObject(packet,"body",batch);ok=send_message(ws,packet,cfg.message_limit);cJSON_Delete(packet);if(!ok)break;
-                }
-            }
-            next=now+(int64_t)cfg.heartbeat*1000000;
-        }
-        for(int p=1;p<=2&&ok;p++){
-            cJSON *chunk=channel_sample(channels,p);if(!chunk)continue;char mid[37];uuid_v4(mid);
-            cJSON *packet=envelope("serial.data",mid,sid);cJSON_AddItemToObject(packet,"body",chunk);
-            ok=send_message(ws,packet,cfg.message_limit);cJSON_Delete(packet);
-        }
-        if(!ok)break;
-        int ready=esp_transport_poll_read(ws,10);if(ready<0)break;if(!ready)continue;
-        received=receive(ws,buf,cfg.message_limit,now+3000000);
-        if(!received || !ognivo_wss_validate((const uint8_t *)buf,received,&cfg)) break;
-        cJSON *command=cJSON_ParseWithLengthOpts(buf,received+1,NULL,true);
-        if(!command) break;
-        const char *kind=str_field(command,"type");
-        if(!strcmp(kind,"telemetry.ack")){
-            if(batch_id[0]&&!strcmp(str_field(command,"reply_to"),batch_id)){
-                spool_ack(cJSON_GetObjectItem(cJSON_GetObjectItem(command,"body"),"record_ids"));batch_id[0]=0;
-            }
-        }else if(!strcmp(kind,"status")){
-            const char *reply_to=str_field(command,"reply_to");
-            for(int i=0;i<3;i++)if(heartbeat_requests[i][0]&&!strcmp(heartbeat_requests[i],reply_to)){
-                last_ack=esp_timer_get_time();heartbeat_requests[i][0]=0;break;
-            }
-        }else{
-            const char *response_type="job.result";cJSON *body;
-            if(!strncmp(kind,"serial.",7))body=channel_command(channels,command,&response_type);
-            else body=run_remote_job((const uint8_t *)buf,received,relay_host);
-            char rid[37];uuid_v4(rid);cJSON *reply=envelope(response_type,rid,sid);
-            cJSON_AddStringToObject(reply,"reply_to",str_field(command,"id"));cJSON_AddItemToObject(reply,"body",body);
-            ok=send_message(ws,reply,cfg.message_limit);cJSON_Delete(reply);
-        }
-        cJSON_Delete(command);
-    }
-    ognivo_channels_free(channels);
-    diag_event(DIAG_RELAY_DOWN,false);
-        __atomic_store_n(&relay_online,false,__ATOMIC_RELEASE);
-    return true;
-}
 static void relay_task(void *args)
 {
     int backoff=1; unsigned next=0;
-    char *buf=malloc(FRAME_LIMIT+1);
+    uint8_t *buf=malloc(FRAME_LIMIT+1);
     if (!buf) {vTaskDelete(NULL);return;}
     for (;;) {
         esp_netif_ip_info_t ip;
@@ -192,7 +86,7 @@ static void relay_task(void *args)
             esp_transport_ssl_set_client_key_data(tls,unit.client_key,strlen(unit.client_key));
             esp_transport_ws_set_path(ws,"/device/v1/connect");
             if (esp_transport_ws_set_subprotocol(ws,"meteor.gateway.v1")==ESP_OK &&
-                esp_transport_connect(ws,cfg.hosts[selected],cfg.ports[selected],5000)==0 && session(ws,buf,cfg.hosts[selected])) backoff=1;
+                esp_transport_connect(ws,cfg.hosts[selected],cfg.ports[selected],5000)==0 && ognivo_relay_session(ws,buf,cfg.hosts[selected])) backoff=1;
             esp_transport_close(ws); esp_transport_destroy(ws);
         }
         if (tls) esp_transport_destroy(tls);

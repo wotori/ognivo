@@ -1,0 +1,48 @@
+#include "esp_app_desc.h"
+#include "esp_heap_caps.h"
+#include "esp_ota_ops.h"
+#include "identity.h"
+#include "ports.h"
+#include "settings.h"
+#include "spool.h"
+#include <string.h>
+
+typedef struct {
+    port_stats_t counters;
+    bool enabled;
+    bool busy;
+} port_snapshot_t;
+
+typedef struct {
+    const char *id, *serial, *boot, *version, *slot;
+    port_snapshot_t ports[2];
+    uint32_t revision, dropped, internal_free, internal_minimum, psram_free;
+    uint8_t build[8];
+    bool online, time_trusted;
+} device_snapshot_t;
+
+void device_snapshot(device_snapshot_t *out)
+{
+    const esp_partition_t *slot = esp_ota_get_running_partition();
+    const esp_app_desc_t *app = esp_app_get_description();
+    const board_settings_t config = settings_current();
+    *out = (device_snapshot_t){
+        .id = unit.id, .serial = unit.serial, .boot = boot_id, .version = app->version,
+        .slot = slot ? slot->label : "unknown",
+        .revision = config.revision,
+        .dropped = spool_dropped(),
+        .internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        .internal_minimum = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        .psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        .online = __atomic_load_n(&relay_online, __ATOMIC_ACQUIRE),
+        .time_trusted = trusted_time(),
+    };
+    memcpy(out->build, app->app_elf_sha256, sizeof(out->build));
+    for (int i = 0; i < 2; ++i) {
+        out->ports[i] = (port_snapshot_t){
+            .counters = port_stats(i + 1),
+            .enabled = config.uart[i].enabled != 0,
+            .busy = port_busy(i + 1),
+        };
+    }
+}

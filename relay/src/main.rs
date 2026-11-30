@@ -168,8 +168,17 @@ async fn serve(
         desired_config_revision: revision,
         telemetry: fleet.is_some(),
     };
-    let welcome = json!({"v":wss::VERSION,"type":"welcome","id":Uuid::new_v4(),"reply_to":request,"session_id":generation,"body":negotiated});
     let session_id = generation.to_string();
+    let welcome = wss::encode(
+        "welcome",
+        &Uuid::new_v4().to_string(),
+        Some(&session_id),
+        Some(&request.to_string()),
+        negotiated,
+        MAX,
+    )
+    .map_err(|_| "encode welcome")?;
+    let welcome = String::from_utf8(welcome)?;
     let (samples, _) = tokio::sync::broadcast::channel(32);
     let (work, mut requests) = tokio::sync::mpsc::channel::<meter::Operation>(8);
     let mut waiting: HashMap<Uuid, tokio::sync::oneshot::Sender<Value>> = HashMap::new();
@@ -186,7 +195,7 @@ async fn serve(
         let _ = old.stop.send(true);
     }
     let result:Result<(),Error>=async{
-        timeout(Duration::from_secs(5),ws.send(Message::text(welcome.to_string()))).await??;
+        timeout(Duration::from_secs(5),ws.send(Message::text(welcome))).await??;
         eprintln!("online {id} {generation}");
         let mut last=Instant::now();
         let mut tick=interval(Duration::from_secs(20));
@@ -207,19 +216,19 @@ async fn serve(
                     Some(Message::Text(txt))=>{
                         let frame=wss::Frame::decode(txt.as_bytes(),MAX).map_err(|_|"invalid session envelope")?;
                         frame.in_session(&session_id).map_err(|_|"invalid session id")?;
-                        frame.validate_relay_input().map_err(|_|"invalid device payload")?;
-                        let msg:Value=serde_json::from_str(&txt)?;
                         let response={let owners=sessions.lock().unwrap();
                         if owners.get(&id).is_none_or(|s|s.generation!=generation){return Err("superseded session".into());}
-                        match msg["type"].as_str() {
-                            Some("heartbeat"|"status")=>{last=Instant::now();
-                                let ack=json!({"v":1,"type":"status","id":Uuid::new_v4(),"session_id":generation,"reply_to":msg["id"],"body":{"online":true}});
+                        match frame.kind {
+                            "heartbeat"|"status"=>{
+                                let heartbeat=frame.heartbeat::<Value>().map_err(|_|"invalid heartbeat")?;
+                                last=Instant::now();
+                                let ack=json!({"v":1,"type":"status","id":Uuid::new_v4(),"session_id":generation,"reply_to":frame.id,"body":{"online":true}});
                                 let mut messages=vec![ack];
                                 if let Some(f)=&fleet{
-                                    if let Some(update)=msg["body"].get("firmware_job"){f.reconcile_ota(id,update)?;}
-                                    if let Some(status)=msg["body"].get("status"){
-                                        if status["device_id"]!=id.to_string() || status["serial"]!=*serial {return Err("status identity mismatch".into());}
-                                        f.observe(id,status,msg["body"].get("config"))?;
+                                    if let Some(update)=heartbeat.firmware_job{f.reconcile_ota(id,update)?;}
+                                    if let Some(status)=heartbeat.status{
+                                        if status.device_id!=id.to_string() || status.serial!=*serial {return Err("status identity mismatch".into());}
+                                        f.observe(id,status,heartbeat.config)?;
                                     }
                                     if resume_jobs {
                                         f.resume_unanswered(id)?;
@@ -229,18 +238,29 @@ async fn serve(
                                 }
                                 messages
                             }
-                            Some("serial.data")=>{let _=samples.send(msg["body"].clone());vec![]},
-                            Some("serial.opened"|"serial.result"|"serial.closed"|"error")=>{
-                                if let Some(k)=msg["reply_to"].as_str().and_then(|s|Uuid::parse_str(s).ok()){
-                                    if let Some(tx)=waiting.remove(&k){let _=tx.send(msg.clone());}
+                            "serial.data"=>{
+                                frame.validate_relay_input().map_err(|_|"invalid serial data")?;
+                                let _=samples.send(serde_json::from_str(frame.body.get())?);
+                                vec![]
+                            },
+                            "serial.opened"|"serial.result"|"serial.closed"|"error"=>{
+                                frame.validate_relay_input().map_err(|_|"invalid serial result")?;
+                                if let Some(k)=frame.reply_to.and_then(|s|Uuid::parse_str(s).ok()){
+                                    if let Some(tx)=waiting.remove(&k){let _=tx.send(serde_json::from_str(&txt)?);}
                                 }
                                 vec![]
                             }
-                            Some("telemetry.batch")=>{
-                                let f=fleet.as_ref().ok_or("telemetry not negotiated")?;let ids=f.store_batch(id,&msg["body"])?;
-                                vec![json!({"v":1,"type":"telemetry.ack","id":Uuid::new_v4(),"session_id":generation,"reply_to":msg["id"],"body":{"record_ids":ids}})]
+                            "telemetry.batch"=>{
+                                frame.validate_relay_input().map_err(|_|"invalid telemetry")?;
+                                let f=fleet.as_ref().ok_or("telemetry not negotiated")?;
+                                let ids=f.store_batch(id,&serde_json::from_str(frame.body.get())?)?;
+                                vec![json!({"v":1,"type":"telemetry.ack","id":Uuid::new_v4(),"session_id":generation,"reply_to":frame.id,"body":{"record_ids":ids}})]
                             }
-                            Some("job.result")=>{if let Some(f)=&fleet{f.result(id,&msg)?;}vec![]},
+                            "job.result"=>{
+                                let report=frame.job_result().map_err(|_|"invalid job result")?;
+                                if let Some(f)=&fleet{f.result(id,report)?;}
+                                vec![]
+                            },
                             _=>return Err("unsupported operation".into()),
                         }};
                         for m in response{timeout(Duration::from_secs(5),ws.send(Message::text(m.to_string()))).await??;}

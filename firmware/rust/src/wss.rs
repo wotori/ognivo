@@ -1,59 +1,307 @@
-use core::{
-    ffi::{c_char, CStr},
-    slice,
+use alloc::vec::Vec;
+use core::ffi::{c_char, c_int, c_void, CStr};
+use gateway_protocol::wss::{
+    self, report::Heartbeat, Frame, Welcome, WireError, MAX_MESSAGE_BYTES,
 };
-use gateway_protocol::wss::{Frame, MAX_MESSAGE_BYTES};
 
-#[repr(C)]
-pub struct Negotiation {
-    heartbeat: u32,
-    message_limit: usize,
-    chunk_limit: usize,
-    port_limit: usize,
-    telemetry: bool,
-    sid: [u8; 37],
+use crate::{channels::Channels, commands, ota, reports::DeviceSnapshot, telemetry};
+
+type Buffer = [u8; MAX_MESSAGE_BYTES + 1];
+
+extern "C" {
+    fn esp_timer_get_time() -> i64;
+    fn uuid_v4(out: *mut c_char);
+    fn settings_epoch() -> u32;
+    fn esp_transport_poll_read(ws: *mut c_void, timeout_ms: c_int) -> c_int;
+    fn relay_send_text(ws: *mut c_void, data: *const u8, len: usize) -> bool;
+    fn relay_receive(ws: *mut c_void, data: *mut u8, limit: usize, until: i64) -> usize;
+    fn relay_link_changed(online: bool);
 }
 
-/// Освобождать буфер после возврата можно сразу. Результат содержит свои копии.
-#[no_mangle]
-unsafe extern "C" fn ognivo_wss_negotiate(
-    data: *const u8,
-    len: usize,
-    request: *const c_char,
-    out: &mut Negotiation,
-) -> bool {
-    let Ok(request) = CStr::from_ptr(request).to_str() else {
+#[derive(Clone, Copy)]
+struct PacketId([u8; 37]);
+
+impl PacketId {
+    fn new() -> Self {
+        let mut bytes = [0; 37];
+        unsafe { uuid_v4(bytes.as_mut_ptr().cast()) };
+        Self(bytes)
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0[..36]).unwrap_or_default()
+    }
+}
+
+struct Transport(*mut c_void);
+
+impl Transport {
+    fn send(&self, packet: Result<Vec<u8>, WireError>) -> bool {
+        packet.is_ok_and(|packet| unsafe { relay_send_text(self.0, packet.as_ptr(), packet.len()) })
+    }
+
+    fn receive<'a>(
+        &self,
+        buffer: &'a mut Buffer,
+        limit: usize,
+        until: i64,
+    ) -> Result<Frame<'a>, WireError> {
+        let count = unsafe { relay_receive(self.0, buffer.as_mut_ptr(), limit, until) };
+        if count > limit {
+            return Err(WireError::Size);
+        }
+        Frame::decode(&buffer[..count], limit)
+    }
+}
+
+struct Online;
+
+impl Online {
+    fn start() -> Self {
+        unsafe { relay_link_changed(true) };
+        Self
+    }
+}
+
+impl Drop for Online {
+    fn drop(&mut self) {
+        unsafe { relay_link_changed(false) };
+    }
+}
+
+struct Heartbeats {
+    interval_us: i64,
+    last_ack: i64,
+    next_at: i64,
+    pending: [Option<PacketId>; 3],
+    next_slot: usize,
+}
+
+impl Heartbeats {
+    fn new(now: i64, interval_seconds: u8) -> Self {
+        Self {
+            interval_us: i64::from(interval_seconds) * 1_000_000,
+            last_ack: now,
+            next_at: 0,
+            pending: [None; 3],
+            next_slot: 0,
+        }
+    }
+
+    fn expired(&self, now: i64) -> bool {
+        now.saturating_sub(self.last_ack) > self.interval_us * 3
+    }
+
+    fn sent(&mut self, id: PacketId, now: i64) {
+        self.pending[self.next_slot] = Some(id);
+        self.next_slot = (self.next_slot + 1) % self.pending.len();
+        self.next_at = now.saturating_add(self.interval_us);
+    }
+
+    fn acknowledge(&mut self, reply_to: &str, now: i64) {
+        if let Some(slot) = self
+            .pending
+            .iter_mut()
+            .find(|id| id.is_some_and(|id| id.as_str() == reply_to))
+        {
+            self.last_ack = now;
+            *slot = None;
+        }
+    }
+}
+
+fn now() -> i64 {
+    unsafe { esp_timer_get_time() }
+}
+
+fn session(transport: Transport, buffer: &mut Buffer, relay_host: &CStr) -> bool {
+    let request = PacketId::new();
+    let configuration_epoch = unsafe { settings_epoch() };
+    let snapshot = DeviceSnapshot::read();
+    let boot_id = snapshot.boot_id();
+    if !transport.send(wss::encode(
+        "hello",
+        request.as_str(),
+        None,
+        None,
+        snapshot.hello(),
+        MAX_MESSAGE_BYTES,
+    )) {
+        return false;
+    }
+    let Ok(welcome) = transport.receive(buffer, MAX_MESSAGE_BYTES, now() + 5_000_000) else {
         return false;
     };
-    let Ok(frame) = Frame::decode(slice::from_raw_parts(data, len), MAX_MESSAGE_BYTES) else {
+    let Ok(config) = welcome.welcome(request.as_str()) else {
         return false;
     };
-    let Ok(welcome) = frame.welcome(request) else {
+    let Some(session_id) = welcome.session_id.map(alloc::string::String::from) else {
         return false;
     };
-    let Some(sid) = frame.session_id else {
-        return false;
-    };
-    let mut id = [0; 37];
-    id[..36].copy_from_slice(sid.as_bytes());
-    *out = Negotiation {
-        heartbeat: welcome.heartbeat_interval_s.into(),
-        message_limit: welcome.max_message_bytes,
-        chunk_limit: welcome.max_data_chunk_bytes,
-        port_limit: welcome.max_open_channels,
-        telemetry: welcome.telemetry,
-        sid: id,
-    };
+    let _online = Online::start();
+    let channels = Channels::new(config.max_open_channels, config.max_data_chunk_bytes);
+    let interval = config.heartbeat_interval_s;
+    ActiveSession {
+        transport,
+        id: session_id,
+        boot_id,
+        configuration_epoch,
+        config,
+        channels,
+        heartbeats: Heartbeats::new(now(), interval),
+        batch_in_flight: None,
+        relay_host,
+    }
+    .run(buffer);
     true
 }
 
+struct ActiveSession<'a> {
+    transport: Transport,
+    id: alloc::string::String,
+    boot_id: alloc::string::String,
+    configuration_epoch: u32,
+    config: Welcome,
+    channels: Channels,
+    heartbeats: Heartbeats,
+    batch_in_flight: Option<PacketId>,
+    relay_host: &'a CStr,
+}
+
+impl ActiveSession<'_> {
+    fn heartbeat(&mut self, time: i64) -> bool {
+        let id = PacketId::new();
+        let sid = Some(self.id.as_str());
+        let limit = self.config.max_message_bytes;
+        let status = Heartbeat {
+            boot_id: Some(self.boot_id.clone()),
+            uptime_ms: Some((time / 1000) as u64),
+            status: Some(DeviceSnapshot::read().status()),
+            config: commands::config_report(),
+            firmware_job: ota::report(),
+        };
+        if !self.transport.send(wss::encode(
+            "heartbeat",
+            id.as_str(),
+            sid,
+            None,
+            status,
+            limit,
+        )) {
+            return false;
+        }
+        self.heartbeats.sent(id, time);
+        if self.config.telemetry {
+            if let Some(batch) = telemetry::offer() {
+                let id = self.batch_in_flight.get_or_insert_with(PacketId::new);
+                return self.transport.send(wss::encode(
+                    "telemetry.batch",
+                    id.as_str(),
+                    sid,
+                    None,
+                    batch,
+                    limit,
+                ));
+            }
+        }
+        true
+    }
+
+    fn run(mut self, buffer: &mut Buffer) {
+        let limit = self.config.max_message_bytes;
+        while unsafe { settings_epoch() } == self.configuration_epoch {
+            let time = now();
+            self.channels.expire();
+            if self.heartbeats.expired(time)
+                || time >= self.heartbeats.next_at && !self.heartbeat(time)
+            {
+                break;
+            }
+            if !(0..2).all(|index| {
+                self.channels.sample(index).is_none_or(|sample| {
+                    self.transport
+                        .send(sample.encode(PacketId::new().as_str(), &self.id, limit))
+                })
+            }) {
+                break;
+            }
+            let ready = unsafe { esp_transport_poll_read(self.transport.0, 10) };
+            if ready < 0 {
+                break;
+            }
+            if ready == 0 {
+                continue;
+            }
+            let Ok(frame) = self.transport.receive(buffer, limit, time + 3_000_000) else {
+                break;
+            };
+            if frame.in_session(&self.id).is_err() || !self.handle(&frame) {
+                break;
+            }
+        }
+    }
+
+    fn handle(&mut self, frame: &Frame<'_>) -> bool {
+        let limit = self.config.max_message_bytes;
+        match frame.kind {
+            "telemetry.ack" => {
+                let Ok(ack) = frame.telemetry_ack() else {
+                    return false;
+                };
+                if self
+                    .batch_in_flight
+                    .is_some_and(|id| frame.reply_to == Some(id.as_str()))
+                {
+                    telemetry::acknowledge(&ack.record_ids);
+                    self.batch_in_flight = None;
+                }
+                true
+            }
+            "status" => {
+                let Some(reply_to) = frame.reply_to else {
+                    return false;
+                };
+                self.heartbeats.acknowledge(reply_to, now());
+                true
+            }
+            "serial.open" | "serial.close" | "serial.data" | "serial.exchange" => {
+                let Ok(command) = frame.serial_command(self.config.max_data_chunk_bytes) else {
+                    return false;
+                };
+                let response = self.channels.handle(command);
+                self.transport.send(response.encode(
+                    PacketId::new().as_str(),
+                    &self.id,
+                    frame.id,
+                    limit,
+                ))
+            }
+            _ => {
+                let Ok(job) = frame.remote_job() else {
+                    return false;
+                };
+                let result = commands::run(frame, job, self.relay_host);
+                self.transport.send(wss::encode(
+                    "job.result",
+                    PacketId::new().as_str(),
+                    Some(self.id.as_str()),
+                    Some(frame.id),
+                    result,
+                    limit,
+                ))
+            }
+        }
+    }
+}
+
 #[no_mangle]
-unsafe extern "C" fn ognivo_wss_validate(data: *const u8, len: usize, cfg: &Negotiation) -> bool {
-    let Ok(frame) = Frame::decode(slice::from_raw_parts(data, len), cfg.message_limit) else {
-        return false;
-    };
-    let Ok(sid) = core::str::from_utf8(&cfg.sid[..36]) else {
-        return false;
-    };
-    frame.in_session(sid).is_ok() && frame.validate_device_input(cfg.chunk_limit).is_ok()
+unsafe extern "C" fn ognivo_relay_session(
+    transport: *mut c_void,
+    buffer: &mut Buffer,
+    relay_host: *const c_char,
+) -> bool {
+    // C owns the transport and buffer for this synchronous session invocation.
+    session(Transport(transport), buffer, unsafe {
+        CStr::from_ptr(relay_host)
+    })
 }

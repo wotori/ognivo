@@ -1,9 +1,19 @@
+use alloc::ffi::CString;
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, c_int, CStr},
+    mem::MaybeUninit,
 };
 use gateway_core::telemetry::Queue;
-use gateway_protocol::wss::uuid;
+use gateway_protocol::wss::{
+    report::{Measurement, MeasurementQuality, TelemetryBatch},
+    uuid,
+};
+
+extern "C" {
+    fn spool_copy_offer(out: *mut Record, capacity: usize) -> usize;
+    fn spool_ack(id: *const c_char);
+}
 
 const SLOTS: usize = 96;
 const BATCH: usize = 4;
@@ -90,4 +100,46 @@ unsafe extern "C" fn ognivo_spool_ack_slot(id: *const c_char) -> c_int {
 #[no_mangle]
 unsafe extern "C" fn ognivo_spool_erased(slot: usize) {
     (*SPOOL.0.get()).erased(slot);
+}
+
+pub fn offer() -> Option<TelemetryBatch> {
+    let mut items = [MaybeUninit::<Record>::uninit(); BATCH];
+    let count = unsafe { spool_copy_offer(items.as_mut_ptr().cast(), items.len()) };
+    if !(1..=items.len()).contains(&count) {
+        return None;
+    }
+    let records = items
+        .into_iter()
+        .take(count)
+        .map(|item| {
+            // The adapter initialized the first `count` records under its mutex.
+            let record = unsafe { item.assume_init() };
+            let sample = record.value;
+            let good = sample.quality == 0;
+            Some(Measurement {
+                record_id: record_id(&record.id)?.into(),
+                boot_id: record_id(&record.boot)?.into(),
+                profile_id: "sht30".into(),
+                unit_id: 1,
+                monotonic_ms: sample.monotonic as u64,
+                quality: if good {
+                    MeasurementQuality::Good
+                } else {
+                    MeasurementQuality::ReadError
+                },
+                utc_epoch: (sample.utc != 0).then_some(sample.utc),
+                temperature_c: good.then_some(f64::from(sample.temperature) / 10.0),
+                humidity_percent: good.then_some(f64::from(sample.humidity) / 10.0),
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(TelemetryBatch { records })
+}
+
+pub fn acknowledge(ids: &[&str]) {
+    for id in ids {
+        if let Ok(id) = CString::new(*id) {
+            unsafe { spool_ack(id.as_ptr()) };
+        }
+    }
 }

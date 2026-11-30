@@ -11,7 +11,6 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #define SLOTS 96
-#define BATCH 4
 typedef struct {int64_t monotonic,utc;int16_t temperature;uint16_t humidity;int8_t quality;} sample_t;
 typedef struct {uint32_t schema;char id[37],boot[37];sample_t value;} stored_t;
 _Static_assert(sizeof(stored_t)==104,"telemetry NVS record must retain its layout");
@@ -57,30 +56,24 @@ void spool_start(void){
     }
     ESP_ERROR_CHECK(xTaskCreate(writer,"telemetry",4096,NULL,3,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
 }
-cJSON *spool_batch(void){
-    if(!mutex||xSemaphoreTake(mutex,pdMS_TO_TICKS(100))!=pdTRUE)return NULL;
-    stored_t items[BATCH];size_t n=ognivo_spool_offer(items,BATCH);
-    xSemaphoreGive(mutex);if(!n)return NULL;
-    cJSON *body=cJSON_CreateObject(),*records=cJSON_AddArrayToObject(body,"records");
-    for(unsigned i=0;i<n;i++){
-        stored_t *s=&items[i];cJSON *r=cJSON_CreateObject();cJSON_AddItemToArray(records,r);
-        cJSON_AddStringToObject(r,"record_id",s->id);cJSON_AddStringToObject(r,"boot_id",s->boot);
-        cJSON_AddStringToObject(r,"profile_id","sht30");cJSON_AddNumberToObject(r,"unit_id",1);
-        cJSON_AddNumberToObject(r,"monotonic_ms",s->value.monotonic);cJSON_AddStringToObject(r,"quality",s->value.quality?"read_error":"good");
-        if(s->value.utc)cJSON_AddNumberToObject(r,"utc_epoch",s->value.utc);else cJSON_AddNullToObject(r,"utc_epoch");
-        if(!s->value.quality){cJSON_AddNumberToObject(r,"temperature_c",s->value.temperature/10.0);cJSON_AddNumberToObject(r,"humidity_percent",s->value.humidity/10.0);}
-    }
-    return body;
+size_t spool_copy_offer(void *out, size_t capacity)
+{
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return 0;
+    const size_t count = ognivo_spool_offer(out, capacity);
+    xSemaphoreGive(mutex);
+    return count;
 }
-void spool_ack(const cJSON *ids){
-    if(!mutex||!cJSON_IsArray(ids)||cJSON_GetArraySize(ids)>BATCH||xSemaphoreTake(mutex,pdMS_TO_TICKS(100))!=pdTRUE)return;
-    cJSON *id=NULL;cJSON_ArrayForEach(id,ids){
-        if(!cJSON_IsString(id))continue;
-        int slot=ognivo_spool_ack_slot(id->valuestring);
-        if(slot<0)continue;
-        char k[8];key_for(slot,k);
-        esp_err_t erased=nvs_erase_key(handle,k);
-        if((erased==ESP_OK||erased==ESP_ERR_NVS_NOT_FOUND)&&nvs_commit(handle)==ESP_OK)ognivo_spool_erased(slot);
+
+void spool_ack(const char *id)
+{
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    const int slot = ognivo_spool_ack_slot(id);
+    if (slot >= 0) {
+        char key[8];
+        key_for(slot, key);
+        const esp_err_t erased = nvs_erase_key(handle, key);
+        if ((erased == ESP_OK || erased == ESP_ERR_NVS_NOT_FOUND) && nvs_commit(handle) == ESP_OK)
+            ognivo_spool_erased(slot);
     }
     xSemaphoreGive(mutex);
 }

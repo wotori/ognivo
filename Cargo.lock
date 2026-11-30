@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "gateway-protocol",
  "serde",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-protocol"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64",
  "serde",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "ognivo-relay"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "axum-server",

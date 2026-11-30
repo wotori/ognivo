@@ -5,6 +5,7 @@ use core::{
 };
 use gateway_core::config::{endpoint, Config, Ethernet, Serial, Snapshot};
 use gateway_core::modbus_access::ModbusAccess;
+use gateway_protocol::wss::report::ConfigReport;
 use serde_json::{json, Value};
 
 #[repr(C)]
@@ -143,9 +144,12 @@ fn execute(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, &'static
             queue(&s);
             Ok(Value::Null)
         }
-        "config" => Ok(
-            json!({"active_revision":s.revision,"active_config":s.active,"trial_job_id":s.pending.map(|p|p.id)}),
-        ),
+        "config" => serde_json::to_value(ConfigReport {
+            active_revision: s.revision,
+            active_config: s.active,
+            trial_job_id: s.pending.map(|p| p.id),
+        })
+        .map_err(|_| "storage"),
         "job" => job(&s, id),
         "start" => {
             let mut obj: Value = serde_json::from_slice(data).map_err(|_| "invalid_config")?;

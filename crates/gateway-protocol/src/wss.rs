@@ -65,7 +65,8 @@ mod tests {
 }
 
 use alloc::{string::String, vec::Vec};
-use base64::{engine::general_purpose::STANDARD, Engine};
+pub mod report;
+pub mod serial;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -101,6 +102,10 @@ pub struct Hello {
     pub ports: Vec<Port>,
     pub capabilities: Vec<String>,
     pub config_revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -121,50 +126,6 @@ pub struct Welcome {
 pub enum Port {
     Rs232,
     Rs485,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Mode {
-    Raw,
-    Exchange,
-}
-
-#[derive(Deserialize)]
-struct SerialOpen<'a> {
-    #[serde(rename = "port_id")]
-    _port_id: Port,
-    #[serde(rename = "mode")]
-    _mode: Mode,
-    channel_id: &'a str,
-    lease_ms: u32,
-}
-
-#[derive(Deserialize)]
-struct Channel<'a> {
-    channel_id: &'a str,
-}
-
-#[derive(Deserialize)]
-struct SerialData<'a> {
-    channel_id: &'a str,
-    seq: u32,
-    data_b64: &'a str,
-    profile_id: Option<&'a str>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SerialStatus {
-    Ok,
-    UnknownOutcome,
-}
-
-#[derive(Deserialize)]
-struct SerialResult<'a> {
-    channel_id: &'a str,
-    status: SerialStatus,
-    data_b64: Option<&'a str>,
 }
 
 pub struct RemoteJob<'a> {
@@ -207,21 +168,52 @@ struct Job<'a> {
     https_port: Option<u16>,
 }
 
-#[derive(Deserialize)]
-struct JobResult<'a> {
-    job_id: &'a str,
-    state: &'a str,
-}
-
-#[derive(Deserialize)]
-struct ErrorBody<'a> {
-    code: &'a str,
-}
-
-#[derive(Deserialize)]
-struct TelemetryIds<'a> {
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TelemetryIds<'a> {
     #[serde(borrow)]
-    record_ids: Vec<&'a str>,
+    pub record_ids: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Outgoing<'a, T> {
+    v: u8,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to: Option<&'a str>,
+    body: T,
+}
+
+pub fn encode<T: Serialize>(
+    kind: &str,
+    id: &str,
+    session_id: Option<&str>,
+    reply_to: Option<&str>,
+    body: T,
+    limit: usize,
+) -> Result<Vec<u8>, WireError> {
+    if !valid_envelope(VERSION, kind, id)
+        || session_id.is_some_and(|sid| !uuid(sid))
+        || reply_to.is_some_and(|reply| !uuid(reply))
+    {
+        return Err(WireError::Envelope);
+    }
+    let packet = Outgoing {
+        v: VERSION,
+        kind,
+        id,
+        session_id,
+        reply_to,
+        body,
+    };
+    let data = serde_json::to_vec(&packet).map_err(|_| WireError::Json)?;
+    if data.len() > limit.min(MAX_MESSAGE_BYTES) {
+        return Err(WireError::Size);
+    }
+    Ok(data)
 }
 
 fn body<T: for<'a> Deserialize<'a>>(raw: &RawValue) -> Result<T, WireError> {
@@ -345,71 +337,140 @@ impl<'a> Frame<'a> {
         })
     }
 
-    /// Проверяет данные, которые получает устройство, до передачи команде или UART.
-    pub fn validate_device_input(&self, chunk_limit: usize) -> Result<(), WireError> {
+    pub fn serial_command(&self, chunk_limit: usize) -> Result<serial::Command<'a>, WireError> {
         let raw = self.body.get();
-        let valid = match self.kind {
+        let invalid = |_| WireError::Payload;
+        match self.kind {
             "serial.open" => {
-                let b: SerialOpen<'_> =
-                    serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
-                uuid(b.channel_id) && (100..=60_000).contains(&b.lease_ms)
+                let open: serial::Open<'_> = serde_json::from_str(raw).map_err(invalid)?;
+                (uuid(open.channel_id) && (100..=60_000).contains(&open.lease_ms))
+                    .then_some(serial::Command::Open(open))
+                    .ok_or(WireError::Payload)
             }
             "serial.close" => {
-                let b: Channel<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
-                uuid(b.channel_id)
+                let channel: serial::Channel<'_> = serde_json::from_str(raw).map_err(invalid)?;
+                uuid(channel.channel_id)
+                    .then_some(serial::Command::Close(channel))
+                    .ok_or(WireError::Payload)
             }
-            "serial.data" | "serial.exchange" => self.validate_data(chunk_limit)?,
-            "telemetry.ack" => {
-                let b: TelemetryIds<'_> =
-                    serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
-                self.reply_to.is_some()
-                    && b.record_ids.len() <= 4
-                    && b.record_ids.iter().all(|id| uuid(id))
+            "serial.data" | "serial.exchange" => {
+                let data: serial::Data<'_> = serde_json::from_str(raw).map_err(invalid)?;
+                if self.kind == "serial.data" && data.valid(chunk_limit) {
+                    Ok(serial::Command::Write(data))
+                } else if self.kind == "serial.exchange"
+                    && data.valid(chunk_limit.min(256))
+                    && matches!(data.profile_id, Some("modbus.read" | "rs232.idle"))
+                {
+                    Ok(serial::Command::Exchange(data))
+                } else {
+                    Err(WireError::Payload)
+                }
             }
-            "status" => self.reply_to.is_some(),
+            _ => Err(WireError::Payload),
+        }
+    }
+
+    pub fn telemetry_ack(&self) -> Result<TelemetryIds<'a>, WireError> {
+        let ids: TelemetryIds<'_> =
+            serde_json::from_str(self.body.get()).map_err(|_| WireError::Payload)?;
+        if self.reply_to.is_none()
+            || ids.record_ids.len() > 4
+            || !ids.record_ids.iter().all(|id| uuid(id))
+        {
+            return Err(WireError::Payload);
+        }
+        Ok(ids)
+    }
+
+    pub fn validate_device_input(&self, chunk_limit: usize) -> Result<(), WireError> {
+        match self.kind {
+            "serial.open" | "serial.close" | "serial.data" | "serial.exchange" => {
+                self.serial_command(chunk_limit).map(|_| ())
+            }
+            "telemetry.ack" => self.telemetry_ack().map(|_| ()),
+            "status" if self.reply_to.is_some() => Ok(()),
             "config.apply"
             | "config.confirm"
             | "config.cancel"
             | "ota.start"
             | "device.reboot"
-            | "diagnostics.collect" => return self.remote_job().map(|_| ()),
-            _ => false,
-        };
-        if valid {
-            Ok(())
-        } else {
-            Err(WireError::Payload)
+            | "diagnostics.collect" => self.remote_job().map(|_| ()),
+            _ => Err(WireError::Payload),
         }
+    }
+
+    pub fn heartbeat<T: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<report::Heartbeat<T>, WireError> {
+        if !matches!(self.kind, "heartbeat" | "status") {
+            return Err(WireError::Envelope);
+        }
+        let report: report::Heartbeat<T> = body(self.body)?;
+        if report.boot_id.as_deref().is_some_and(|id| !uuid(id))
+            || report
+                .status
+                .as_ref()
+                .is_some_and(|status| !uuid(&status.device_id))
+        {
+            return Err(WireError::Payload);
+        }
+        Ok(report)
+    }
+
+    pub fn job_result(&self) -> Result<report::JobReport, WireError> {
+        if self.kind != "job.result" {
+            return Err(WireError::Envelope);
+        }
+        let report: report::JobReport = body(self.body)?;
+        if self.reply_to != Some(report.job_id.as_str()) {
+            return Err(WireError::Payload);
+        }
+        Ok(report)
     }
 
     /// Проверяет данные устройства до маршрутизации к оператору или в хранилище.
     pub fn validate_relay_input(&self) -> Result<(), WireError> {
         let raw = self.body.get();
         let valid = match self.kind {
-            "heartbeat" | "status" | "telemetry.batch" => true,
-            "serial.data" => self.validate_data(MAX_CHUNK_BYTES)?,
+            "heartbeat" | "status" => return self.heartbeat::<serde_json::Value>().map(|_| ()),
+            "telemetry.batch" => {
+                let batch: report::TelemetryBatch = body(self.body)?;
+                (1..=16).contains(&batch.records.len())
+                    && batch.records.iter().all(|record| {
+                        uuid(&record.record_id)
+                            && uuid(&record.boot_id)
+                            && record.unit_id == 1
+                            && record.profile_id == "sht30"
+                    })
+            }
+            "serial.data" => {
+                let data: serial::Data<'_> =
+                    serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                data.valid(MAX_CHUNK_BYTES)
+            }
             "serial.opened" | "serial.closed" => {
-                let b: Channel<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                let b: serial::Channel<'_> =
+                    serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
                 self.reply_to.is_some() && uuid(b.channel_id)
             }
             "serial.result" => {
-                let b: SerialResult<'_> =
+                let b: serial::ResultBody<'_> =
                     serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
                 self.reply_to.is_some()
                     && uuid(b.channel_id)
                     && match b.status {
-                        SerialStatus::Ok => b.data_b64.is_none_or(|data| bounded_base64(data, 256)),
-                        SerialStatus::UnknownOutcome => b.data_b64.is_none(),
+                        serial::ResultState::Ok => b
+                            .data_b64
+                            .is_none_or(|data| serial::bounded_base64(data, 256)),
+                        serial::ResultState::UnknownOutcome => b.data_b64.is_none(),
                     }
             }
             "error" => {
-                let b: ErrorBody<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                let b: serial::ErrorBody<'_> =
+                    serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
                 self.reply_to.is_some() && !b.code.is_empty() && b.code.len() <= 64
             }
-            "job.result" => {
-                let b: JobResult<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
-                self.reply_to == Some(b.job_id) && !b.state.is_empty()
-            }
+            "job.result" => return self.job_result().map(|_| ()),
             _ => false,
         };
         if valid {
@@ -418,41 +479,7 @@ impl<'a> Frame<'a> {
             Err(WireError::Payload)
         }
     }
-
-    fn validate_data(&self, chunk_limit: usize) -> Result<bool, WireError> {
-        let b: SerialData<'_> =
-            serde_json::from_str(self.body.get()).map_err(|_| WireError::Payload)?;
-        let limit = if self.kind == "serial.exchange" {
-            chunk_limit.min(256)
-        } else {
-            chunk_limit
-        };
-        Ok(uuid(b.channel_id)
-            && b.seq != u32::MAX
-            && bounded_base64(b.data_b64, limit)
-            && (self.kind != "serial.exchange"
-                || matches!(b.profile_id, Some("modbus.read" | "rs232.idle"))))
-    }
 }
-
-fn bounded_base64(encoded: &str, cap: usize) -> bool {
-    // Base64 без пробелов, с каноническим хвостом и точным декодированным размером.
-    if !encoded.is_ascii()
-        || encoded.is_empty()
-        || !encoded.len().is_multiple_of(4)
-        || encoded.len() > cap.div_ceil(3) * 4
-    {
-        return false;
-    }
-    let (main, tail) = encoded.split_at(encoded.len() - 4);
-    let mut decoded = [0_u8; 3];
-    main.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-        && STANDARD
-            .decode_slice(tail, &mut decoded)
-            .is_ok_and(|n| main.len() / 4 * 3 + n <= cap)
-}
-
 #[cfg(test)]
 mod message_tests {
     use super::*;
@@ -478,6 +505,81 @@ mod message_tests {
             .unwrap()
             .validate_device_input(2)
             .is_err());
-        assert!(!bounded_base64("AAAAAR==", 4));
+        assert!(!serial::bounded_base64("AAAAAR==", 4));
+    }
+    #[test]
+    fn roundtrips_typed_reports_and_preserves_reply_correlation() {
+        use report::{Heartbeat, JobReport, JobState};
+        let id = "90d6dcd0-45d6-45a8-9d84-2ce106341bda";
+        let sid = "42e8aed0-d636-47c5-86a6-497dc8b4f503";
+        let command = "810fc64f-c28c-4a06-97e1-a5eafbe35965";
+        let report = JobReport::new(command.into(), JobState::UnknownOutcome);
+        let sent = encode(
+            "job.result",
+            id,
+            Some(sid),
+            Some(command),
+            report,
+            MAX_MESSAGE_BYTES,
+        )
+        .unwrap();
+        let frame = Frame::decode(&sent, MAX_MESSAGE_BYTES).unwrap();
+        assert!(frame.in_session(sid).is_ok());
+        assert_eq!(frame.job_result().unwrap().state, JobState::UnknownOutcome);
+        assert!(matches!(
+            Frame::decode(&sent, sent.len() - 1),
+            Err(WireError::Size)
+        ));
+        let uncorrelated = encode(
+            "job.result",
+            id,
+            Some(sid),
+            Some(id),
+            JobReport::new(command.into(), JobState::Succeeded),
+            MAX_MESSAGE_BYTES,
+        )
+        .unwrap();
+        assert!(Frame::decode(&uncorrelated, MAX_MESSAGE_BYTES)
+            .unwrap()
+            .job_result()
+            .is_err());
+
+        let heartbeat = Heartbeat::<serde_json::Value> {
+            boot_id: Some(command.into()),
+            uptime_ms: Some(600),
+            status: None,
+            config: None,
+            firmware_job: None,
+        };
+        let sent = encode(
+            "heartbeat",
+            id,
+            Some(sid),
+            None,
+            heartbeat,
+            MAX_MESSAGE_BYTES,
+        )
+        .unwrap();
+        let frame = Frame::decode(&sent, MAX_MESSAGE_BYTES).unwrap();
+        assert_eq!(
+            frame.heartbeat::<serde_json::Value>().unwrap().uptime_ms,
+            Some(600)
+        );
+    }
+
+    #[test]
+    fn accepts_a_maximum_chunk_with_base64_padding() {
+        let data = alloc::vec![42; MAX_CHUNK_BYTES];
+        let encoded = serial::encode_data(&data).unwrap();
+        let message = serial::Data {
+            channel_id: "810fc64f-c28c-4a06-97e1-a5eafbe35965",
+            seq: 1,
+            data_b64: &encoded,
+            profile_id: None,
+        };
+        assert!(message.valid(MAX_CHUNK_BYTES));
+        let mut output = [0; MAX_CHUNK_BYTES];
+        assert_eq!(message.decode(&mut output), Some(MAX_CHUNK_BYTES));
+        assert_eq!(output.as_slice(), data.as_slice());
     }
 }

@@ -46,6 +46,10 @@ void settings_queue(const board_settings_t *value,int trial)
 board_settings_t settings_current(void){
     portENTER_CRITICAL(&mux);board_settings_t result=active;portEXIT_CRITICAL(&mux);return result;
 }
+uint8_t settings_port_mode(int port)
+{
+    return settings_current().uart[port - 1].enabled;
+}
 bool settings_ready(void){return __atomic_load_n(&active_valid,__ATOMIC_ACQUIRE);}
 uint32_t settings_epoch(void){return __atomic_load_n(&epoch,__ATOMIC_ACQUIRE);}
 

@@ -182,9 +182,9 @@ async def exercise(tmp):
                 await ws.send(json.dumps(env(answer,result)|{"reply_to":message["id"],"session_id":sid}))
             assert await future==expected
             await exercise_raw_stream(url, device, context, issuer, ws, sid, env)
-            record={"record_id":str(uuid.uuid4()),"boot_id":hello["body"]["boot_id"],"profile_id":"sht30","unit_id":1,"quality":"good","monotonic_ms":250,"utc_epoch":None,"temperature_c":23.7,"humidity_percent":53.6}
-            for _ in range(2):
-                packet=env("telemetry.batch",{"records":[record]})|{"session_id":sid}
+            record={"record_id":str(uuid.uuid4()),"boot_id":hello["body"]["boot_id"],"profile_id":"sht30","unit_id":1,"quality":"good","monotonic_ms":250,"utc_epoch":None,"temperature_c":23.7,"humidity_percent":54}
+            for humidity in (54, 54.0):
+                packet=env("telemetry.batch",{"records":[record | {"humidity_percent": humidity}]})|{"session_id":sid}
                 await ws.send(json.dumps(packet));ack=json.loads(await ws.recv())
                 assert ack["type"]=="telemetry.ack" and ack["reply_to"]==packet["id"] and ack["body"]["record_ids"]==[record["record_id"]]
             with sqlite3.connect(tmp/"fleet.db") as db:assert db.execute("SELECT COUNT(*) FROM measurements").fetchone()[0]==1

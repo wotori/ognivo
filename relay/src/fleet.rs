@@ -8,6 +8,7 @@ use axum::{
 };
 use axum_server::tls_rustls::RustlsConfig;
 use gateway_core::config::Config;
+use gateway_protocol::wss::report::{ConfigReport, DeviceStatus, JobReport, JobState, Link};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -128,19 +129,26 @@ impl Fleet {
         )?;
         parse(&raw)
     }
-    pub fn observe(&self, id: Uuid, status: &Value, snapshot: Option<&Value>) -> Result<(), Error> {
-        let mut status = status.clone();
-        status["link"] = json!("online");
-        status["observed_at"] = json!(utc());
-        let report = snapshot.filter(|v| {
-            v["active_revision"].is_u64()
-                && serde_json::from_value::<Config>(v["active_config"].clone())
-                    .is_ok_and(|c| c.valid())
+    pub fn observe(
+        &self,
+        id: Uuid,
+        mut status: DeviceStatus,
+        snapshot: Option<ConfigReport<Value>>,
+    ) -> Result<(), Error> {
+        status.link = Link::Online;
+        status.observed_at = Some(utc());
+        let report = snapshot.filter(|value| {
+            serde_json::from_value::<Config>(value.active_config.clone())
+                .is_ok_and(|config| config.valid())
         });
-        self.db.lock().unwrap().execute("UPDATE devices SET status=?1,report=coalesce(?2,report),desired=coalesce(desired,?3) WHERE id=?4",
-            params![status.to_string(),report.map(Value::to_string),report.map(|s|s["active_config"].to_string()),id.to_string()])?;
+        let snapshot_json = report.as_ref().map(serde_json::to_string).transpose()?;
+        self.db.lock().unwrap().execute(
+            "UPDATE devices SET status=?1,report=coalesce(?2,report),desired=coalesce(desired,?3) WHERE id=?4",
+            params![serde_json::to_string(&status)?, snapshot_json, report.map(|s|s.active_config.to_string()), id.to_string()],
+        )?;
         Ok(())
     }
+
     pub fn store_batch(&self, id: Uuid, body: &Value) -> Result<Vec<Uuid>, Error> {
         let records = body["records"].as_array().ok_or("missing batch")?;
         if records.is_empty() || records.len() > 16 {
@@ -170,7 +178,7 @@ impl Fleet {
                     params![id.to_string(), key.to_string()],
                     |r| r.get(0),
                 )?;
-                if bytes != saved {
+                if bytes != saved && !same_measurement(&saved, record)? {
                     return Err("measurement ID conflict".into());
                 }
             }
@@ -179,26 +187,28 @@ impl Fleet {
         tx.commit()?;
         Ok(ids)
     }
-    pub fn reconcile_ota(&self, id: Uuid, body: &Value) -> Result<(), Error> {
-        let key: Uuid = serde_json::from_value(body["job_id"].clone())?;
-        let state = body["state"].as_str().ok_or("missing update state")?;
+    pub fn reconcile_ota(&self, id: Uuid, report: JobReport) -> Result<(), Error> {
+        let key = Uuid::parse_str(&report.job_id)?;
         if !matches!(
-            state,
-            "awaiting_image"
-                | "receiving"
-                | "staged"
-                | "rebooting"
-                | "succeeded"
-                | "failed"
-                | "rolled_back"
+            report.state,
+            JobState::AwaitingImage
+                | JobState::Receiving
+                | JobState::Staged
+                | JobState::Rebooting
+                | JobState::Succeeded
+                | JobState::Failed
+                | JobState::RolledBack
         ) {
             return Err("invalid update state".into());
         }
-        let result = json!({"state":state,"job_id":key,"active_slot":body["active_slot"],"applied_version":body["applied_version"]});
-        self.db.lock().unwrap().execute("UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND kind='firmware_update' AND state NOT IN ('queued','succeeded','failed','rolled_back','expired')",
-            params![state,result.to_string(),id.to_string(),key.to_string()])?;
+        let result = json!({"state":report.state,"job_id":key,"active_slot":report.active_slot,"applied_version":report.applied_version});
+        self.db.lock().unwrap().execute(
+            "UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND kind='firmware_update' AND state NOT IN ('queued','succeeded','failed','rolled_back','expired')",
+            params![result["state"].as_str(), result.to_string(), id.to_string(), key.to_string()],
+        )?;
         Ok(())
     }
+
     pub fn offline(&self, id: Uuid) -> Result<(), Error> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
@@ -243,43 +253,24 @@ impl Fleet {
         tx.commit()?;
         Ok(Some(json!({"v":1,"type":wire,"id":key,"body":body})))
     }
-    pub fn result(&self, id: Uuid, reply: &Value) -> Result<(), Error> {
-        let body = &reply["body"];
-        let key: Uuid = serde_json::from_value(body["job_id"].clone())?;
-        if reply["reply_to"] != body["job_id"] {
-            return Err("job correlation mismatch".into());
-        }
-        let state = body["state"].as_str().ok_or("missing job state")?;
-        if !matches!(
-            state,
-            "succeeded"
-                | "awaiting_image"
-                | "receiving"
-                | "rebooting"
-                | "failed"
-                | "awaiting_confirmation"
-                | "rolled_back"
-                | "cancelled"
-                | "expired"
-                | "unknown_outcome"
-                | "staged"
-        ) {
-            return Err("invalid job state".into());
-        }
-        let db = self.db.lock().unwrap();
-        let mut saved = json!({"state":state,"job_id":key});
+    pub fn result(&self, id: Uuid, report: JobReport) -> Result<(), Error> {
+        let key = Uuid::parse_str(&report.job_id)?;
+        let report = serde_json::to_value(&report)?;
+        let mut saved = json!({"state":report["state"],"job_id":key});
         for field in [
             "config_revision",
             "reason",
             "applied_version",
             "active_slot",
         ] {
-            if let Some(v) = body.get(field) {
-                saved[field] = v.clone();
+            if let Some(value) = report.get(field) {
+                saved[field] = value.clone();
             }
         }
-        db.execute("UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')",
-          params![state,saved.to_string(),id.to_string(),key.to_string()])?;
+        self.db.lock().unwrap().execute(
+            "UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')",
+            params![saved["state"].as_str(), saved.to_string(), id.to_string(), key.to_string()],
+        )?;
         Ok(())
     }
 }
@@ -289,6 +280,23 @@ struct Page {
     limit: Option<usize>,
     cursor: Option<Uuid>,
 }
+fn same_measurement(saved: &str, record: &Value) -> Result<bool, serde_json::Error> {
+    let mut before: Value = serde_json::from_str(saved)?;
+    let mut after = record.clone();
+    if let (Some(before), Some(after)) = (before.as_object_mut(), after.as_object_mut()) {
+        // ESP-IDF cJSON printed integral readings as integers. A Rust sender
+        // can retransmit the same queued sample as 50.0 after an upgrade.
+        for key in ["temperature_c", "humidity_percent"] {
+            let previous = before.get(key).and_then(Value::as_f64);
+            if previous.is_some() && previous == after.get(key).and_then(Value::as_f64) {
+                before.remove(key);
+                after.remove(key);
+            }
+        }
+    }
+    Ok(before == after)
+}
+
 async fn list(State(f): State<Shared>, h: HeaderMap, Query(p): Query<Page>) -> Reply {
     let c = f.claims(&h, "gateway.read")?;
     let limit = p.limit.unwrap_or(50);

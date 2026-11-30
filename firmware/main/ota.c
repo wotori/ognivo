@@ -23,7 +23,7 @@ enum {WAITING=1,RECEIVING,STAGED,REBOOTING,SUCCEEDED,FAILED,ROLLED_BACK};
 enum {BOOT_NONE,BOOT_RETRY,BOOT_CONFIRM,BOOT_REJECT,BOOT_SUCCESS,BOOT_ROLLBACK};
 extern bool ognivo_ota_replace(uint32_t state);
 extern bool ognivo_ota_transition(uint32_t state,uint32_t next);
-extern const char *ognivo_ota_state_name(uint32_t state);
+extern cJSON *ognivo_ota_report_json(const ota_report_t *status);
 extern uint32_t ognivo_ota_boot(uint32_t state,bool pending,bool matching,bool ready);
 typedef struct {uint32_t format;char id[37];uint8_t manifest_hash[32];manifest_t manifest;state_t state;
     uint32_t offset;char reason[40];} record_t;
@@ -45,18 +45,31 @@ static bool transition(state_t state,const char *why){
     if(!ognivo_ota_transition(job.state,state))return false;
     record_t next=job;next.state=state;strlcpy(next.reason,why,sizeof(next.reason));return persist(&next);
 }
-static cJSON *record_json(record_t rec){
-    cJSON *o=cJSON_CreateObject();cJSON_AddStringToObject(o,"job_id",rec.id);cJSON_AddStringToObject(o,"kind","firmware_update");
-    cJSON_AddStringToObject(o,"state",ognivo_ota_state_name(rec.state));if(rec.reason[0])cJSON_AddStringToObject(o,"reason",rec.reason);
-    if(rec.state==RECEIVING)cJSON_AddNumberToObject(o,"progress_percent",__atomic_load_n(&progress,__ATOMIC_RELAXED));
-    if(rec.state==STAGED||rec.state==SUCCEEDED)cJSON_AddNumberToObject(o,"progress_percent",100);
-    cJSON_AddStringToObject(o,"active_slot",esp_ota_get_running_partition()->label);
-    if(rec.state==SUCCEEDED)cJSON_AddStringToObject(o,"applied_version",esp_app_get_description()->version);
-    return o;
-}
 static record_t current(void){portENTER_CRITICAL(&published_lock);record_t rec=published;portEXIT_CRITICAL(&published_lock);return rec;}
-static cJSON *summary(void){return record_json(current());}
-cJSON *ota_lookup(const char *id){record_t rec=current();return rec.format==1&&(!id||!strcmp(id,rec.id))?record_json(rec):NULL;}
+
+bool ota_read_report(const char *id, ota_report_t *out)
+{
+    const record_t record = current();
+    if (record.format != 1 || (id && strcmp(id, record.id))) return false;
+    const esp_partition_t *slot = esp_ota_get_running_partition();
+    *out = (ota_report_t){
+        .state = record.state,
+        .progress = __atomic_load_n(&progress, __ATOMIC_RELAXED),
+        .active_slot = slot ? slot->label : "unknown",
+        .app_version = esp_app_get_description()->version,
+    };
+    memcpy(out->id, record.id, sizeof(out->id));
+    memcpy(out->reason, record.reason, sizeof(out->reason));
+    return true;
+}
+
+cJSON *ota_lookup(const char *id)
+{
+    ota_report_t report;
+    return ota_read_report(id, &report) ? ognivo_ota_report_json(&report) : NULL;
+}
+
+static cJSON *summary(void) { return ota_lookup(NULL); }
 static int prepare(const char *key,const char *jws,const char *release){
     record_t next={.format=1,.state=WAITING};const esp_partition_t *slot=esp_ota_get_next_update_partition(NULL);
     bool ok=slot&&jws&&manifest_verify(jws,unit.release_pub,release,&next.manifest)&&next.manifest.size<=slot->size&&
@@ -153,11 +166,11 @@ static void download_image(void *ctx){
     }
     free(d);vTaskDelete(NULL);
 }
-cJSON *ota_download(const char *id,const char *jws,const char *release,const char *token,
-    uint16_t port,const char *relay_host){
+bool ota_download(const char *id,const char *jws,const char *release,const char *token,
+    uint16_t port,const char *relay_host,ota_report_t *out){
     if(!release||!*release||strlen(release)>128||strspn(release,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")!=strlen(release)||
-        !strcmp(release,".")||!strcmp(release,"..")||!valid_uuid(token)||!port||!writers)return NULL;
-    if(xSemaphoreTake(writers,0)!=pdTRUE)return NULL;
+        !strcmp(release,".")||!strcmp(release,"..")||!valid_uuid(token)||!port||!writers)return false;
+    if(xSemaphoreTake(writers,0)!=pdTRUE)return false;
     int code=prepare(id,jws,release);
     bool ok=code==202;
     if(ok&&job.state==WAITING){
@@ -166,7 +179,9 @@ cJSON *ota_download(const char *id,const char *jws,const char *release,const cha
             if(xTaskCreate(download_image,"ota-download",10240,d,4,NULL)!=pdPASS){ok=false;free(d);}
         }
     }
-    cJSON *result=ok?summary():NULL;xSemaphoreGive(writers);return result;
+    ok = ok && ota_read_report(id, out);
+    xSemaphoreGive(writers);
+    return ok;
 }
 void ota_boot_health(void){
     writers=xSemaphoreCreateMutex();ESP_ERROR_CHECK(writers?ESP_OK:ESP_ERR_NO_MEM);

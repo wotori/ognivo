@@ -10,6 +10,7 @@ mod manifest;
 mod modbus;
 mod ota;
 mod port_access;
+mod reports;
 mod service;
 mod settings;
 mod telemetry;

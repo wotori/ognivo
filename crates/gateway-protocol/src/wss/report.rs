@@ -1,0 +1,199 @@
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Link {
+    Online,
+    Offline,
+    Connecting,
+    Maintenance,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeQuality {
+    Trusted,
+    Estimated,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortState {
+    Idle,
+    Leased,
+    Disabled,
+    Exchanging,
+    Fault,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PortStatus {
+    pub state: PortState,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub timeouts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crc_errors: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overruns: Option<u64>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PortStatuses {
+    pub rs232: PortStatus,
+    pub rs485: PortStatus,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DeviceStatus {
+    pub device_id: String,
+    pub serial: String,
+    pub fw_version: String,
+    pub hw_revision: String,
+    pub link: Link,
+    pub time_quality: TimeQuality,
+    pub observed_at: Option<String>,
+    pub ports: PortStatuses,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_slot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_config_revision: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_measurements: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_internal_bytes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_internal_bytes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_psram_bytes: Option<u32>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ConfigReport<Config> {
+    pub active_revision: u32,
+    pub active_config: Config,
+    pub trial_job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Succeeded,
+    AwaitingImage,
+    Receiving,
+    Rebooting,
+    Failed,
+    AwaitingConfirmation,
+    RolledBack,
+    Cancelled,
+    Expired,
+    UnknownOutcome,
+    Staged,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    FirmwareUpdate,
+    Config,
+    Reboot,
+    Diagnostics,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Diagnostic {
+    pub code: String,
+    pub level: Level,
+    pub monotonic_ms: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct JobReport {
+    pub job_id: String,
+    pub state: JobState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<JobKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_percent: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_slot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<Diagnostic>>,
+}
+
+impl JobReport {
+    pub fn new(job_id: String, state: JobState) -> Self {
+        Self {
+            job_id,
+            state,
+            kind: None,
+            reason: None,
+            config_revision: None,
+            progress_percent: None,
+            active_slot: None,
+            applied_version: None,
+            events: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Heartbeat<Config> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uptime_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<DeviceStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<ConfigReport<Config>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware_job: Option<JobReport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementQuality {
+    Good,
+    ReadError,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Measurement {
+    pub record_id: String,
+    pub boot_id: String,
+    pub profile_id: String,
+    pub unit_id: u8,
+    pub monotonic_ms: u64,
+    pub quality: MeasurementQuality,
+    pub utc_epoch: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature_c: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub humidity_percent: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TelemetryBatch {
+    pub records: Vec<Measurement>,
+}
