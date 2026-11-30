@@ -124,3 +124,13 @@ bool settings_init(void)
     if (!actions || settings_action("boot","",0,NULL,0,result,sizeof(result))!=200 || !apply()) return false;
     return xTaskCreate(watch,"cfg-watch",8192,NULL,4,NULL)==pdPASS;
 }
+
+bool settings_permit(uint8_t unit_id,uint8_t function,uint16_t first,uint16_t last){
+    if(!settings_ready()||unit_id==0||unit_id>247||function>16)return false;
+    board_settings_t s=settings_current();
+    if(!(s.units[unit_id/8]&(1U<<(unit_id%8))))return false;
+    if(function>=1 && function<=4)return true;
+    if(!(s.writes&(1U<<function)))return false;
+    for(int i=0;i<16;i++)if(s.ranges[i].unit==unit_id && first>=s.ranges[i].first && last<=s.ranges[i].last)return true;
+    return false;
+}

@@ -15,6 +15,13 @@ struct Uart {
     enabled: u8,
 }
 #[repr(C)]
+struct Range {
+    first: u16,
+    last: u16,
+    unit: u8,
+    pad: u8,
+}
+#[repr(C)]
 struct Applied {
     uart: [Uart; 2],
     dhcp: u32,
@@ -25,6 +32,9 @@ struct Applied {
     hosts: [[u8; 128]; 2],
     ports: [u16; 2],
     revision: u32,
+    units: [u8; 32],
+    writes: u32,
+    ranges: [Range; 16],
 }
 extern "C" {
     fn settings_read(buf: *mut u8, cap: usize) -> i32;
@@ -58,7 +68,30 @@ fn queue(s: &Snapshot) {
         hosts: [[0; 128]; 2],
         ports: [0; 2],
         revision: s.revision,
+        units: [0; 32],
+        writes: 0,
+        ranges: core::array::from_fn(|_| Range {
+            first: 0,
+            last: 0,
+            unit: 0,
+            pad: 0,
+        }),
     };
+    let policy = &c.ports.rs485;
+    for u in &policy.allowed_unit_ids {
+        out.units[(u / 8) as usize] |= 1 << (u % 8);
+    }
+    for f in &policy.allowed_write_functions {
+        out.writes |= 1 << f;
+    }
+    for (i, r) in policy.write_ranges.iter().enumerate() {
+        out.ranges[i] = Range {
+            unit: r.unit_id,
+            first: r.first_address,
+            last: r.last_address,
+            pad: 0,
+        };
+    }
     if let Ethernet::Static {
         address,
         prefix_length,

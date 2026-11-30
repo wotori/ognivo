@@ -42,12 +42,50 @@ pub struct Ports {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WriteRange {
+    pub unit_id: u8,
+    pub first_address: u16,
+    pub last_address: u16,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Serial {
     pub mode: String,
     pub baud_rate: u32,
     pub data_bits: u8,
     pub parity: String,
     pub stop_bits: u8,
+    #[serde(default = "default_units")]
+    pub allowed_unit_ids: Vec<u8>,
+    #[serde(default)]
+    pub allowed_write_functions: Vec<u8>,
+    #[serde(default)]
+    pub write_ranges: Vec<WriteRange>,
+}
+fn default_units() -> Vec<u8> {
+    alloc::vec![1]
+}
+impl Serial {
+    fn valid_permissions(&self) -> bool {
+        self.allowed_unit_ids.len() <= 247
+            && self
+                .allowed_unit_ids
+                .iter()
+                .enumerate()
+                .all(|(i, u)| (1..=247).contains(u) && !self.allowed_unit_ids[..i].contains(u))
+            && self.allowed_write_functions.len() <= 4
+            && self
+                .allowed_write_functions
+                .iter()
+                .enumerate()
+                .all(|(i, f)| {
+                    matches!(f, 5 | 6 | 15 | 16) && !self.allowed_write_functions[..i].contains(f)
+                })
+            && self.write_ranges.len() <= 16
+            && self.write_ranges.iter().all(|r| {
+                self.allowed_unit_ids.contains(&r.unit_id) && r.first_address <= r.last_address
+            })
+    }
 }
 pub fn endpoint(uri: &str) -> Option<(&str, u16)> {
     let authority = uri
@@ -75,6 +113,9 @@ impl Config {
             data_bits: 8,
             parity: "none".into(),
             stop_bits: 1,
+            allowed_unit_ids: default_units(),
+            allowed_write_functions: Vec::new(),
+            write_ranges: Vec::new(),
         };
         Self {
             schema_version: 1,
@@ -141,6 +182,8 @@ impl Config {
                 self.ports.rs485.mode.as_str(),
                 "modbus_gateway" | "disabled"
             )
+            && self.ports.rs232.valid_permissions()
+            && self.ports.rs485.valid_permissions()
             && uart(&self.ports.rs232)
             && uart(&self.ports.rs485)
             && (self.ports.rs485.mode == "disabled" || self.ports.rs485.data_bits == 8)
