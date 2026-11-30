@@ -17,9 +17,21 @@ cargo test --workspace --locked
 ```sh
 export IDF_PATH="$PWD/.local/esp-idf" IDF_TOOLS_PATH="$PWD/.local/idf-tools"
 . "$IDF_PATH/export.sh"
-(cd dist && shasum -a 256 -c ognivo-puls-g1-0.1.0.sha256)
-python -m esptool --chip esp32s3 --port "$PORT" write_flash 0x0 dist/ognivo-puls-g1-0.1.0-usb.bin
+ver=$(cat VERSION)
+(cd dist && shasum -a 256 -c "ognivo-puls-g1-$ver.sha256")
+python -m esptool --chip esp32s3 --port "$PORT" write_flash 0x0 "dist/ognivo-puls-g1-$ver-usb.bin"
 idf.py -C firmware -B "$PWD/build" -p "$PORT" monitor
 ```
 
 После загрузки проверьте журнал USB и строку `ethernet: DHCP`. Полный USB-образ предназначен для начального программирования. При повторной записи он перезаписывает NVS между таблицей разделов и первым приложением. Файл `-app.bin` — только приложение.
+
+## Проверки стендового образа 0.1.1
+
+Код образа зафиксирован коммитом `026f346`. Сборка macOS arm64 использовала Xtensa Rust 1.97.0.0 и ESP-IDF 5.4.5. Образы лежат в локальном `dist/`. Хеши ниже относятся именно к собранным файлам. При новой сборке метаданные SDK могут повлиять на побайтовый результат.
+
+| Образ | Размер, байт | SHA-256 |
+| --- | ---: | --- |
+| USB | 1 327 408 | `f582f15dc69148458da2fdacbbc5a9420b6af2cec663b410febbd75e79d5e7a1` |
+| Приложение для OTA | 1 261 872 | `9b81b2b4d4b957f010b2a553c64f0138920a8e871e7ba119f4e5cc04aa8a3971` |
+
+`cargo test --workspace --locked` прошёл 11 тестов. Также прошли Clippy, проверка OpenAPI и тесты `tests/relay_e2e.py`, `tests/fleet_e2e.py`, `tests/manifest_e2e.py` и `tests/web_e2e.py` в Chromium. `esptool image_info` подтвердил контрольную сумму и хеш приложения. Проверки с USB и измерения UART, Ethernet, памяти и отката требуют платы. [Первый запуск и сценарии стенда](bench.md)

@@ -11,7 +11,8 @@ export IDF_PATH="$PWD/.local/esp-idf" IDF_TOOLS_PATH="$PWD/.local/idf-tools"
 . "$IDF_PATH/export.sh"
 mkdir -p secrets
 python tools/bench_identity.py secrets/g1 --relay-host relay.lab.test
-(cd dist && shasum -a 256 -c ognivo-puls-g1-0.1.0.sha256)
+ver=$(cat VERSION)
+(cd dist && shasum -a 256 -c "ognivo-puls-g1-$ver.sha256")
 python -m serial.tools.list_ports -v
 ```
 
@@ -19,7 +20,7 @@ python -m serial.tools.list_ports -v
 
 ```sh
 python -m esptool --chip esp32s3 --port "$PORT" write_flash \
-    0x0 dist/ognivo-puls-g1-0.1.0-usb.bin 0x810000 secrets/g1/factory.bin
+    0x0 "dist/ognivo-puls-g1-$ver-usb.bin" 0x810000 secrets/g1/factory.bin
 idf.py -C firmware -B "$PWD/build" -p "$PORT" monitor
 ```
 
@@ -40,6 +41,12 @@ cargo run --locked -p ognivo-relay -- 0.0.0.0:8443 secrets/g1/relay.pem \
 ```
 
 Доступ к TCP 8443 с платы нужен по маршруту локального стенда. Наблюдайте сообщения `online` на сервере и `authenticated session established` в USB-журнале. Клиент должен видеть тот же hostname, для которого выпущен сертификат сервера.
+
+## Проверить последовательные порты
+
+На первом прогоне используйте прозрачный RS-232 с петлёй TX/RX и датчик Modbus на RS-485. Стандартные настройки — 9600 8N1 для обоих UART. При включённом `--bench-peer` передайте тестовые байты через TCP 4001 и одновременно считайте датчик через Modbus TCP 1502. Для SHT30 запросите два входных регистра с адреса 0 у Unit ID 1. Проверьте, что возвращаются исходные байты, показания меняются при изменении условий, а статистика обоих портов обновляется в UI.
+
+На тестовом relay откройте WebSocket `/api/v1/devices/{deviceId}/ports/rs232/stream` с правом `gateway.serial.raw`. Проверьте, что прямой TCP не может занять тот же UART, заданный режим RS-485 при этом продолжает работать, а после обрыва WSS порт снова доступен. Контракт и коды отказа описаны в OpenAPI. [API управления](../spec/management.openapi.yaml)
 
 ## Проверить браузерное обновление
 
