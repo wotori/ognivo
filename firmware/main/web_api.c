@@ -24,15 +24,17 @@
 
 extern const char page_start[] asm("_binary_index_html_start");
 extern const char page_end[] asm("_binary_index_html_end");
-typedef struct { char token[65],csrf[65];int64_t end;bool limited,viewer; } session_t;
-static session_t sessions[3];
-static int64_t next_login;
-static uint32_t failures;
+typedef struct {uint32_t remaining_seconds;bool limited,viewer;char token[65],csrf[65];} session_t;
+_Static_assert(sizeof(session_t)==136,"Rust HTTPS session view ABI");
+enum {SESSION_MISSING,SESSION_CSRF,SESSION_VALID};
 extern bool ognivo_web_origin(const char *origin,const char *host);
 extern bool ognivo_web_host(const char *header,const char *host);
-extern const char *ognivo_web_cookie(const char *cookies);
-extern int64_t ognivo_web_login_delay(uint32_t *failures);
-extern int64_t ognivo_web_session_ttl(void);
+extern bool ognivo_web_login_allowed(int64_t now);
+extern void ognivo_web_login_failed(int64_t now);
+extern void ognivo_web_session_open(int64_t now,bool limited,bool viewer,session_t *out);
+extern int ognivo_web_session_check(const char *cookies,const char *csrf,int64_t now,session_t *out);
+extern void ognivo_web_session_close(const session_t *session);
+extern void ognivo_web_session_clear(void);
 extern bool ognivo_web_access(bool limited,bool viewer,bool write);
 static const char *http_status(int n){
     switch(n){case 200:return "200 OK";case 202:return "202 Accepted";case 204:return "204 No Content";case 400:return "400 Bad Request";
@@ -77,7 +79,6 @@ static void hex(const uint8_t *b,int n,char *out){
     const char *digits="0123456789abcdef";for(int i=0;i<n;i++){out[2*i]=digits[b[i]>>4];out[2*i+1]=digits[b[i]&15];}out[2*n]=0;
 }
 static bool equal(const char *a,const char *b,size_t n){return mbedtls_ct_memcmp(a,b,n)==0;}
-static void token(char out[65]){uint8_t b[32];esp_fill_random(b,32);hex(b,32,out);}
 static bool derive(const char *password,const char *salt,char out[65]){
     uint8_t raw[16],hash[32];if(strlen(salt)!=32)return false;
     for(int i=0;i<16;i++){
@@ -97,32 +98,30 @@ static bool password_record(password_t *value,bool *limited){
     if(e!=ESP_ERR_NVS_NOT_FOUND)return false;
     strlcpy(value->salt,unit.admin_salt,sizeof(value->salt));strlcpy(value->hash,unit.admin_hash,sizeof(value->hash));*limited=true;return true;
 }
-static esp_err_t session_reply(httpd_req_t *r,session_t *s){
+static esp_err_t session_reply(httpd_req_t *r,const session_t *s){
     cJSON *obj=cJSON_CreateObject();cJSON_AddStringToObject(obj,"role",s->viewer?"viewer":"admin");cJSON_AddStringToObject(obj,"csrf_token",s->csrf);
-    time_t expires=time(NULL)+(s->end-esp_timer_get_time())/1000000;struct tm tm;gmtime_r(&expires,&tm);char utc[32];strftime(utc,sizeof(utc),"%Y-%m-%dT%H:%M:%SZ",&tm);
+    time_t expires=time(NULL)+s->remaining_seconds;struct tm tm;gmtime_r(&expires,&tm);char utc[32];strftime(utc,sizeof(utc),"%Y-%m-%dT%H:%M:%SZ",&tm);
     cJSON_AddStringToObject(obj,"expires_at",utc);cJSON_AddBoolToObject(obj,"password_change_required",s->limited);return api_json(r,200,obj);
 }
 static esp_err_t login(httpd_req_t *r){
-    int64_t now=esp_timer_get_time();if(now<next_login)return api_error(r,429,"login_backoff");
+    int64_t now=esp_timer_get_time();if(!ognivo_web_login_allowed(now))return api_error(r,429,"login_backoff");
     cJSON *obj=api_body(r,512);if(!obj)return api_error(r,400,"invalid_login");
     const char *name=field(obj,"username"),*pw=field(obj,"password");bool limited=false;
     password_t p;char hash[65]={0};
     bool ok=password_record(&p,&limited)&&strlen(pw)>0&&strlen(pw)<=128&&derive(pw,p.salt,hash)&&equal(hash,p.hash,64)&&!strcmp(name,"admin");
     cJSON_Delete(obj);
-    if(!ok){next_login=now+ognivo_web_login_delay(&failures);return api_error(r,401,"invalid_login");}
+    if(!ok){ognivo_web_login_failed(esp_timer_get_time());return api_error(r,401,"invalid_login");}
     if(limited&&!service_window())return api_error(r,403,"physical_service_required");
-    next_login=0;failures=0;session_t *s=&sessions[0];
-    for(int i=1;i<3;i++)if(sessions[i].end<s->end)s=&sessions[i];
-    token(s->token);token(s->csrf);s->end=now+ognivo_web_session_ttl();s->limited=limited;s->viewer=false;
-    char cookie[160];snprintf(cookie,sizeof(cookie),"gateway_session=%s; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=900",s->token);
-    httpd_resp_set_hdr(r,"Set-Cookie",cookie);return session_reply(r,s);
+    session_t session;
+    ognivo_web_session_open(esp_timer_get_time(),limited,false,&session);
+    char cookie[160];snprintf(cookie,sizeof(cookie),"gateway_session=%s; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=%"PRIu32,session.token,session.remaining_seconds);
+    httpd_resp_set_hdr(r,"Set-Cookie",cookie);return session_reply(r,&session);
 }
-static session_t *authenticate(httpd_req_t *r){
-    char cookies[384];if(!api_header(r,"Cookie",cookies,sizeof(cookies)))return NULL;
-    const char *session=ognivo_web_cookie(cookies);if(!session)return NULL;
-    int64_t now=esp_timer_get_time();
-    for(int i=0;i<3;i++)if(sessions[i].end>now&&equal(session,sessions[i].token,64))return &sessions[i];
-    return NULL;
+static int authenticate(httpd_req_t *r,bool write,session_t *out){
+    char cookies[384],csrf[70]={0};
+    if(!api_header(r,"Cookie",cookies,sizeof(cookies)))return SESSION_MISSING;
+    if(write&&!api_header(r,"X-CSRF-Token",csrf,sizeof(csrf)))csrf[0]=0;
+    return ognivo_web_session_check(cookies,write?csrf:NULL,esp_timer_get_time(),out);
 }
 static esp_err_t change_password(httpd_req_t *r){
     cJSON *o=api_body(r,256);const char *pw=field(o,"password");uint8_t salt[16];esp_fill_random(salt,16);
@@ -132,7 +131,7 @@ static esp_err_t change_password(httpd_req_t *r){
     nvs_handle_t h;if(nvs_open_from_partition("runtime","users",NVS_READWRITE,&h)!=ESP_OK)return api_error(r,503,"storage");
     ok=nvs_set_blob(h,"admin",&rec,sizeof(rec))==ESP_OK&&nvs_commit(h)==ESP_OK;nvs_close(h);
     if(!ok)return api_error(r,503,"storage");
-    memset(sessions,0,sizeof(sessions));headers(r,204,"application/json");return httpd_resp_send(r,NULL,0);
+    ognivo_web_session_clear();headers(r,204,"application/json");return httpd_resp_send(r,NULL,0);
 }
 cJSON *device_status(void){
     const esp_partition_t *slot=esp_ota_get_running_partition();
@@ -202,14 +201,21 @@ static esp_err_t route(httpd_req_t *r){
     if(!strcmp(path,"/app.js")&&!write){headers(r,200,"text/javascript");return httpd_resp_send(r,js_start,js_end-js_start-1);}
     if(!strcmp(path,"/style.css")&&!write){headers(r,200,"text/css");return httpd_resp_send(r,css_start,css_end-css_start-1);}
     if(!strcmp(path,"/api/v1/session")&&r->method==HTTP_POST)return login(r);
-    session_t *s=authenticate(r);if(!s)return api_error(r,401,"login_required");
-    if(write){char csrf[70];if(!api_header(r,"X-CSRF-Token",csrf,sizeof(csrf))||strlen(csrf)!=64||!equal(csrf,s->csrf,64))return api_error(r,403,"csrf");}
+    session_t session;
+    int auth=authenticate(r,write,&session);
+    if(auth==SESSION_CSRF)return api_error(r,403,"csrf");
+    if(auth!=SESSION_VALID)return api_error(r,401,"login_required");
     if(!strcmp(path,"/api/v1/session")){
-        if(!write)return session_reply(r,s);
-        if(r->method==HTTP_DELETE){s->end=0;headers(r,204,"application/json");return httpd_resp_send(r,NULL,0);}
+        if(!write)return session_reply(r,&session);
+        if(r->method==HTTP_DELETE){
+            ognivo_web_session_close(&session);
+            headers(r,204,"application/json");
+            httpd_resp_set_hdr(r,"Set-Cookie","gateway_session=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+            return httpd_resp_send(r,NULL,0);
+        }
     }
-    if(!strcmp(path,"/api/v1/admin/password")&&r->method==HTTP_PUT&&!s->viewer)return change_password(r);
-    if(!ognivo_web_access(s->limited,s->viewer,write))return api_error(r,403,"insufficient_role");
+    if(!strcmp(path,"/api/v1/admin/password")&&r->method==HTTP_PUT&&!session.viewer)return change_password(r);
+    if(!ognivo_web_access(session.limited,session.viewer,write))return api_error(r,403,"insufficient_role");
     if(!strcmp(path,"/api/v1/diagnostics")&&!write)return api_json(r,200,diag_events());
     if(!strcmp(path,"/api/v1/status")&&!write)return api_json(r,200,device_status());
     if(!strcmp(path,"/api/v1/time")&&r->method==HTTP_PUT)return set_clock(r);
