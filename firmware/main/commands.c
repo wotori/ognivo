@@ -1,3 +1,4 @@
+#include "ota.h"
 #include "commands.h"
 #include "identity.h"
 #include "settings.h"
@@ -39,7 +40,9 @@ cJSON *run_remote_job(const cJSON *msg){
     const char *state="failed",*reason="unsupported_command";
     if(!valid_uuid(id)||strcmp(id,job_id)){reason="invalid_job";}
     else if(!deadline_valid(field(body,"expires_at"))){state="expired";reason="deadline";}
-    else if(!strcmp(kind,"diagnostics.collect")){
+    else if(!strcmp(kind,"ota.start")){
+        cJSON *answer=ota_download(id,body);if(answer){cJSON_Delete(out);return answer;}reason="release_rejected";
+    }else if(!strcmp(kind,"diagnostics.collect")){
         cJSON_AddItemToObject(out,"events",diag_events());state="succeeded";reason=NULL;
     }else if(!strcmp(kind,"config.apply")||!strcmp(kind,"config.confirm")||!strcmp(kind,"config.cancel")){
         bool start=!strcmp(kind,"config.apply");

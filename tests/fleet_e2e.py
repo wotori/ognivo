@@ -20,6 +20,7 @@ from websockets.asyncio.client import connect
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 from bench_identity import build
 from meteor_exchange import crc16,exchange_rtu
+from sign_release import sign
 
 
 def segment(data):
@@ -36,8 +37,12 @@ async def exercise(tmp):
     d=tmp/"unit";device,serial=build(d,"127.0.0.1",8443)
     issuer=rsa.generate_private_key(public_exponent=65537,key_size=2048)
     public=tmp/"oidc.pem";public.write_bytes(issuer.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo))
+    version=(Path(__file__).resolve().parents[1]/"VERSION").read_text().strip()
+    image=Path(__file__).resolve().parents[1]/"dist"/f"ognivo-puls-g1-{version}-app.bin"
+    release_id=f"ognivo-puls-g1-{version}";manifest=tmp/"release.jws"
+    manifest.write_bytes(sign(image.read_bytes(),version,serialization.load_pem_private_key((d/"release.key").read_bytes(),password=None)))
     options=tmp/"fleet.json";options.write_text(json.dumps({"database":str(tmp/"fleet.db"),"listen":"127.0.0.1:0",
-       "issuer":"bench","audience":"fleet","issuer_public_pem":str(public)}))
+       "issuer":"bench","audience":"fleet","issuer_public_pem":str(public),"releases":{release_id:{"image":str(image),"manifest":str(manifest)}}}))
     cmd=[sys.argv[1],"127.0.0.1:0",d/"relay.pem",d/"relay.key",d/"ca.pem",d/"registry.json"]
     def start():
         p=subprocess.Popen(cmd,stderr=subprocess.PIPE,text=True,env=os.environ|{"OGNIVO_FLEET_CONFIG":str(options)})
@@ -105,6 +110,27 @@ async def exercise(tmp):
                 assert ack["type"]=="telemetry.ack" and ack["reply_to"]==packet["id"] and ack["body"]["record_ids"]==[record["record_id"]]
             import sqlite3
             with sqlite3.connect(tmp/"fleet.db") as db:assert db.execute("SELECT COUNT(*) FROM measurements").fetchone()[0]==1
+            update=str(uuid.uuid4());up={"Idempotency-Key":update}
+            update_body={"release_id":release_id,"expires_at":body["expires_at"]}
+            assert http("POST","/"+device+"/updates",update_body,extra=up)[0]==403
+            assert http("POST","/"+device+"/updates",update_body,jwt(issuer,"bench","gateway.update"),up)[0]==202
+            await ws.send(json.dumps(env("heartbeat",{"status":reported})|{"session_id":sid}))
+            assert json.loads(await ws.recv())["type"]=="status"
+            job=json.loads(await ws.recv());assert job["type"]=="ota.start" and job["id"]==update
+            route=url.removesuffix("/api/v1/devices")+"/device/v1/releases/"+release_id+"/image"
+            for access,expect in [(str(uuid.uuid4()),403),(job["body"]["download_token"],200)]:
+                req=urllib.request.Request(route,headers={"Authorization":"Bearer "+access})
+                try:
+                    result=urllib.request.urlopen(req,context=context,timeout=4)
+                except urllib.error.HTTPError as e:
+                    result=e
+                with result:
+                    assert result.status==expect
+                    if expect==200: assert result.read()==image.read_bytes()
+            await ws.send(json.dumps(env("heartbeat",{"firmware_job":{"job_id":update,"state":"succeeded","active_slot":"ota_1","applied_version":version}})|{"session_id":sid}))
+            await ws.recv()
+            assert http("GET","/"+device+"/jobs/"+update)[1]["state"]=="succeeded"
+
 
         p.terminate();p.wait(4);p,url,wsurl=start()
         assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"

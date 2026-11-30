@@ -232,6 +232,7 @@ async fn serve(
                                 let ack=json!({"v":1,"type":"status","id":Uuid::new_v4(),"session_id":generation,"reply_to":msg["id"],"body":{"online":true}});
                                 let mut messages=vec![ack];
                                 if let Some(f)=&fleet{
+                                    if let Some(update)=msg["body"].get("firmware_job"){f.reconcile_ota(id,update)?;}
                                     if let Some(status)=msg["body"].get("status"){
                                         if status["device_id"]!=id.to_string() || status["serial"]!=*serial {return Err("status identity mismatch".into());}
                                         f.observe(id,status,msg["body"].get("config"))?;

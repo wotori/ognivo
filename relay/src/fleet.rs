@@ -21,6 +21,16 @@ use std::{
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 
+#[derive(Clone)]
+struct Artifact {
+    manifest: String,
+    image: axum::body::Bytes,
+}
+#[derive(Deserialize)]
+struct ArtifactPath {
+    manifest: String,
+    image: String,
+}
 #[derive(Deserialize)]
 pub struct Options {
     listen: SocketAddr,
@@ -28,6 +38,8 @@ pub struct Options {
     issuer: String,
     audience: String,
     issuer_public_pem: String,
+    #[serde(default)]
+    releases: HashMap<String, ArtifactPath>,
 }
 #[derive(Deserialize)]
 pub(crate) struct Claims {
@@ -54,6 +66,8 @@ impl From<rusqlite::Error> for Denied {
 }
 type Reply = Result<Response, Denied>;
 pub struct Fleet {
+    artifacts: HashMap<String, Artifact>,
+    https_port: u16,
     pub(crate) sessions: crate::Sessions,
     db: Mutex<Connection>,
     key: DecodingKey,
@@ -164,6 +178,26 @@ impl Fleet {
         tx.commit()?;
         Ok(ids)
     }
+    pub fn reconcile_ota(&self, id: Uuid, body: &Value) -> Result<(), Error> {
+        let key: Uuid = serde_json::from_value(body["job_id"].clone())?;
+        let state = body["state"].as_str().ok_or("missing update state")?;
+        if !matches!(
+            state,
+            "awaiting_image"
+                | "receiving"
+                | "staged"
+                | "rebooting"
+                | "succeeded"
+                | "failed"
+                | "rolled_back"
+        ) {
+            return Err("invalid update state".into());
+        }
+        let result = json!({"state":state,"job_id":key,"active_slot":body["active_slot"],"applied_version":body["applied_version"]});
+        self.db.lock().unwrap().execute("UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND kind='firmware_update' AND state NOT IN ('queued','succeeded','failed','rolled_back','expired')",
+            params![state,result.to_string(),id.to_string(),key.to_string()])?;
+        Ok(())
+    }
     pub fn offline(&self, id: Uuid) -> Result<(), Error> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
@@ -185,7 +219,7 @@ impl Fleet {
             "UPDATE jobs SET state='expired' WHERE device=? AND state='queued' AND expires<=?",
             params![id.to_string(), now()],
         )?;
-        let row:Option<(String,String,String)>=tx.query_row("SELECT id,wire,request FROM jobs WHERE device=? AND state='queued' ORDER BY rowid LIMIT 1",[id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let row:Option<(String,String,String)>=tx.query_row("SELECT id,wire,request FROM jobs WHERE device=? AND state='queued' AND coalesce(unixepoch(json_extract(request,'$.not_before')),0)<=unixepoch() ORDER BY rowid LIMIT 1",[id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let Some((key, wire, raw)) = row else {
             tx.commit()?;
             return Ok(None);
@@ -209,6 +243,9 @@ impl Fleet {
         if !matches!(
             state,
             "succeeded"
+                | "awaiting_image"
+                | "receiving"
+                | "rebooting"
                 | "failed"
                 | "awaiting_confirmation"
                 | "rolled_back"
@@ -231,7 +268,7 @@ impl Fleet {
                 saved[field] = v.clone();
             }
         }
-        db.execute("UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND state IN ('applying','unknown_outcome')",
+        db.execute("UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')",
           params![state,saved.to_string(),id.to_string(),key.to_string()])?;
         Ok(())
     }
@@ -334,6 +371,15 @@ fn enqueue(
         return Err(Denied(422, "invalid_deadline"));
     }
     let mut cmd = body.clone();
+    if wire == "ota.start" {
+        let artifact = f
+            .artifacts
+            .get(body["release_id"].as_str().unwrap_or(""))
+            .ok_or(Denied(422, "unknown_release"))?;
+        cmd["manifest_jws"] = json!(artifact.manifest);
+        cmd["https_port"] = json!(f.https_port);
+        cmd["download_token"] = json!(Uuid::new_v4());
+    }
     if let Some(tag) = base {
         let rev: u32 = tx.query_row(
             "SELECT revision FROM devices WHERE id=?",
@@ -358,6 +404,51 @@ fn enqueue(
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"job_id":key,"kind":kind,"state":"queued"})),
+    )
+        .into_response())
+}
+async fn schedule(
+    State(f): State<Shared>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Reply {
+    let c = f.authorize(&h, id, "gateway.update")?;
+    if let Some(val) = body.get("not_before") {
+        let first = val
+            .as_str()
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+            .ok_or(Denied(422, "invalid_window"))?;
+        let last = body["expires_at"]
+            .as_str()
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+            .ok_or(Denied(422, "invalid_window"))?;
+        if first >= last {
+            return Err(Denied(422, "invalid_window"));
+        }
+    }
+    enqueue(&f, id, &h, body, "ota.start", "firmware_update", &c.sub)
+}
+async fn download(State(f): State<Shared>, Path(release): Path<String>, h: HeaderMap) -> Reply {
+    let token = header(&h, "authorization")
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or(Denied(401, "release_token_required"))?;
+    let allowed:bool=f.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE wire='ota.start' AND expires>? AND json_extract(request,'$.release_id')=? AND json_extract(request,'$.download_token')=? AND state IN ('applying','awaiting_image','receiving','unknown_outcome'))",
+        params![now(),release,token.to_string()],|r|r.get(0))?;
+    if !allowed {
+        return Err(Denied(403, "release_denied"));
+    }
+    let art = f
+        .artifacts
+        .get(&release)
+        .ok_or(Denied(404, "unknown_release"))?;
+    Ok((
+        [
+            ("content-type", "application/octet-stream"),
+            ("cache-control", "private, no-store"),
+        ],
+        art.image.clone(),
     )
         .into_response())
 }
@@ -460,7 +551,35 @@ pub async fn start(
     validation.set_issuer(&[opts.issuer]);
     validation.validate_nbf = true;
     validation.leeway = 5;
+    let listener = std::net::TcpListener::bind(opts.listen)?;
+    let mut artifacts = HashMap::new();
+    for (id, paths) in opts.releases {
+        let image = fs::read(paths.image)?;
+        let jws = fs::read_to_string(paths.manifest)?;
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || id == "."
+            || id == ".."
+            || image.is_empty()
+            || image.len() > 4194304
+            || jws.len() > 8192
+        {
+            return Err("invalid release".into());
+        }
+        artifacts.insert(
+            id,
+            Artifact {
+                image: image.into(),
+                manifest: jws.trim().into(),
+            },
+        );
+    }
     let f = Arc::new(Fleet {
+        artifacts,
+        https_port: listener.local_addr()?.port(),
         sessions,
         devices,
         db: Mutex::new(db),
@@ -469,6 +588,8 @@ pub async fn start(
     });
     let routes = Router::new()
         .route("/api/v1/devices", get(list))
+        .route("/api/v1/devices/{id}/updates", post(schedule))
+        .route("/device/v1/releases/{release}/image", get(download))
         .route(
             "/api/v1/devices/{id}/ports/{port}/exchange",
             post(crate::meter::exchange),
@@ -480,7 +601,7 @@ pub async fn start(
         .layer(DefaultBodyLimit::max(16384))
         .with_state(f.clone());
     let tls = RustlsConfig::from_pem_file(cert, key).await?;
-    let listener = std::net::TcpListener::bind(opts.listen)?;
+
     eprintln!("fleet {}", listener.local_addr()?);
     let server = axum_server::from_tcp_rustls(listener, tls)?;
     tokio::spawn(async move {

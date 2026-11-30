@@ -1,3 +1,4 @@
+#include "ota.h"
 #include "spool.h"
 #include "channels.h"
 #include "commands.h"
@@ -120,6 +121,7 @@ static bool session(esp_transport_handle_t ws,char *buf)
             char *current=heartbeat_requests[count++%3];uuid_v4(current);
             msg=envelope("heartbeat",current,sid);b=cJSON_AddObjectToObject(msg,"body");
             cJSON_AddStringToObject(b,"boot_id",boot_id);cJSON_AddNumberToObject(b,"uptime_ms",now/1000);
+            cJSON *update=ota_lookup(NULL);if(update)cJSON_AddItemToObject(b,"firmware_job",update);
             cJSON_AddItemToObject(b,"status",device_status());cJSON_AddItemToObject(b,"config",device_config());
             ok=send_message(ws,msg);cJSON_Delete(msg);if(!ok)break;
             if(telemetry){
