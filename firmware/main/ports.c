@@ -1,0 +1,167 @@
+#include "ports.h"
+#include <errno.h>
+#include <string.h>
+#include "driver/uart.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "lwip/sockets.h"
+#include "nvs.h"
+
+static SemaphoreHandle_t lock[3];
+static port_stats_t stats[3];
+static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t bench_peer;
+#define COUNT(p, field, n) do { portENTER_CRITICAL(&stats_lock); stats[p].field += (n); portEXIT_CRITICAL(&stats_lock); } while (0)
+
+port_stats_t port_stats(int p)
+{
+    portENTER_CRITICAL(&stats_lock);
+    port_stats_t copy = stats[p];
+    portEXIT_CRITICAL(&stats_lock);
+    return copy;
+}
+int port_claim(int p, unsigned ms) { return xSemaphoreTake(lock[p], pdMS_TO_TICKS(ms)) == pdTRUE; }
+void port_release(int p) { xSemaphoreGive(lock[p]); }
+
+int port_read(int p, void *buf, size_t cap, unsigned ms)
+{
+    int n = uart_read_bytes(p, buf, cap, pdMS_TO_TICKS(ms));
+    if (n > 0) COUNT(p, rx, n);
+    return n;
+}
+int port_write(int p, const void *data, size_t len)
+{
+    int n = uart_write_bytes(p, data, len);
+    if (n > 0) COUNT(p, tx, n);
+    if (n != (int)len || uart_wait_tx_done(p, pdMS_TO_TICKS(5000)) != ESP_OK) return -1;
+    return n;
+}
+
+// Called with the exclusive port lock. Bound both the reply and the recovery drain.
+int bus_rtu(int p, const uint8_t *tx, size_t len, uint8_t *reply, size_t cap)
+{
+    uart_flush_input(p);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    if (port_write(p, tx, len) < 0) return -1;
+    int n = port_read(p, reply, 1, 500);
+    if (n == 1) {
+        while ((size_t)n < cap) {
+            int got = port_read(p, reply+n, 1, 5);
+            if (got <= 0) break;
+            n += got;
+        }
+        return n;
+    }
+    COUNT(p, timeouts, 1);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    uart_flush_input(p);
+    return -1;
+}
+
+void board_sample(int status, int16_t t, uint16_t rh)
+{
+    if (status == 0) ESP_LOGI("sht30", "temperature_x10=%d humidity_x10=%u", (int)t, (unsigned)rh);
+    else ESP_LOGD("sht30", "no valid sample");
+}
+
+static void poll_sensor(void *args)
+{
+    for (;;) {
+        if (port_claim(2, 10)) { ognivo_sample(); port_release(2); }
+        vTaskDelay(pdMS_TO_TICKS(10000));
+    }
+}
+
+static int recv_exact(int fd, uint8_t *buf, int size)
+{
+    int count = 0;
+    int64_t end = esp_timer_get_time() + 2000000;
+    while (count < size && esp_timer_get_time() < end) {
+        int n = recv(fd, buf+count, size-count, 0);
+        if (n <= 0) return -1;
+        count += n;
+    }
+    return count == size ? count : -1;
+}
+static bool send_all(int fd, const uint8_t *buf, int len)
+{
+    while (len > 0) {
+        int n = send(fd, buf, len, 0);
+        if (n <= 0) return false;
+        buf += n;
+        len -= n;
+    }
+    return true;
+}
+static void serve_modbus(int fd)
+{
+    uint8_t req[260], reply[260];
+    while (recv_exact(fd, req, 6) == 6) {
+        int size = ognivo_tcp_length(req);
+        if (size < 8 || size > sizeof(req) || recv_exact(fd,req+6,size-6)<0) break;
+        if (!port_claim(2,250)) break;
+        int count = ognivo_modbus(req,size,reply);
+        port_release(2);
+        if (count <= 0 || !send_all(fd,reply,count)) break;
+    }
+}
+static void serve_raw(int fd)
+{
+    if (!port_claim(1,0)) return;
+    uart_flush_input(1);
+    uint8_t buf[256];
+    int64_t deadline = esp_timer_get_time()+60000000;
+    while (esp_timer_get_time() < deadline) {
+        int n = recv(fd,buf,sizeof(buf),MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) break;
+        if (n > 0 && port_write(1,buf,n) != n) break;
+        n = port_read(1,buf,sizeof(buf),10);
+        if (n < 0 || (n > 0 && !send_all(fd,buf,n))) break;
+    }
+    port_release(1);
+}
+
+static void listener(void *arg)
+{
+    int p = (int)(intptr_t)arg;
+    struct sockaddr_in addr = {.sin_family=AF_INET,.sin_port=htons(p == 1 ? 4001 : 1502)};
+    for (;;) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0 && bind(fd,(struct sockaddr *)&addr,sizeof(addr)) == 0 && listen(fd,1) == 0) {
+            for (;;) {
+                struct sockaddr_in peer;
+                socklen_t plen = sizeof(peer);
+                int client = accept(fd,(struct sockaddr *)&peer,&plen);
+                if (client < 0) break;
+                if (peer.sin_addr.s_addr == bench_peer) {
+                    struct timeval timeout = {.tv_sec=2};
+                    setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+                    setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+                    if (p==1) serve_raw(client); else serve_modbus(client);
+                }
+                close(client);
+            }
+        }
+        if (fd >= 0) close(fd);
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+}
+
+void ports_start(void)
+{
+    for (int p=1;p<=2;p++) { lock[p]=xSemaphoreCreateMutex(); ESP_ERROR_CHECK(lock[p]?ESP_OK:ESP_ERR_NO_MEM); }
+    nvs_handle_t h;
+    if (nvs_open("board",NVS_READONLY,&h) == ESP_OK) {
+        char ip[16]; size_t size=sizeof(ip);
+        struct in_addr addr;
+        if (nvs_get_str(h,"bench_peer",ip,&size)==ESP_OK && inet_pton(AF_INET,ip,&addr)==1 && addr.s_addr!=0) {
+            bench_peer = addr.s_addr;
+            for (int p=1;p<=2;p++) ESP_ERROR_CHECK(xTaskCreate(listener,p==1?"raw232":"modbus",5120,(void *)(intptr_t)p,4,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
+        }
+        nvs_close(h);
+    }
+    ESP_ERROR_CHECK(xTaskCreate(poll_sensor,"poll485",4096,NULL,4,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
+}

@@ -1,4 +1,5 @@
 #include "board.h"
+#include "ports.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "driver/uart.h"
@@ -69,6 +70,7 @@ void board_start(void)
     start_uart(UART_NUM_1, RS232_TX, RS232_RX, UART_PIN_NO_CHANGE);
     start_uart(UART_NUM_2, RS485_TX, RS485_RX, RS485_DIR);
     start_ethernet();
+    ports_start();
 }
 
 void app_main(void)

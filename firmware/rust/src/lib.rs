@@ -14,3 +14,4 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 pub extern "C" fn ognivo_start() {
     unsafe { board_start() }
 }
+mod modbus;
