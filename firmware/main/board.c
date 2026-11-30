@@ -1,3 +1,4 @@
+#include "bootloader_random.h"
 #include "spool.h"
 #include "diagnostics.h"
 #include "board.h"
@@ -65,7 +66,7 @@ static void start_uart(uart_port_t port, int tx, int rx, int direction)
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT};
     ESP_ERROR_CHECK(uart_param_config(port, &config));
     ESP_ERROR_CHECK(uart_set_pin(port, tx, rx, direction, UART_PIN_NO_CHANGE));
-    ESP_ERROR_CHECK(uart_driver_install(port, 4096, 0, 0, NULL, 0));
+    ports_install_driver(port);
     if (direction >= 0) {
         ESP_ERROR_CHECK(uart_set_mode(port, UART_MODE_RS485_HALF_DUPLEX));
     }
@@ -73,6 +74,7 @@ static void start_uart(uart_port_t port, int tx, int rx, int direction)
 
 void board_start(void)
 {
+    bootloader_random_enable();
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());

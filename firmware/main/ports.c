@@ -19,6 +19,16 @@ static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t bench_peer;
 #define COUNT(p, field, n) do { portENTER_CRITICAL(&stats_lock); stats[p].field += (n); portEXIT_CRITICAL(&stats_lock); } while (0)
 
+static QueueHandle_t events[3];
+void ports_install_driver(int p){ESP_ERROR_CHECK(uart_driver_install(p,4096,0,32,&events[p],0));}
+static void monitor_uart(void *arg){
+    int p=(int)(intptr_t)arg;uart_event_t event;
+    for(;;)if(xQueueReceive(events[p],&event,portMAX_DELAY)==pdTRUE){
+        if(event.type==UART_FIFO_OVF||event.type==UART_BUFFER_FULL)COUNT(p,overruns,1);
+    }
+}
+void port_crc_error(int p){COUNT(p,errors,1);}
+bool port_busy(int p){return lock[p] && xSemaphoreGetMutexHolder(lock[p])!=NULL;}
 port_stats_t port_stats(int p)
 {
     portENTER_CRITICAL(&stats_lock);
@@ -162,6 +172,7 @@ static void listener(void *arg)
 void ports_start(void)
 {
     for (int p=1;p<=2;p++) { lock[p]=xSemaphoreCreateMutex(); ESP_ERROR_CHECK(lock[p]?ESP_OK:ESP_ERR_NO_MEM); }
+    for(int p=1;p<=2;p++)ESP_ERROR_CHECK(xTaskCreate(monitor_uart,p==1?"uart1-events":"uart2-events",2048,(void*)(intptr_t)p,5,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
     nvs_handle_t h;
     if (nvs_open_from_partition("factory","board",NVS_READONLY,&h) == ESP_OK) {
         char ip[16]; size_t size=sizeof(ip);

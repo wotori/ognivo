@@ -3,6 +3,7 @@ use gateway_protocol::modbus::{self, Error, Read, MAX_RTU, MAX_TCP, SHT30};
 
 extern "C" {
     fn bus_rtu(port: c_int, tx: *const u8, len: usize, reply: *mut u8, cap: usize) -> i32;
+    fn port_crc_error(port: c_int);
     fn board_sample(status: i32, temperature: i16, humidity: u16);
 }
 
@@ -20,7 +21,12 @@ fn transfer(req: &Read, frame: &mut [u8; MAX_RTU]) -> Result<usize, u8> {
     if n <= 0 || n as usize > frame.len() {
         return Err(0x0b);
     }
-    req.reply(&frame[..n as usize]).map_err(|_| 0x0b_u8)?;
+    req.reply(&frame[..n as usize]).map_err(|e| {
+        if e == Error::Crc {
+            unsafe { port_crc_error(2) }
+        }
+        0x0b_u8
+    })?;
     Ok(n as usize)
 }
 

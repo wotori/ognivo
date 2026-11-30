@@ -1,3 +1,4 @@
+#include "bootloader_random.h"
 #include "diagnostics.h"
 #include "service_ap.h"
 #include "identity.h"
@@ -48,6 +49,7 @@ static void button(void *arg)
     wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();
     esp_netif_t *ap=esp_netif_create_default_wifi_ap();
     ESP_ERROR_CHECK(ap?ESP_OK:ESP_ERR_NO_MEM);
+    bootloader_random_disable();
     ESP_ERROR_CHECK(esp_wifi_init(&init));ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     wifi_config_t cfg={.ap={.channel=1,.authmode=WIFI_AUTH_WPA2_PSK,.max_connection=2}};
@@ -60,16 +62,19 @@ static void button(void *arg)
     ESP_ERROR_CHECK(esp_netif_set_dns_info(ap,ESP_NETIF_DNS_MAIN,&dns_info));
     ESP_ERROR_CHECK(esp_netif_dhcps_option(ap,ESP_NETIF_OP_SET,ESP_NETIF_DOMAIN_NAME_SERVER,&offer,sizeof(offer)));
     ESP_ERROR_CHECK(esp_netif_dhcps_start(ap));
+    bootloader_random_enable();
     int samples=0;int64_t deadline=0;
     for(;;){
         if(gpio_get_level(SERVICE_GPIO)==0){if(samples<21)samples++;}else samples=0;
-        if(samples==20 && !service_window() && esp_wifi_start()==ESP_OK){
+        if(samples==20 && !service_window()){
+            bootloader_random_disable();
+            if(esp_wifi_start()!=ESP_OK){bootloader_random_enable();continue;}
             __atomic_store_n(&opened,true,__ATOMIC_RELEASE);deadline=esp_timer_get_time()+600000000;
             diag_event(DIAG_AP,true);
         ESP_LOGI("service","AP open for 10 minutes, HTTPS host %s",unit.host);
         }
         if(service_window() && esp_timer_get_time()>=deadline){
-            __atomic_store_n(&opened,false,__ATOMIC_RELEASE);esp_wifi_stop();
+            __atomic_store_n(&opened,false,__ATOMIC_RELEASE);ESP_ERROR_CHECK(esp_wifi_stop());bootloader_random_enable();
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }

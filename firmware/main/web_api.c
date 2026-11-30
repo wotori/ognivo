@@ -14,6 +14,7 @@
 #include <time.h>
 #include "esp_https_server.h"
 #include "esp_app_desc.h"
+#include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -135,13 +136,16 @@ cJSON *device_status(void){
     cJSON_AddStringToObject(s,"fw_version",esp_app_get_description()->version);cJSON_AddStringToObject(s,"hw_revision","bench-1");
     cJSON_AddStringToObject(s,"active_slot",slot->label);
     cJSON_AddNumberToObject(s,"dropped_measurements",spool_dropped());
+    cJSON_AddNumberToObject(s,"free_internal_bytes",heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+    cJSON_AddNumberToObject(s,"minimum_internal_bytes",heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+    cJSON_AddNumberToObject(s,"free_psram_bytes",heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     cJSON_AddNumberToObject(s,"active_config_revision",settings_current().revision);
     cJSON_AddStringToObject(s,"link",__atomic_load_n(&relay_online,__ATOMIC_ACQUIRE)?"online":"offline");
     cJSON_AddStringToObject(s,"time_quality",trusted_time()?"trusted":"unknown");cJSON_AddNullToObject(s,"observed_at");
     cJSON *ports=cJSON_AddObjectToObject(s,"ports");
     for(int p=1;p<=2;p++){
         port_stats_t st=port_stats(p);cJSON *o=cJSON_AddObjectToObject(ports,p==1?"rs232":"rs485");
-        cJSON_AddStringToObject(o,"state",settings_current().uart[p-1].enabled?"idle":"disabled");
+        cJSON_AddStringToObject(o,"state",settings_current().uart[p-1].enabled?(port_busy(p)?"leased":"idle"):"disabled");
         cJSON_AddNumberToObject(o,"rx_bytes",st.rx);cJSON_AddNumberToObject(o,"tx_bytes",st.tx);cJSON_AddNumberToObject(o,"timeouts",st.timeouts);
         cJSON_AddNumberToObject(o,"crc_errors",st.errors);cJSON_AddNumberToObject(o,"overruns",st.overruns);
     }
