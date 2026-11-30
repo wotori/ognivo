@@ -1,0 +1,95 @@
+"""Exercise HTTPS fleet and device WSS against the same relay executable and SQLite store."""
+import asyncio
+import base64
+from datetime import datetime,timezone,timedelta
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+from cryptography.hazmat.primitives import hashes,serialization
+from cryptography.hazmat.primitives.asymmetric import rsa,padding
+from websockets.asyncio.client import connect
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
+from bench_identity import build
+
+
+def segment(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+def jwt(key,org,scope,expiry=300):
+    header=segment(b'{"alg":"RS256","typ":"JWT"}')
+    claims=segment(json.dumps({"iss":"bench","aud":"fleet","sub":"tech","exp":int(time.time())+expiry,
+                              "organization":org,"scope":scope}).encode())
+    msg=header+b"."+claims
+    return (msg+b"."+segment(key.sign(msg,padding.PKCS1v15(),hashes.SHA256()))).decode()
+
+async def exercise(tmp):
+    d=tmp/"unit";device,serial=build(d,"127.0.0.1",8443)
+    issuer=rsa.generate_private_key(public_exponent=65537,key_size=2048)
+    public=tmp/"oidc.pem";public.write_bytes(issuer.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo))
+    options=tmp/"fleet.json";options.write_text(json.dumps({"database":str(tmp/"fleet.db"),"listen":"127.0.0.1:0",
+       "issuer":"bench","audience":"fleet","issuer_public_pem":str(public)}))
+    cmd=[sys.argv[1],"127.0.0.1:0",d/"relay.pem",d/"relay.key",d/"ca.pem",d/"registry.json"]
+    def start():
+        p=subprocess.Popen(cmd,stderr=subprocess.PIPE,text=True,env=os.environ|{"OGNIVO_FLEET_CONFIG":str(options)})
+        fleet=p.stderr.readline().strip().split();wss=p.stderr.readline().strip().split()
+        assert fleet[0]=="fleet" and wss[0]=="listening",(fleet,wss)
+        return p,"https://"+fleet[1]+"/api/v1/devices","wss://"+wss[1]+"/device/v1/connect"
+    p,url,wsurl=start()
+    user=jwt(issuer,"bench","gateway.read gateway.configure gateway.diagnose")
+    context=ssl.create_default_context(cafile=str(d/"ca.pem"))
+    def http(method,path,body=None,token=user,extra=None):
+        req=urllib.request.Request(url+path,method=method,data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"}|(extra or {}))
+        try:
+            r=urllib.request.urlopen(req,context=context,timeout=4)
+        except urllib.error.HTTPError as e:
+            r=e
+        with r:return r.status,json.loads(r.read())
+    try:
+        assert http("GET","")[0]==200 and len(http("GET","")[1]["items"])==1
+        assert http("GET","",token=jwt(issuer,"other","gateway.read"))[1]["items"]==[]
+        assert http("GET","/"+device,token=jwt(issuer,"other","gateway.read"))[0]==404
+        assert http("GET","",token=jwt(issuer,"bench","gateway.read",-60))[0]==401
+        config={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy":"mtls","endpoints":["wss://relay.test/device/v1/connect"]},
+                "ports":{p:{"mode":m,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p,m in [("rs232","raw"),("rs485","modbus_gateway")]}}
+        key=str(uuid.uuid4());hdr={"If-Match":'"0"',"Idempotency-Key":key}
+        body={"expires_at":(datetime.now(timezone.utc)+timedelta(minutes=2)).isoformat(),"base_revision":0,"config":config}
+        path="/"+device+"/config"
+        assert http("PUT",path,body,jwt(issuer,"bench","gateway.read"),hdr)[0]==403
+        assert http("PUT",path,body,extra=hdr)[0]==202
+        assert http("PUT",path,body,extra=hdr)[1]["job_id"]==key
+        assert http("PUT",path,body|{"base_revision":1},extra=hdr)[0]==409
+        assert http("PUT",path,body,extra=hdr|{"Idempotency-Key":str(uuid.uuid4())})[0]==412
+        client=ssl.create_default_context(cafile=str(d/"ca.pem"));client.load_cert_chain(d/"device.pem",d/"device.key")
+        async with connect(wsurl,ssl=client,subprotocols=["meteor.gateway.v1"],proxy=None) as ws:
+            env=lambda kind,b:{"type":kind,"id":str(uuid.uuid4()),"v":1,"body":b}
+            hello=env("hello",{"device_id":device,"serial":serial,"model":"ognivo-puls-g1","hw_revision":"bench-1","fw_version":"0.1.0",
+                "boot_id":str(uuid.uuid4()),"supported_versions":[1],"capabilities":["remote_config"],"config_revision":0,"ports":["rs232","rs485"]})
+            await ws.send(json.dumps(hello));sid=json.loads(await ws.recv())["session_id"]
+            reported=http("GET","/"+device)[1]
+            await ws.send(json.dumps(env("heartbeat",{"status":reported,"config":{"active_revision":0,"active_config":config}})|{"session_id":sid}))
+            assert json.loads(await ws.recv())["type"]=="status"
+            command=json.loads(await asyncio.wait_for(ws.recv(),4));assert command["id"]==key and command["body"]["desired_revision"]==1
+            await ws.send(json.dumps(env("job.result",{"job_id":key,"state":"awaiting_confirmation","config_revision":1})|{"session_id":sid,"reply_to":key}))
+            for _ in range(20):
+                if http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation":break
+                await asyncio.sleep(.025)
+            assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"
+        p.terminate();p.wait(4);p,url,wsurl=start()
+        assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"
+        assert http("GET",path)[1]["desired_revision"]==1
+    finally:
+        p.terminate();p.wait(4)
+
+if __name__=="__main__":
+    with tempfile.TemporaryDirectory() as d:asyncio.run(exercise(Path(d)))
+    print("Fleet HTTPS/WSS, JWT, tenant permissions, revision, idempotency, delivery and restart passed")

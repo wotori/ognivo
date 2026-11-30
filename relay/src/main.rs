@@ -1,3 +1,4 @@
+mod fleet;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,6 +36,11 @@ const MAX: usize = 16384;
 struct Registration {
     device_id: Uuid,
     serial: String,
+    #[serde(default = "bench_org")]
+    organization: String,
+}
+fn bench_org() -> String {
+    "bench".into()
 }
 struct Session {
     generation: Uuid,
@@ -151,6 +157,7 @@ async fn serve(
     tls: TlsAcceptor,
     registry: Arc<HashMap<Uuid, String>>,
     sessions: Sessions,
+    fleet: Option<Arc<fleet::Fleet>>,
 ) -> Result<(), Error> {
     let stream = timeout(Duration::from_secs(8), tls.accept(sock)).await??;
     let certs = stream
@@ -204,13 +211,25 @@ async fn serve(
                         let msg:Value=serde_json::from_str(&txt)?;
                         if msg["v"]!=1 || msg["id"].as_str().and_then(|s|Uuid::parse_str(s).ok()).is_none() ||
                            msg["session_id"].as_str().and_then(|s|Uuid::parse_str(s).ok())!=Some(generation) {return Err("invalid session envelope".into());}
+                        let response={let owners=sessions.lock().unwrap();
+                        if owners.get(&id).is_none_or(|s|s.generation!=generation){return Err("superseded session".into());}
                         match msg["type"].as_str() {
                             Some("heartbeat"|"status")=>{last=Instant::now();
                                 let ack=json!({"v":1,"type":"status","id":Uuid::new_v4(),"session_id":generation,"reply_to":msg["id"],"body":{"online":true}});
-                                timeout(Duration::from_secs(5),ws.send(Message::text(ack.to_string()))).await??;
+                                let mut messages=vec![ack];
+                                if let Some(f)=&fleet{
+                                    if let Some(status)=msg["body"].get("status"){
+                                        if status["device_id"]!=id.to_string() || status["serial"]!=*serial {return Err("status identity mismatch".into());}
+                                        f.observe(id,status,msg["body"].get("config"))?;
+                                    }
+                                    if let Some(mut cmd)=f.next(id)?{cmd["session_id"]=json!(generation);messages.push(cmd);}
+                                }
+                                messages
                             }
+                            Some("job.result")=>{if let Some(f)=&fleet{f.result(id,&msg)?;}vec![]},
                             _=>return Err("unsupported operation".into()),
-                        }
+                        }};
+                        for m in response{timeout(Duration::from_secs(5),ws.send(Message::text(m.to_string()))).await??;}
                     }
                     _=>return Err("unsupported data".into())
                 }
@@ -221,6 +240,9 @@ async fn serve(
     let mut map = sessions.lock().unwrap();
     if map.get(&id).is_some_and(|s| s.generation == generation) {
         map.remove(&id);
+        if let Some(f) = fleet {
+            f.offline(id)?;
+        }
     }
     result
 }
@@ -231,14 +253,19 @@ async fn main() -> Result<(), Error> {
         return Err("usage: ognivo-relay LISTEN CERT KEY DEVICE_CA REGISTRY.json".into());
     };
     let mut devices = HashMap::new();
-    for r in serde_json::from_reader::<_, Vec<Registration>>(fs::File::open(registry)?)? {
-        if devices.insert(r.device_id, r.serial).is_some() {
+    let units = serde_json::from_reader::<_, Vec<Registration>>(fs::File::open(registry)?)?;
+    for r in &units {
+        if devices.insert(r.device_id, r.serial.clone()).is_some() {
             return Err("duplicate device".into());
         }
     }
     let registry = Arc::new(devices);
     let sessions = Sessions::default();
     let tls = tls(cert, key, ca)?;
+    let fleet = match env::var("OGNIVO_FLEET_CONFIG") {
+        Ok(path) => Some(fleet::start(&path, cert, key, &units).await?),
+        Err(_) => None,
+    };
     let listener = TcpListener::bind(listen).await?;
     let limit = Arc::new(tokio::sync::Semaphore::new(64));
     eprintln!("listening {}", listener.local_addr()?);
@@ -249,10 +276,11 @@ async fn main() -> Result<(), Error> {
             .await
             .map_err(io::Error::other)?;
         let (socket, _) = listener.accept().await?;
+        let fleet = fleet.clone();
         let (tls, reg, sessions) = (tls.clone(), registry.clone(), sessions.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = serve(socket, tls, reg, sessions).await {
+            if let Err(e) = serve(socket, tls, reg, sessions, fleet).await {
                 eprintln!("session ended: {e}");
             }
         });

@@ -1,3 +1,4 @@
+#include "commands.h"
 #include "diagnostics.h"
 #include "identity.h"
 #include "ports.h"
@@ -89,10 +90,10 @@ static bool session(esp_transport_handle_t ws,char *buf)
     cJSON_AddStringToObject(b,"boot_id",boot_id); cJSON_AddStringToObject(b,"uplink","ethernet");
     uint32_t config_epoch=settings_epoch();
     cJSON_AddNumberToObject(b,"config_revision",settings_current().revision);
-    const int v[]={1}; const char *ports[]={"rs232","rs485"}; const char *caps[]={"status"};
+    const int v[]={1}; const char *ports[]={"rs232","rs485"}; const char *caps[]={"status","web_config","signed_ota","remote_config"};
     cJSON_AddItemToObject(b,"supported_versions",cJSON_CreateIntArray(v,1));
     cJSON_AddItemToObject(b,"ports",cJSON_CreateStringArray(ports,2));
-    cJSON_AddItemToObject(b,"capabilities",cJSON_CreateStringArray(caps,1));
+    cJSON_AddItemToObject(b,"capabilities",cJSON_CreateStringArray(caps,4));
     bool ok=send_message(ws,msg); cJSON_Delete(msg);
     if (!ok) return false;
     msg=receive(ws,buf,esp_timer_get_time()+5000000);
@@ -110,13 +111,27 @@ static bool session(esp_transport_handle_t ws,char *buf)
     for (;;) {
         uuid_v4(request); msg=envelope("heartbeat",request,sid); b=cJSON_AddObjectToObject(msg,"body");
         cJSON_AddStringToObject(b,"boot_id",boot_id); cJSON_AddNumberToObject(b,"uptime_ms",esp_timer_get_time()/1000);
+        cJSON_AddItemToObject(b,"status",device_status());cJSON_AddItemToObject(b,"config",device_config());
         ok=send_message(ws,msg); cJSON_Delete(msg); if (!ok) break;
         msg=receive(ws,buf,esp_timer_get_time()+heartbeat*1000000LL);
         ok=number(msg,"v")==1 && !strcmp(str_field(msg,"type"),"status") && !strcmp(str_field(msg,"session_id"),sid)
             && !strcmp(str_field(msg,"reply_to"),request);
         cJSON_Delete(msg); if (!ok) break;
-        for (int i=0;i<heartbeat*10 && config_epoch==settings_epoch();i++) vTaskDelay(pdMS_TO_TICKS(100));
-        if (config_epoch!=settings_epoch()) break;
+        int64_t until=esp_timer_get_time()+heartbeat*1000000LL;
+        while(ok && esp_timer_get_time()<until && config_epoch==settings_epoch()){
+            int ready=esp_transport_poll_read(ws,200);
+            if(ready<0){ok=false;break;}
+            if(!ready)continue;
+            cJSON *command=receive(ws,buf,esp_timer_get_time()+3000000);
+            if(number(command,"v")!=1 || strcmp(str_field(command,"session_id"),sid)||!valid_uuid(str_field(command,"id"))){
+                cJSON_Delete(command);ok=false;break;
+            }
+            char reply_id[37];uuid_v4(reply_id);cJSON *reply=envelope("job.result",reply_id,sid);
+            cJSON_AddStringToObject(reply,"reply_to",str_field(command,"id"));
+            cJSON_AddItemToObject(reply,"body",run_remote_job(command));cJSON_Delete(command);
+            ok=send_message(ws,reply);cJSON_Delete(reply);
+        }
+        if (!ok || config_epoch!=settings_epoch()) break;
     }
     diag_event(DIAG_RELAY_DOWN,false);
         __atomic_store_n(&relay_online,false,__ATOMIC_RELEASE);

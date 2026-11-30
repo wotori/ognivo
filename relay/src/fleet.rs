@@ -1,0 +1,446 @@
+use crate::{Error, Registration};
+use axum::{
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use axum_server::tls_rustls::RustlsConfig;
+use gateway_core::config::Config;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+pub struct Options {
+    listen: SocketAddr,
+    database: String,
+    issuer: String,
+    audience: String,
+    issuer_public_pem: String,
+}
+#[derive(Deserialize)]
+struct Claims {
+    sub: String,
+    organization: String,
+    scope: String,
+}
+struct Denied(u16, &'static str);
+impl IntoResponse for Denied {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.0).unwrap();
+        (
+            status,
+            [("content-type", "application/problem+json")],
+            Json(json!({"title":self.1,"status":self.0,"code":self.1})),
+        )
+            .into_response()
+    }
+}
+impl From<rusqlite::Error> for Denied {
+    fn from(_: rusqlite::Error) -> Self {
+        Self(503, "storage")
+    }
+}
+type Reply = Result<Response, Denied>;
+pub struct Fleet {
+    db: Mutex<Connection>,
+    key: DecodingKey,
+    validation: Validation,
+    devices: HashMap<Uuid, (String, String)>,
+}
+type Shared = Arc<Fleet>;
+fn now() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+fn utc() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .expect("UTC formatted")
+}
+fn empty_port() -> Value {
+    json!({"state":"disabled","rx_bytes":0,"tx_bytes":0,"timeouts":0,"crc_errors":0,"overruns":0})
+}
+fn header<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
+    h.get(key)?.to_str().ok()
+}
+fn parse(value: &str) -> Result<Value, Denied> {
+    serde_json::from_str(value).map_err(|_| Denied(503, "storage"))
+}
+impl Fleet {
+    fn claims(&self, h: &HeaderMap, scope: &str) -> Result<Claims, Denied> {
+        let token = header(h, "authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or(Denied(401, "access_token_required"))?;
+        let c = jsonwebtoken::decode::<Claims>(token, &self.key, &self.validation)
+            .map_err(|_| Denied(401, "invalid_token"))?
+            .claims;
+        if c.sub.is_empty()
+            || c.organization.is_empty()
+            || !c.scope.split_whitespace().any(|s| s == scope)
+        {
+            return Err(Denied(403, "insufficient_scope"));
+        }
+        Ok(c)
+    }
+    fn authorize(&self, h: &HeaderMap, id: Uuid, scope: &str) -> Result<Claims, Denied> {
+        let c = self.claims(h, scope)?;
+        if self
+            .devices
+            .get(&id)
+            .is_none_or(|(org, _)| org != &c.organization)
+        {
+            return Err(Denied(404, "unknown_device"));
+        }
+        Ok(c)
+    }
+    fn status(&self, id: Uuid) -> Result<Value, Denied> {
+        let raw: String = self.db.lock().unwrap().query_row(
+            "SELECT status FROM devices WHERE id=?",
+            [id.to_string()],
+            |r| r.get(0),
+        )?;
+        parse(&raw)
+    }
+    pub fn observe(&self, id: Uuid, status: &Value, snapshot: Option<&Value>) -> Result<(), Error> {
+        let mut status = status.clone();
+        status["link"] = json!("online");
+        status["observed_at"] = json!(utc());
+        let report = snapshot.filter(|v| {
+            v["active_revision"].is_u64()
+                && serde_json::from_value::<Config>(v["active_config"].clone())
+                    .is_ok_and(|c| c.valid())
+        });
+        self.db.lock().unwrap().execute("UPDATE devices SET status=?1,report=coalesce(?2,report),desired=coalesce(desired,?3) WHERE id=?4",
+            params![status.to_string(),report.map(Value::to_string),report.map(|s|s["active_config"].to_string()),id.to_string()])?;
+        Ok(())
+    }
+    pub fn offline(&self, id: Uuid) -> Result<(), Error> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE devices SET status=json_set(status,'$.link','offline') WHERE id=?",
+            [id.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET state='unknown_outcome' WHERE device=? AND state='applying'",
+            [id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn next(&self, id: Uuid) -> Result<Option<Value>, Error> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE jobs SET state='expired' WHERE device=? AND state='queued' AND expires<=?",
+            params![id.to_string(), now()],
+        )?;
+        let row:Option<(String,String,String)>=tx.query_row("SELECT id,wire,request FROM jobs WHERE device=? AND state='queued' ORDER BY rowid LIMIT 1",[id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((key, wire, raw)) = row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let mut body: Value = serde_json::from_str(&raw)?;
+        body["job_id"] = json!(key);
+        tx.execute(
+            "UPDATE jobs SET state='applying' WHERE device=? AND id=?",
+            params![id.to_string(), key],
+        )?;
+        tx.commit()?;
+        Ok(Some(json!({"v":1,"type":wire,"id":key,"body":body})))
+    }
+    pub fn result(&self, id: Uuid, reply: &Value) -> Result<(), Error> {
+        let body = &reply["body"];
+        let key: Uuid = serde_json::from_value(body["job_id"].clone())?;
+        if reply["reply_to"] != body["job_id"] {
+            return Err("job correlation mismatch".into());
+        }
+        let state = body["state"].as_str().ok_or("missing job state")?;
+        if !matches!(
+            state,
+            "succeeded"
+                | "failed"
+                | "awaiting_confirmation"
+                | "rolled_back"
+                | "cancelled"
+                | "expired"
+                | "unknown_outcome"
+                | "staged"
+        ) {
+            return Err("invalid job state".into());
+        }
+        let db = self.db.lock().unwrap();
+        let mut saved = json!({"state":state,"job_id":key});
+        for field in [
+            "config_revision",
+            "reason",
+            "applied_version",
+            "active_slot",
+        ] {
+            if let Some(v) = body.get(field) {
+                saved[field] = v.clone();
+            }
+        }
+        db.execute("UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND state IN ('applying','unknown_outcome')",
+          params![state,saved.to_string(),id.to_string(),key.to_string()])?;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Page {
+    limit: Option<usize>,
+    cursor: Option<Uuid>,
+}
+async fn list(State(f): State<Shared>, h: HeaderMap, Query(p): Query<Page>) -> Reply {
+    let c = f.claims(&h, "gateway.read")?;
+    let limit = p.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(Denied(400, "invalid_page"));
+    }
+    let mut ids = f
+        .devices
+        .iter()
+        .filter(|(id, (org, _))| {
+            org == &c.organization && p.cursor.is_none_or(|after| **id > after)
+        })
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    ids.sort();
+    let more = ids.len() > limit;
+    ids.truncate(limit);
+    let items = ids
+        .iter()
+        .map(|id| f.status(*id))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(
+        Json(json!({"items":items,"next_cursor":if more{ids.last().copied()}else{None}}))
+            .into_response(),
+    )
+}
+async fn device(State(f): State<Shared>, Path(id): Path<Uuid>, h: HeaderMap) -> Reply {
+    f.authorize(&h, id, "gateway.read")?;
+    Ok(Json(f.status(id)?).into_response())
+}
+async fn config(State(f): State<Shared>, Path(id): Path<Uuid>, h: HeaderMap) -> Reply {
+    f.authorize(&h, id, "gateway.read")?;
+    let (rev, desired, reported): (u32, Option<String>, Option<String>) =
+        f.db.lock().unwrap().query_row(
+            "SELECT revision,desired,report FROM devices WHERE id=?",
+            [id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    let desired = desired.ok_or(Denied(409, "device_has_not_reported_config"))?;
+    Ok(([("etag",format!("\"{rev}\""))],Json(json!({"desired_revision":rev,"desired_config":parse(&desired)?,"reported":reported.as_deref().map(parse).transpose()?}))).into_response())
+}
+fn enqueue(
+    f: &Fleet,
+    id: Uuid,
+    h: &HeaderMap,
+    body: Value,
+    wire: &str,
+    kind: &str,
+    actor: &str,
+) -> Reply {
+    let key = header(h, "idempotency-key")
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or(Denied(400, "invalid_idempotency_key"))?
+        .to_string();
+    let ttl = body["expires_at"]
+        .as_str()
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .map(|t| t.unix_timestamp())
+        .ok_or(Denied(422, "invalid_deadline"))?;
+    let base = if wire == "config.apply" {
+        Some(
+            header(h, "if-match")
+                .ok_or(Denied(428, "precondition_required"))?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    let original = json!([wire, base, body]).to_string();
+    let mut db = f.db.lock().unwrap();
+    let tx = db.transaction()?;
+    let prior: Option<(String, String)> = tx
+        .query_row(
+            "SELECT original,state FROM jobs WHERE device=? AND id=?",
+            params![id.to_string(), key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((old, state)) = prior {
+        if old != original {
+            return Err(Denied(409, "idempotency_conflict"));
+        }
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"job_id":key,"kind":kind,"state":state})),
+        )
+            .into_response());
+    }
+    if ttl <= now() || ttl > now() + 86400 {
+        return Err(Denied(422, "invalid_deadline"));
+    }
+    let mut cmd = body.clone();
+    if let Some(tag) = base {
+        let rev: u32 = tx.query_row(
+            "SELECT revision FROM devices WHERE id=?",
+            [id.to_string()],
+            |r| r.get(0),
+        )?;
+        if tag != format!("\"{rev}\"") {
+            return Err(Denied(412, "stale_revision"));
+        }
+        let next = rev
+            .checked_add(1)
+            .ok_or(Denied(409, "revision_exhausted"))?;
+        tx.execute(
+            "UPDATE devices SET revision=?,desired=? WHERE id=?",
+            params![next, body["config"].to_string(), id.to_string()],
+        )?;
+        cmd["desired_revision"] = json!(next);
+    }
+    tx.execute("INSERT INTO jobs(device,id,wire,kind,actor,original,request,state,expires) VALUES(?,?,?,?,?,?,?,'queued',?)",
+        params![id.to_string(),key,wire,kind,actor,original,cmd.to_string(),ttl])?;
+    tx.commit()?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"job_id":key,"kind":kind,"state":"queued"})),
+    )
+        .into_response())
+}
+async fn put_config(
+    State(f): State<Shared>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Reply {
+    let c = f.authorize(&h, id, "gateway.configure")?;
+    if body["base_revision"]
+        .as_u64()
+        .is_none_or(|i| i > u32::MAX.into())
+        || !serde_json::from_value::<Config>(body["config"].clone()).is_ok_and(|c| c.valid())
+    {
+        return Err(Denied(422, "invalid_config"));
+    }
+    enqueue(&f, id, &h, body, "config.apply", "config", &c.sub)
+}
+async fn command(
+    State(f): State<Shared>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Reply {
+    let (scope, wire, kind) = match body["kind"].as_str() {
+        Some("diagnostics.collect") => ("gateway.diagnose", "diagnostics.collect", "diagnostics"),
+        Some("config.confirm") => ("gateway.configure", "config.confirm", "config"),
+        Some("config.cancel") => ("gateway.configure", "config.cancel", "config"),
+        _ => return Err(Denied(422, "unsupported_command")),
+    };
+    let c = f.authorize(&h, id, scope)?;
+    if kind == "config"
+        && (body["target_job_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .is_none()
+            || !body["config_revision"].is_u64())
+    {
+        return Err(Denied(422, "invalid_target"));
+    }
+    enqueue(&f, id, &h, body, wire, kind, &c.sub)
+}
+async fn lookup(
+    State(f): State<Shared>,
+    Path((id, key)): Path<(Uuid, Uuid)>,
+    h: HeaderMap,
+) -> Reply {
+    f.authorize(&h, id, "gateway.read")?;
+    let db = f.db.lock().unwrap();
+    db.execute(
+        "UPDATE jobs SET state='expired' WHERE device=? AND id=? AND state='queued' AND expires<=?",
+        params![id.to_string(), key.to_string(), now()],
+    )?;
+    let (kind, state, result): (String, String, Option<String>) = db
+        .query_row(
+            "SELECT kind,state,result FROM jobs WHERE device=? AND id=?",
+            params![id.to_string(), key.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(Denied(404, "unknown_job"))?;
+    let mut response = result
+        .as_deref()
+        .map(parse)
+        .transpose()?
+        .unwrap_or_else(|| json!({}));
+    response["job_id"] = json!(key);
+    response["kind"] = json!(kind);
+    response["state"] = json!(state);
+    Ok(Json(response).into_response())
+}
+pub async fn start(
+    path: &str,
+    cert: &str,
+    key: &str,
+    units: &[Registration],
+) -> Result<Shared, Error> {
+    let opts: Options = serde_json::from_slice(&fs::read(path)?)?;
+    let db = Connection::open(&opts.database)?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+       CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,status TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,desired TEXT,report TEXT);
+       CREATE TABLE IF NOT EXISTS jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,result TEXT,PRIMARY KEY(device,id));
+       UPDATE devices SET status=json_set(status,'$.link','offline');
+       UPDATE jobs SET state='unknown_outcome' WHERE state='applying';")?;
+    let mut devices = HashMap::new();
+    for u in units {
+        devices.insert(u.device_id, (u.organization.clone(), u.serial.clone()));
+        let status = json!({"device_id":u.device_id,"serial":u.serial,"fw_version":"unknown","hw_revision":"unknown","link":"offline","observed_at":null,"time_quality":"unknown","ports":{"rs232":empty_port(),"rs485":empty_port()}});
+        db.execute(
+            "INSERT OR IGNORE INTO devices(id,status) VALUES(?,?)",
+            params![u.device_id.to_string(), status.to_string()],
+        )?;
+    }
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    validation.set_audience(&[opts.audience]);
+    validation.set_issuer(&[opts.issuer]);
+    validation.validate_nbf = true;
+    validation.leeway = 5;
+    let f = Arc::new(Fleet {
+        devices,
+        db: Mutex::new(db),
+        validation,
+        key: DecodingKey::from_rsa_pem(&fs::read(opts.issuer_public_pem)?)?,
+    });
+    let routes = Router::new()
+        .route("/api/v1/devices", get(list))
+        .route("/api/v1/devices/{id}", get(device))
+        .route("/api/v1/devices/{id}/config", get(config).put(put_config))
+        .route("/api/v1/devices/{id}/commands", post(command))
+        .route("/api/v1/devices/{id}/jobs/{job}", get(lookup))
+        .layer(DefaultBodyLimit::max(16384))
+        .with_state(f.clone());
+    let tls = RustlsConfig::from_pem_file(cert, key).await?;
+    let listener = std::net::TcpListener::bind(opts.listen)?;
+    eprintln!("fleet {}", listener.local_addr()?);
+    let server = axum_server::from_tcp_rustls(listener, tls)?;
+    tokio::spawn(async move {
+        if let Err(e) = server.serve(routes.into_make_service()).await {
+            eprintln!("fleet server ended: {e}");
+        }
+    });
+    Ok(f)
+}

@@ -1,3 +1,4 @@
+#include "commands.h"
 #include "ota.h"
 #include "diagnostics.h"
 #include "web_api.h"
@@ -127,7 +128,7 @@ static esp_err_t change_password(httpd_req_t *r){
     if(!ok)return api_error(r,503,"storage");
     memset(sessions,0,sizeof(sessions));headers(r,204,"application/json");return httpd_resp_send(r,NULL,0);
 }
-static cJSON *status(void){
+cJSON *device_status(void){
     const esp_partition_t *slot=esp_ota_get_running_partition();
     cJSON *s=cJSON_CreateObject();cJSON_AddStringToObject(s,"device_id",unit.id);cJSON_AddStringToObject(s,"serial",unit.serial);
     cJSON_AddStringToObject(s,"fw_version",esp_app_get_description()->version);cJSON_AddStringToObject(s,"hw_revision","bench-1");
@@ -149,7 +150,7 @@ static esp_err_t set_clock(httpd_req_t *r){
     cJSON *obj=api_body(r,96);const char *s=field(obj,"utc");struct tm tm={0};char *end=strptime(s,"%Y-%m-%dT%H:%M:%SZ",&tm);
     bool ok=end && *end==0 && service_set_time((int64_t)mktime(&tm));cJSON_Delete(obj);
     if(!ok)return api_error(r,422,"invalid_time");
-    return api_json(r,200,status());
+    return api_json(r,200,device_status());
 }
 static esp_err_t config_action(httpd_req_t *r,const char *op,const char *id){
     char key[48]={0},match[32]={0};uint32_t base=0;char *body=NULL;
@@ -201,7 +202,7 @@ static esp_err_t route(httpd_req_t *r){
     if(!strcmp(path,"/api/v1/admin/password")&&r->method==HTTP_PUT&&!s->viewer)return change_password(r);
     if(s->limited || (write&&s->viewer))return api_error(r,403,"insufficient_role");
     if(!strcmp(path,"/api/v1/diagnostics")&&!write)return api_json(r,200,diag_events());
-    if(!strcmp(path,"/api/v1/status")&&!write)return api_json(r,200,status());
+    if(!strcmp(path,"/api/v1/status")&&!write)return api_json(r,200,device_status());
     if(!strcmp(path,"/api/v1/time")&&r->method==HTTP_PUT)return set_clock(r);
     if(!strcmp(path,"/api/v1/config")&&!write)return config_action(r,"config",NULL);
     if(!strcmp(path,"/api/v1/config/trials")&&r->method==HTTP_POST)return config_action(r,"start",NULL);
