@@ -53,6 +53,8 @@ pub struct DeviceStatus {
     pub device_id: String,
     pub serial: String,
     pub fw_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
     pub hw_revision: String,
     pub link: Link,
     pub time_quality: TimeQuality,

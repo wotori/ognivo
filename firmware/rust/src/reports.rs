@@ -88,11 +88,15 @@ impl DeviceSnapshot {
         self.string(self.boot)
     }
 
-    pub fn hello(&self) -> Hello {
+    fn build_id(&self) -> String {
         let mut build_id = String::with_capacity(16);
         for byte in self.build {
             let _ = write!(&mut build_id, "{byte:02x}");
         }
+        build_id
+    }
+
+    pub fn hello(&self) -> Hello {
         Hello {
             device_id: self.string(self.id),
             serial: self.string(self.serial),
@@ -117,7 +121,7 @@ impl DeviceSnapshot {
             .map(String::from)
             .collect(),
             config_revision: self.revision,
-            build_id: Some(build_id),
+            build_id: Some(self.build_id()),
             uplink: Some("ethernet".into()),
         }
     }
@@ -128,6 +132,7 @@ impl DeviceSnapshot {
             device_id: self.string(self.id),
             serial: self.string(self.serial),
             fw_version: self.string(self.version),
+            build_id: Some(self.build_id()),
             hw_revision: HW_REVISION.into(),
             link: if self.online {
                 Link::Online
