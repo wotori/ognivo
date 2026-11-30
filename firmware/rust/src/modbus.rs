@@ -1,38 +1,25 @@
-use crate::settings::settings_permit;
+use crate::{serial_io, settings::settings_permit};
 use core::ffi::c_int;
 use gateway_protocol::modbus::{self, Error, Read, MAX_RTU, MAX_TCP, SHT30};
 
 extern "C" {
-    fn bus_rtu(port: c_int, tx: *const u8, len: usize, reply: *mut u8, cap: usize) -> i32;
     fn port_crc_error(port: c_int);
     fn board_sample(status: i32, temperature: i16, humidity: u16);
 }
 
 fn transfer(req: &Read, frame: &mut [u8; MAX_RTU]) -> Result<usize, u8> {
     let request = req.rtu();
-    let n = unsafe {
-        bus_rtu(
-            2,
-            request.as_ptr(),
-            request.len(),
-            frame.as_mut_ptr(),
-            frame.len(),
-        )
-    };
-    if n <= 0 || n as usize > frame.len() {
-        return Err(0x0b);
-    }
-    req.reply(&frame[..n as usize]).map_err(|e| {
+    let n = serial_io::rtu(2, &request, frame).ok_or(0x0b_u8)?;
+    req.reply(&frame[..n]).map_err(|e| {
         if e == Error::Crc {
             unsafe { port_crc_error(2) }
         }
         0x0b_u8
     })?;
-    Ok(n as usize)
+    Ok(n)
 }
 
-#[no_mangle]
-pub extern "C" fn ognivo_sample() {
+pub fn sample() {
     let mut frame = [0u8; MAX_RTU];
     let reading = transfer(&SHT30, &mut frame)
         .ok()
@@ -43,19 +30,10 @@ pub extern "C" fn ognivo_sample() {
     }
 }
 
-// The C adapter supplies a complete six-byte header, then one bounded ADU.
-#[no_mangle]
-unsafe extern "C" fn ognivo_tcp_length(header: *const u8) -> i32 {
-    modbus::tcp_length(core::slice::from_raw_parts(header, 6)).map_or(-1, |x| x as i32)
-}
-
-#[no_mangle]
-unsafe extern "C" fn ognivo_modbus(data: *const u8, size: usize, out: *mut u8) -> i32 {
-    if !(8..=MAX_TCP).contains(&size) {
-        return -1;
+pub fn tcp_reply(data: &[u8], out: &mut [u8; MAX_TCP]) -> Option<usize> {
+    if !(8..=MAX_TCP).contains(&data.len()) {
+        return None;
     }
-    let data = core::slice::from_raw_parts(data, size);
-    let out = core::slice::from_raw_parts_mut(out, MAX_TCP);
     let exception = |code| [data[6], data[7] | 0x80, code];
     let transaction = u16::from_be_bytes([data[0], data[1]]);
     let mut frame = [0; MAX_RTU];
@@ -78,12 +56,8 @@ unsafe extern "C" fn ognivo_modbus(data: *const u8, size: usize, out: *mut u8) -
             Ok(write) if settings_permit(write.unit, write.function, write.first, write.last) => {
                 let mut tx = [0; MAX_RTU];
                 let len = write.rtu(&mut tx);
-                let got = bus_rtu(2, tx.as_ptr(), len, frame.as_mut_ptr(), frame.len());
-                let reply = if got > 0 && got as usize <= frame.len() {
-                    write.reply(&frame[..got as usize]).ok()
-                } else {
-                    None
-                };
+                let reply = serial_io::rtu(2, &tx[..len], &mut frame)
+                    .and_then(|got| write.reply(&frame[..got]).ok());
                 match reply {
                     Some(payload) => modbus::tcp_reply(transaction, payload, out),
                     None => modbus::tcp_reply(transaction, &exception(0x0b), out),
@@ -94,7 +68,7 @@ unsafe extern "C" fn ognivo_modbus(data: *const u8, size: usize, out: *mut u8) -
         },
         Err(_) => modbus::tcp_reply(transaction, &exception(3), out),
     };
-    response.map_or(-1, |x| x as i32)
+    response.ok()
 }
 
 pub fn allowed_read(bytes: &[u8]) -> bool {

@@ -1,0 +1,237 @@
+use crate::{
+    modbus,
+    port_access::Lease,
+    serial_io,
+    settings::{settings_permit, settings_port_mode},
+};
+use core::ffi::{c_int, c_void};
+use core::sync::atomic::{AtomicU32, Ordering};
+use gateway_core::serial::RAW_LEASE_MS;
+use gateway_protocol::modbus::{tcp_length, MAX_TCP, SHT30};
+
+static BENCH_PEER: AtomicU32 = AtomicU32::new(0);
+const SOCKET_TIMEOUT_MS: u32 = 2_000;
+
+type Task = extern "C" fn(*mut c_void);
+
+extern "C" {
+    fn esp_timer_get_time() -> i64;
+    fn ports_read_bench_peer() -> u32;
+    fn ports_launch_tcp(raw: Task, modbus: Task);
+    fn ports_launch_sensor(poll: Task, uncommissioned: bool);
+    fn ports_tcp_listen(port: u16) -> c_int;
+    fn ports_tcp_accept(fd: c_int, peer: &mut u32) -> c_int;
+    fn ports_tcp_addresses(fd: c_int, local: &mut u32, wired: &mut u32) -> bool;
+    fn ports_tcp_recv(fd: c_int, data: *mut u8, count: usize, timeout_ms: u32) -> c_int;
+    fn ports_tcp_send(fd: c_int, data: *const u8, count: usize) -> c_int;
+    fn ports_tcp_close(fd: c_int);
+}
+
+pub fn start(uncommissioned: bool) {
+    let peer = unsafe { ports_read_bench_peer() };
+    if peer != 0 {
+        BENCH_PEER.store(peer, Ordering::Release);
+        unsafe { ports_launch_tcp(raw_task, modbus_task) };
+    }
+    unsafe { ports_launch_sensor(sensor_task, uncommissioned) };
+}
+
+extern "C" fn raw_task(_: *mut c_void) {
+    listener(4001, serve_raw);
+}
+
+extern "C" fn modbus_task(_: *mut c_void) {
+    listener(1502, serve_modbus);
+}
+
+extern "C" fn sensor_task(uncommissioned: *mut c_void) {
+    loop {
+        if let Some(_lease) = Lease::acquire(2, 10) {
+            let last = SHT30.first + SHT30.count - 1;
+            if !uncommissioned.is_null()
+                || (settings_port_mode(2) == 2
+                    && settings_permit(SHT30.unit, SHT30.function, SHT30.first, last))
+            {
+                modbus::sample();
+            }
+        }
+        serial_io::delay(10_000);
+    }
+}
+
+struct Socket(c_int);
+
+impl Socket {
+    fn from_fd(fd: c_int) -> Option<Self> {
+        if fd < 0 {
+            return None;
+        }
+        Some(Self(fd))
+    }
+
+    fn accept(&self) -> Option<(Self, u32)> {
+        let mut peer = 0;
+        let fd = unsafe { ports_tcp_accept(self.0, &mut peer) };
+        Some((Self::from_fd(fd)?, peer))
+    }
+
+    fn wired(&self) -> bool {
+        let (mut local, mut wired) = (0, 0);
+        (unsafe { ports_tcp_addresses(self.0, &mut local, &mut wired) })
+            && wired != 0
+            && local == wired
+    }
+
+    fn receive(&self, buffer: &mut [u8], timeout_ms: u32) -> c_int {
+        unsafe { ports_tcp_recv(self.0, buffer.as_mut_ptr(), buffer.len(), timeout_ms) }
+    }
+
+    fn receive_exact(&self, buffer: &mut [u8]) -> bool {
+        receive_exact(buffer, now, |buffer, wait| self.receive(buffer, wait))
+    }
+
+    fn send_all(&self, mut buffer: &[u8]) -> bool {
+        while !buffer.is_empty() {
+            let count = unsafe { ports_tcp_send(self.0, buffer.as_ptr(), buffer.len()) };
+            if count <= 0 || count as usize > buffer.len() {
+                return false;
+            }
+            buffer = &buffer[count as usize..];
+        }
+        true
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        unsafe { ports_tcp_close(self.0) };
+    }
+}
+
+fn now() -> i64 {
+    unsafe { esp_timer_get_time() }
+}
+
+fn receive_exact(
+    mut buffer: &mut [u8],
+    mut now: impl FnMut() -> i64,
+    mut receive: impl FnMut(&mut [u8], u32) -> c_int,
+) -> bool {
+    let end = now().saturating_add(i64::from(SOCKET_TIMEOUT_MS) * 1_000);
+    while !buffer.is_empty() {
+        let remaining = end.saturating_sub(now());
+        if remaining <= 0 {
+            return false;
+        }
+        let count = receive(buffer, ((remaining + 999) / 1_000) as u32);
+        if count <= 0 || count as usize > buffer.len() {
+            return false;
+        }
+        buffer = &mut buffer[count as usize..];
+    }
+    true
+}
+
+fn listener(port: u16, serve: fn(&Socket)) -> ! {
+    let allowed = BENCH_PEER.load(Ordering::Acquire);
+    loop {
+        if let Some(listener) = Socket::from_fd(unsafe { ports_tcp_listen(port) }) {
+            while let Some((client, peer)) = listener.accept() {
+                if peer == allowed && client.wired() {
+                    serve(&client);
+                }
+            }
+        }
+        serial_io::delay(2_000);
+    }
+}
+
+fn serve_modbus(socket: &Socket) {
+    let (mut request, mut reply) = ([0; MAX_TCP], [0; MAX_TCP]);
+    while socket.receive_exact(&mut request[..6]) {
+        let Ok(size) = tcp_length(&request[..6]) else {
+            break;
+        };
+        if !socket.receive_exact(&mut request[6..size]) {
+            break;
+        }
+        let Some(lease) = Lease::acquire(2, 250) else {
+            break;
+        };
+        if settings_port_mode(2) != 2 {
+            break;
+        }
+        let count = modbus::tcp_reply(&request[..size], &mut reply);
+        drop(lease);
+        if !count.is_some_and(|count| socket.send_all(&reply[..count])) {
+            break;
+        }
+    }
+}
+
+fn serve_raw(socket: &Socket) {
+    let Some(_lease) = Lease::acquire(1, 0) else {
+        return;
+    };
+    if settings_port_mode(1) != 1 || !serial_io::flush(1) {
+        return;
+    }
+    let mut buffer = [0; 256];
+    let end = now().saturating_add(RAW_LEASE_MS as i64 * 1_000);
+    while now() < end {
+        match socket.receive(&mut buffer, 0) {
+            -2 => (), // The socket is idle. UART may still have bytes to forward.
+            n if n > 0 && n as usize <= buffer.len() => {
+                if !serial_io::write(1, &buffer[..n as usize]) {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        match serial_io::read(1, &mut buffer, 10) {
+            Some(0) => (),
+            Some(n) if socket.send_all(&buffer[..n]) => (),
+            _ => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::receive_exact;
+
+    #[test]
+    fn budget_is_shared_across_tcp_fragments() {
+        let mut times = [0, 0, 1_999_000, 2_000_000].into_iter();
+        let mut read = [0; 3];
+        let mut budgets = Vec::new();
+        let result = receive_exact(
+            &mut read,
+            || times.next().unwrap(),
+            |buffer, wait| {
+                budgets.push(wait);
+                buffer[0] = 1;
+                1
+            },
+        );
+        assert!(!result);
+        assert_eq!(read, [1, 1, 0]);
+        assert_eq!(budgets, [2_000, 1]);
+    }
+
+    #[test]
+    fn fragmented_frame_uses_all_bytes_and_closed_peer_ends_read() {
+        let mut read = [0; 2];
+        let mut payload = [0x12, 0x34].into_iter();
+        assert!(receive_exact(
+            &mut read,
+            || 0,
+            |buffer, _| {
+                buffer[0] = payload.next().unwrap();
+                1
+            }
+        ));
+        assert_eq!(read, [0x12, 0x34]);
+        assert!(!receive_exact(&mut read, || 0, |_, _| 0));
+    }
+}

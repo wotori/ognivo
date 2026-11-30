@@ -1,9 +1,7 @@
 #include "spool.h"
 #include "ports.h"
-#include "settings.h"
 #include "identity.h"
 #include <errno.h>
-#include <string.h>
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -16,7 +14,6 @@
 static SemaphoreHandle_t lock[3];
 static port_stats_t stats[3];
 static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
-static uint32_t bench_peer;
 #define COUNT(p, field, n) do { portENTER_CRITICAL(&stats_lock); stats[p].field += (n); portEXIT_CRITICAL(&stats_lock); } while (0)
 
 static QueueHandle_t events[3];
@@ -60,8 +57,6 @@ typedef struct {
 typedef struct { QueueHandle_t requests; SemaphoreHandle_t completed; line_t line; } port_worker_t;
 static port_worker_t workers[3];
 
-extern int64_t ognivo_port_raw_deadline(int64_t now_us);
-extern uint32_t ognivo_port_rtu_gap(const line_t *line);
 extern bool ognivo_port_write_fits(const line_t *line, size_t len);
 
 static int write_uart(int p, const uint8_t *data, size_t size, const line_t *line)
@@ -145,27 +140,10 @@ bool port_configure(int p, uint32_t baud, uint8_t data_bits, uint8_t parity, uin
     return submit(p,&request)==0;
 }
 
-// Called with the exclusive port lock. Bound both the reply and the recovery drain.
-int bus_rtu(int p, const uint8_t *tx, size_t len, uint8_t *reply, size_t cap)
-{
-    if (port_flush_input(p)!=0) return -1;
-    unsigned gap_ms=ognivo_port_rtu_gap(&workers[p].line);
-    vTaskDelay(pdMS_TO_TICKS(gap_ms));
-    if (port_write(p, tx, len) < 0) return -1;
-    int n = port_read(p, reply, 1, ognivo_port_first_byte_ms());
-    if (n == 1) {
-        while ((size_t)n < cap) {
-            int got = port_read(p, reply+n, 1, gap_ms);
-            if (got <= 0) break;
-            n += got;
-        }
-        return n;
-    }
-    COUNT(p, timeouts, 1);
-    vTaskDelay(pdMS_TO_TICKS(500));
-    port_flush_input(p);
-    return -1;
-}
+// The owner of the port lock may read the last accepted worker configuration.
+void port_line(int port, line_t *line) { *line = workers[port].line; }
+void port_timeout(int port) { COUNT(port, timeouts, 1); }
+void ports_delay(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 
 void board_sample(int status, int16_t t, uint16_t rh)
 {
@@ -174,90 +152,83 @@ void board_sample(int status, int16_t t, uint16_t rh)
     else ESP_LOGD("sht30", "no valid sample");
 }
 
-static void poll_sensor(void *args)
+int ports_tcp_listen(uint16_t port)
 {
-    for (;;) {
-        if (port_claim(2, 10)) { if (!settings_ready() || (settings_current().uart[1].enabled==2 && settings_permit(1,4,0,1))) ognivo_sample(); port_release(2); }
-        vTaskDelay(pdMS_TO_TICKS(10000));
-    }
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port)};
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(fd, 1) == 0) return fd;
+    close(fd);
+    return -1;
 }
 
-static int recv_exact(int fd, uint8_t *buf, int size)
+int ports_tcp_accept(int fd, uint32_t *address)
 {
-    int count = 0;
-    int64_t end = esp_timer_get_time() + 2000000;
-    while (count < size && esp_timer_get_time() < end) {
-        int n = recv(fd, buf+count, size-count, 0);
-        if (n <= 0) return -1;
-        count += n;
+    struct sockaddr_in peer;
+    socklen_t len = sizeof(peer);
+    int client = accept(fd, (struct sockaddr *)&peer, &len);
+    if (client < 0) return -1;
+    struct timeval timeout = {.tv_sec = 2};
+    if (len != sizeof(peer) || peer.sin_family != AF_INET ||
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+        close(client);
+        return -1;
     }
-    return count == size ? count : -1;
+    *address = peer.sin_addr.s_addr;
+    return client;
 }
-static bool send_all(int fd, const uint8_t *buf, int len)
+
+bool ports_tcp_addresses(int fd, uint32_t *local, uint32_t *wired)
 {
-    while (len > 0) {
-        int n = send(fd, buf, len, 0);
-        if (n <= 0) return false;
-        buf += n;
-        len -= n;
-    }
+    struct sockaddr_in dst;
+    socklen_t len = sizeof(dst);
+    esp_netif_ip_info_t ip;
+    if (getsockname(fd, (struct sockaddr *)&dst, &len) != 0 || len != sizeof(dst) ||
+        dst.sin_family != AF_INET || esp_netif_get_ip_info(ethernet, &ip) != ESP_OK) return false;
+    *local = dst.sin_addr.s_addr;
+    *wired = ip.ip.addr;
     return true;
 }
-static void serve_modbus(int fd)
+
+int ports_tcp_recv(int fd, void *buf, size_t size, uint32_t timeout_ms)
 {
-    uint8_t req[260], reply[260];
-    while (recv_exact(fd, req, 6) == 6) {
-        int size = ognivo_tcp_length(req);
-        if (size < 8 || size > sizeof(req) || recv_exact(fd,req+6,size-6)<0) break;
-        if (!port_claim(2,250)) break;
-        int count = settings_ready() && settings_current().uart[1].enabled==2 ? ognivo_modbus(req,size,reply) : -1;
-        port_release(2);
-        if (count <= 0 || !send_all(fd,reply,count)) break;
+    if (timeout_ms > 0) {
+        struct timeval timeout = {.tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000};
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) return -1;
     }
-}
-static void serve_raw(int fd)
-{
-    if (!port_claim(1,0)) return;
-    if (!settings_ready() || !settings_current().uart[0].enabled) { port_release(1); return; }
-    if (port_flush_input(1)!=0) { port_release(1); return; }
-    uint8_t buf[256];
-    int64_t deadline = ognivo_port_raw_deadline(esp_timer_get_time());
-    while (esp_timer_get_time() < deadline) {
-        int n = recv(fd,buf,sizeof(buf),MSG_DONTWAIT);
-        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) break;
-        if (n > 0 && port_write(1,buf,n) != n) break;
-        n = port_read(1,buf,sizeof(buf),10);
-        if (n < 0 || (n > 0 && !send_all(fd,buf,n))) break;
-    }
-    port_release(1);
+    int n = recv(fd, buf, size, timeout_ms == 0 ? MSG_DONTWAIT : 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
+    return n;
 }
 
-static void listener(void *arg)
+int ports_tcp_send(int fd, const void *buf, size_t size) { return send(fd, buf, size, 0); }
+void ports_tcp_close(int fd) { close(fd); }
+
+uint32_t ports_read_bench_peer(void)
 {
-    int p = (int)(intptr_t)arg;
-    struct sockaddr_in addr = {.sin_family=AF_INET,.sin_port=htons(p == 1 ? 4001 : 1502)};
-    for (;;) {
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd >= 0 && bind(fd,(struct sockaddr *)&addr,sizeof(addr)) == 0 && listen(fd,1) == 0) {
-            for (;;) {
-                struct sockaddr_in peer;
-                socklen_t plen = sizeof(peer);
-                int client = accept(fd,(struct sockaddr *)&peer,&plen);
-                if (client < 0) break;
-                struct sockaddr_in dst; socklen_t dlen=sizeof(dst); esp_netif_ip_info_t ip;
-                if (peer.sin_addr.s_addr == bench_peer && getsockname(client,(struct sockaddr *)&dst,&dlen)==0 &&
-                    esp_netif_get_ip_info(ethernet,&ip)==ESP_OK && dst.sin_addr.s_addr==ip.ip.addr) {
-                    struct timeval timeout = {.tv_sec=2};
-                    setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
-                    setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
-                    if (p==1) serve_raw(client); else serve_modbus(client);
-                }
-                close(client);
-            }
+    uint32_t result = 0;
+    nvs_handle_t h;
+    if (nvs_open_from_partition("factory", "board", NVS_READONLY, &h) == ESP_OK) {
+        char ip[16];
+        size_t size = sizeof(ip);
+        struct in_addr addr;
+        if (nvs_get_str(h, "bench_peer", ip, &size) == ESP_OK && inet_pton(AF_INET, ip, &addr) == 1) {
+            result = addr.s_addr;
         }
-        if (fd >= 0) close(fd);
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        nvs_close(h);
     }
+    return result;
+}
+
+void ports_launch_tcp(TaskFunction_t raw, TaskFunction_t modbus)
+{
+    ESP_ERROR_CHECK(xTaskCreate(raw, "raw232", 5120, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(modbus, "modbus", 5120, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+}
+
+void ports_launch_sensor(TaskFunction_t poll, bool uncommissioned)
+{
+    ESP_ERROR_CHECK(xTaskCreate(poll, "poll485", 4096, (void *)(uintptr_t)uncommissioned, 4, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }
 
 void ports_init(void)
@@ -272,18 +243,4 @@ void ports_init(void)
         ESP_ERROR_CHECK(xTaskCreate(uart_worker,p==1?"uart1-io":"uart2-io",4096,(void *)(intptr_t)p,5,NULL)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     }
     for(int p=1;p<=2;p++)ESP_ERROR_CHECK(xTaskCreate(monitor_uart,p==1?"uart1-events":"uart2-events",2048,(void*)(intptr_t)p,5,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
-}
-void ports_start(void)
-{
-    nvs_handle_t h;
-    if (nvs_open_from_partition("factory","board",NVS_READONLY,&h) == ESP_OK) {
-        char ip[16]; size_t size=sizeof(ip);
-        struct in_addr addr;
-        if (nvs_get_str(h,"bench_peer",ip,&size)==ESP_OK && inet_pton(AF_INET,ip,&addr)==1 && addr.s_addr!=0) {
-            bench_peer = addr.s_addr;
-            for (int p=1;p<=2;p++) ESP_ERROR_CHECK(xTaskCreate(listener,p==1?"raw232":"modbus",5120,(void *)(intptr_t)p,4,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
-        }
-        nvs_close(h);
-    }
-    ESP_ERROR_CHECK(xTaskCreate(poll_sensor,"poll485",4096,NULL,4,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
 }

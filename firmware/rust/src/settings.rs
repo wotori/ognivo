@@ -162,7 +162,7 @@ struct Access(core::marker::PhantomData<*mut ()>);
 
 impl Access {
     fn take(wait_ms: u32) -> Option<Self> {
-        unsafe { settings_lock(wait_ms) }.then_some(Self(core::marker::PhantomData))
+        unsafe { settings_lock(wait_ms) }.then(|| Self(core::marker::PhantomData))
     }
 
     fn runtime(&mut self) -> &mut Runtime {
@@ -330,8 +330,7 @@ pub extern "C" fn settings_epoch() -> u32 {
     EPOCH.load(Ordering::Acquire)
 }
 
-#[no_mangle]
-extern "C" fn settings_port_mode(port: c_int) -> u8 {
+pub fn settings_port_mode(port: c_int) -> u8 {
     if !(1..=2).contains(&port) {
         return 0;
     }
@@ -506,7 +505,34 @@ unsafe extern "C" fn settings_action(
     status
 }
 
-#[no_mangle]
-pub extern "C" fn settings_permit(unit: u8, function: u8, first: u16, last: u16) -> bool {
+pub fn settings_permit(unit: u8, function: u8, first: u16, last: u16) -> bool {
     published().is_some_and(|config| config.modbus.permits(unit, function, first, last))
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::Access;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+
+    #[no_mangle]
+    extern "C" fn settings_lock(_: u32) -> bool {
+        !LOCKED.swap(true, Ordering::Relaxed)
+    }
+
+    #[no_mangle]
+    extern "C" fn settings_unlock() {
+        assert!(LOCKED.swap(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn timed_out_settings_request_leaves_the_lock_held() {
+        let access = Access::take(0).unwrap();
+        assert!(Access::take(0).is_none());
+        assert!(LOCKED.load(Ordering::Relaxed));
+        drop(access);
+        assert!(!LOCKED.load(Ordering::Relaxed));
+        assert!(Access::take(0).is_some());
+    }
 }

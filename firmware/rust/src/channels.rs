@@ -7,16 +7,11 @@ use gateway_protocol::wss::{
     Port, WireError,
 };
 
-use crate::{modbus, port_access::port_claim};
+use crate::{modbus, port_access, serial_io, settings::settings_port_mode};
 
 extern "C" {
     fn esp_timer_get_time() -> i64;
-    fn settings_port_mode(port: c_int) -> u8;
     fn port_release(port: c_int);
-    fn port_flush_input(port: c_int) -> c_int;
-    fn port_read(port: c_int, data: *mut u8, capacity: usize, wait_ms: u32) -> c_int;
-    fn port_write(port: c_int, data: *const u8, size: usize) -> c_int;
-    fn bus_rtu(port: c_int, data: *const u8, size: usize, out: *mut u8, capacity: usize) -> c_int;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,15 +111,11 @@ fn port(index: usize) -> c_int {
 }
 
 fn read(index: usize, data: &mut [u8], wait_ms: u32) -> usize {
-    let size = unsafe { port_read(port(index), data.as_mut_ptr(), data.len(), wait_ms) };
-    usize::try_from(size)
-        .ok()
-        .filter(|size| *size <= data.len())
-        .unwrap_or(0)
+    serial_io::read(port(index), data, wait_ms).unwrap_or(0)
 }
 
 fn write(index: usize, data: &[u8]) -> bool {
-    (unsafe { port_write(port(index), data.as_ptr(), data.len()) }) == data.len() as c_int
+    serial_io::write(port(index), data)
 }
 
 impl Channels {
@@ -175,7 +166,7 @@ impl Channels {
         if active >= self.port_limit
             || self.find(cmd.channel_id).is_some()
             || self.ports[index].owner().is_some()
-            || port_claim(port(index), 50) == 0
+            || !port_access::claim(port(index), 50)
         {
             return Err("busy");
         }
@@ -187,13 +178,13 @@ impl Channels {
             unsafe { port_release(port(index)) };
             return Err("busy");
         }
-        let configured = unsafe { settings_port_mode(port(index)) };
+        let configured = settings_port_mode(port(index));
         let expected = if cmd.mode == Mode::Raw || index == 0 {
             1
         } else {
             2
         };
-        if configured != expected || unsafe { port_flush_input(port(index)) } != 0 {
+        if configured != expected || !serial_io::flush(port(index)) {
             self.close(index);
             return Err("channel_unavailable");
         }
@@ -257,19 +248,7 @@ impl Channels {
         let mut response = [0; 256];
         let count = match (index, data.profile_id) {
             (1, Some("modbus.read")) if modbus::allowed_read(bytes) => {
-                let count = unsafe {
-                    bus_rtu(
-                        port(index),
-                        bytes.as_ptr(),
-                        bytes.len(),
-                        response.as_mut_ptr(),
-                        response.len(),
-                    )
-                };
-                usize::try_from(count)
-                    .ok()
-                    .filter(|count| *count <= response.len())
-                    .unwrap_or(0)
+                serial_io::rtu(port(index), bytes, &mut response).unwrap_or(0)
             }
             (0, Some("rs232.idle")) => {
                 let mut count = 0;

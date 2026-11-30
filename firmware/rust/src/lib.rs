@@ -11,8 +11,10 @@ mod modbus;
 mod ota;
 mod port_access;
 mod reports;
+mod serial_io;
 mod service;
 mod settings;
+mod tcp;
 mod telemetry;
 mod web_access;
 mod wss;
@@ -27,7 +29,6 @@ extern "C" {
     fn identity_init() -> bool;
     fn spool_start();
     fn ports_init();
-    fn ports_start();
     fn settings_init() -> bool;
     fn management_start();
     fn service_ap_start();
@@ -66,7 +67,7 @@ pub unsafe fn start_services() {
         // Настройки применяются до запуска опроса, который может занять UART.
         let management_ready = provisioned && settings_init();
         ota::initialize();
-        ports_start();
+        tcp::start(!provisioned);
         if management_ready {
             management_start();
             service_ap_start();
