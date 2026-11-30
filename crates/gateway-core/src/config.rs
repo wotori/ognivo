@@ -257,6 +257,19 @@ impl Snapshot {
         });
         Ok("awaiting_confirmation")
     }
+    pub fn trial_revision(&self, id: &str) -> Option<u32> {
+        self.pending
+            .as_ref()
+            .filter(|trial| trial.id == id)
+            .map(|trial| trial.base)
+            .or_else(|| {
+                self.last
+                    .as_ref()
+                    .filter(|outcome| outcome.id == id)
+                    .map(|outcome| outcome.base)
+            })
+            .and_then(|base| base.checked_add(1))
+    }
     pub fn finish(&mut self, id: &str, state: &str) -> Result<(), &'static str> {
         if !matches!(state, "succeeded" | "cancelled" | "rolled_back") {
             return Err("invalid_state");
@@ -293,6 +306,18 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trial_revision_is_stable_after_cancellation() {
+        let config = Config::bench("relay.test", 8443);
+        let mut snapshot = Snapshot::new(config.clone());
+        snapshot.start(0, "trial", config).unwrap();
+        assert_eq!(snapshot.trial_revision("trial"), Some(1));
+        snapshot.finish("trial", "cancelled").unwrap();
+        assert_eq!(snapshot.revision, 0);
+        assert_eq!(snapshot.trial_revision("trial"), Some(1));
+        assert_eq!(snapshot.trial_revision("unknown"), None);
+    }
+
     #[test]
     fn power_loss_and_replay() {
         let config = Config::bench("relay.test", 443);

@@ -153,13 +153,10 @@ static void download_image(void *ctx){
     }
     free(d);vTaskDelete(NULL);
 }
-cJSON *ota_download(const char *id,const cJSON *body,const char *relay_host){
-    const char *jws=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body,"manifest_jws"));
-    const char *release=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body,"release_id"));
-    const char *token=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body,"download_token"));
-    double port=cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(body,"https_port"));
+cJSON *ota_download(const char *id,const char *jws,const char *release,const char *token,
+    uint16_t port,const char *relay_host){
     if(!release||!*release||strlen(release)>128||strspn(release,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")!=strlen(release)||
-        !strcmp(release,".")||!strcmp(release,"..")||!valid_uuid(token)||!(port>=1&&port<=65535)||port!=(uint16_t)port||!writers)return NULL;
+        !strcmp(release,".")||!strcmp(release,"..")||!valid_uuid(token)||!port||!writers)return NULL;
     if(xSemaphoreTake(writers,0)!=pdTRUE)return NULL;
     int code=prepare(id,jws,release);
     bool ok=code==202;

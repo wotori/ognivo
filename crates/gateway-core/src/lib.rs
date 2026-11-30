@@ -12,5 +12,6 @@ pub enum Port {
 pub mod diagnostics;
 pub mod ota;
 pub mod serial;
+pub mod service;
 pub mod telemetry;
 pub mod web_access;

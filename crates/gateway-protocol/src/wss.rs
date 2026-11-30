@@ -166,6 +166,31 @@ struct SerialResult<'a> {
     data_b64: Option<&'a str>,
 }
 
+pub struct RemoteJob<'a> {
+    pub expires_at: &'a str,
+    pub command: RemoteCommand<'a>,
+}
+
+pub enum RemoteCommand<'a> {
+    Apply {
+        revision: u32,
+        config: &'a RawValue,
+    },
+    Finish {
+        confirm: bool,
+        target: &'a str,
+        revision: u32,
+    },
+    Update {
+        release: &'a str,
+        manifest: &'a str,
+        token: &'a str,
+        port: u16,
+    },
+    Diagnostics,
+    Reboot,
+}
+
 #[derive(Deserialize)]
 struct Job<'a> {
     job_id: &'a str,
@@ -270,6 +295,55 @@ impl<'a> Frame<'a> {
         Ok(())
     }
 
+    pub fn remote_job(&self) -> Result<RemoteJob<'a>, WireError> {
+        let job: Job<'_> = serde_json::from_str(self.body.get()).map_err(|_| WireError::Payload)?;
+        if job.job_id != self.id || job.expires_at.is_empty() {
+            return Err(WireError::Payload);
+        }
+        let command = match self.kind {
+            "config.apply" => RemoteCommand::Apply {
+                revision: job.base_revision.ok_or(WireError::Payload)?,
+                config: job
+                    .config
+                    .filter(|c| c.get().starts_with('{'))
+                    .ok_or(WireError::Payload)?,
+            },
+            "config.confirm" | "config.cancel" => RemoteCommand::Finish {
+                confirm: self.kind == "config.confirm",
+                target: job
+                    .target_job_id
+                    .filter(|id| uuid(id))
+                    .ok_or(WireError::Payload)?,
+                revision: job.config_revision.ok_or(WireError::Payload)?,
+            },
+            "ota.start" => RemoteCommand::Update {
+                release: job
+                    .release_id
+                    .filter(|r| !r.is_empty() && r.len() <= 128)
+                    .ok_or(WireError::Payload)?,
+                manifest: job
+                    .manifest_jws
+                    .filter(|j| !j.is_empty() && j.len() <= 8192)
+                    .ok_or(WireError::Payload)?,
+                token: job
+                    .download_token
+                    .filter(|t| uuid(t))
+                    .ok_or(WireError::Payload)?,
+                port: job
+                    .https_port
+                    .filter(|p| *p != 0)
+                    .ok_or(WireError::Payload)?,
+            },
+            "device.reboot" => RemoteCommand::Reboot,
+            "diagnostics.collect" => RemoteCommand::Diagnostics,
+            _ => return Err(WireError::Payload),
+        };
+        Ok(RemoteJob {
+            expires_at: job.expires_at,
+            command,
+        })
+    }
+
     /// Проверяет данные, которые получает устройство, до передачи команде или UART.
     pub fn validate_device_input(&self, chunk_limit: usize) -> Result<(), WireError> {
         let raw = self.body.get();
@@ -297,29 +371,7 @@ impl<'a> Frame<'a> {
             | "config.cancel"
             | "ota.start"
             | "device.reboot"
-            | "diagnostics.collect" => {
-                let job: Job<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
-                let specific = match self.kind {
-                    "config.apply" => {
-                        job.base_revision.is_some()
-                            && job.config.is_some_and(|c| c.get().starts_with('{'))
-                    }
-                    "config.confirm" | "config.cancel" => {
-                        job.target_job_id.is_some_and(uuid) && job.config_revision.is_some()
-                    }
-                    "ota.start" => {
-                        job.release_id
-                            .is_some_and(|r| !r.is_empty() && r.len() <= 128)
-                            && job
-                                .manifest_jws
-                                .is_some_and(|jws| !jws.is_empty() && jws.len() <= 8192)
-                            && job.download_token.is_some_and(uuid)
-                            && job.https_port.is_some_and(|port| port != 0)
-                    }
-                    _ => true,
-                };
-                job.job_id == self.id && !job.expires_at.is_empty() && specific
-            }
+            | "diagnostics.collect" => return self.remote_job().map(|_| ()),
             _ => false,
         };
         if valid {

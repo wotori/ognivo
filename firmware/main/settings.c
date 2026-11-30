@@ -87,14 +87,15 @@ static bool apply(void)
     }
     port_release_maintenance();return ok;
 }
+// The Rust settings handler calls this while holding the actions mutex.
+bool settings_confirm_ready(void)
+{
+    return !queued && (!expires || esp_timer_get_time()<expires);
+}
 int settings_action(const char *op,const char *id,uint32_t base,const void *body,size_t n,char *out,size_t cap)
 {
     if (!actions || xSemaphoreTake(actions,pdMS_TO_TICKS(1000))!=pdTRUE) return 503;
-    int status;
-    if (!strcmp(op,"confirm") && (queued || (expires && esp_timer_get_time()>=expires))) {
-        strlcpy(out,"{\"code\":\"candidate_unavailable\",\"title\":\"candidate unavailable\",\"status\":409}",cap);
-        status=409;
-    } else status=ognivo_settings(op,id,base,body,n,out,cap);
+    int status=ognivo_settings(op,id,base,body,n,out,cap);
     xSemaphoreGive(actions);return status;
 }
 static void watch(void *arg)

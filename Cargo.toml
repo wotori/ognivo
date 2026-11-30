@@ -4,5 +4,5 @@ members = ["crates/gateway-protocol", "crates/gateway-core", "relay"]
 exclude = ["firmware/rust", "firmware/esp-idf"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"

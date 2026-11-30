@@ -8,6 +8,7 @@
 #include "settings.h"
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -28,6 +29,12 @@ typedef struct {
 extern bool ognivo_wss_negotiate(const uint8_t *, size_t, const char *, negotiation_t *);
 extern bool ognivo_wss_validate(const uint8_t *, size_t, const negotiation_t *);
 bool relay_online;
+bool relay_command_time(int64_t *now)
+{
+    if (!trusted_time()) return false;
+    *now = time(NULL);
+    return true;
+}
 static const char *str_field(const cJSON *o,const char *key)
 {
     const char *s=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(o,key));
@@ -155,7 +162,7 @@ static bool session(esp_transport_handle_t ws,char *buf,const char *relay_host)
         }else{
             const char *response_type="job.result";cJSON *body;
             if(!strncmp(kind,"serial.",7))body=channel_command(channels,command,&response_type);
-            else body=run_remote_job(command,relay_host);
+            else body=run_remote_job((const uint8_t *)buf,received,relay_host);
             char rid[37];uuid_v4(rid);cJSON *reply=envelope(response_type,rid,sid);
             cJSON_AddStringToObject(reply,"reply_to",str_field(command,"id"));cJSON_AddItemToObject(reply,"body",body);
             ok=send_message(ws,reply,cfg.message_limit);cJSON_Delete(reply);

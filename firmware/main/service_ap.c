@@ -11,6 +11,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #define SERVICE_GPIO 18
+enum { SERVICE_OPEN=1, SERVICE_CLOSE=2 };
+extern uint32_t ognivo_service_sample(bool pressed,int64_t now_us);
+extern void ognivo_service_started(int64_t now_us);
+extern size_t ognivo_service_dns(uint8_t *packet,size_t size,size_t received,const char *host);
 static bool opened;
 bool service_window(void){return __atomic_load_n(&opened,__ATOMIC_ACQUIRE);}
 static void dns(void *arg)
@@ -23,21 +27,10 @@ static void dns(void *arg)
         struct timeval t={.tv_sec=1};setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&t,sizeof(t));
         if(bind(fd,(struct sockaddr*)&local,sizeof(local))==0) while(service_window()){
             uint8_t packet[512];struct sockaddr_in peer;socklen_t len=sizeof(peer);
-            int n=recvfrom(fd,packet,sizeof(packet)-16,0,(struct sockaddr*)&peer,&len);
-            if(n<17 || packet[2]&0xf8 || packet[4]!=0 || packet[5]!=1) continue;
-            char hostname[128];int pos=12,used=0;
-            while(pos<n && packet[pos]){
-                unsigned k=packet[pos++];
-                if(k>63 || pos+k>=n || used+k+1>=sizeof(hostname)){pos=n;break;}
-                if(used) hostname[used++]='.';
-                memcpy(hostname+used,packet+pos,k);pos+=k;used+=k;
-            }
-            hostname[used]=0;
-            if(pos+5>n || strcasecmp(hostname,unit.host)!=0) continue;
-            bool answer=packet[pos+1]==0 && packet[pos+2]==1 && packet[pos+3]==0 && packet[pos+4]==1;
-            pos+=5;packet[2]=0x84;packet[3]=0;packet[6]=0;packet[7]=answer;memset(packet+8,0,4);
-            if(answer){const uint8_t record[]={0xc0,0x0c,0,1,0,1,0,0,0,30,0,4,192,168,4,1};memcpy(packet+pos,record,16);pos+=16;}
-            sendto(fd,packet,pos,0,(struct sockaddr*)&peer,len);
+            int n=recvfrom(fd,packet,sizeof(packet),0,(struct sockaddr*)&peer,&len);
+            if(n<=0 || !service_window()) continue;
+            size_t reply=ognivo_service_dns(packet,sizeof(packet),(size_t)n,unit.host);
+            if(reply) sendto(fd,packet,reply,0,(struct sockaddr*)&peer,len);
         }
         close(fd);vTaskDelay(pdMS_TO_TICKS(300));
     }
@@ -63,18 +56,21 @@ static void button(void *arg)
     ESP_ERROR_CHECK(esp_netif_dhcps_option(ap,ESP_NETIF_OP_SET,ESP_NETIF_DOMAIN_NAME_SERVER,&offer,sizeof(offer)));
     ESP_ERROR_CHECK(esp_netif_dhcps_start(ap));
     bootloader_random_enable();
-    int samples=0;int64_t deadline=0;
     for(;;){
-        if(gpio_get_level(SERVICE_GPIO)==0){if(samples<21)samples++;}else samples=0;
-        if(samples==20 && !service_window()){
-            bootloader_random_disable();
-            if(esp_wifi_start()!=ESP_OK){bootloader_random_enable();continue;}
-            __atomic_store_n(&opened,true,__ATOMIC_RELEASE);deadline=esp_timer_get_time()+600000000;
-            diag_event(DIAG_AP,true);
-        ESP_LOGI("service","AP open for 10 minutes, HTTPS host %s",unit.host);
-        }
-        if(service_window() && esp_timer_get_time()>=deadline){
-            __atomic_store_n(&opened,false,__ATOMIC_RELEASE);ESP_ERROR_CHECK(esp_wifi_stop());bootloader_random_enable();
+        switch(ognivo_service_sample(gpio_get_level(SERVICE_GPIO)==0,esp_timer_get_time())){
+            case SERVICE_OPEN:
+                bootloader_random_disable();
+                if(esp_wifi_start()!=ESP_OK){bootloader_random_enable();break;}
+                ognivo_service_started(esp_timer_get_time());
+                __atomic_store_n(&opened,true,__ATOMIC_RELEASE);
+                diag_event(DIAG_AP,true);
+                ESP_LOGI("service","AP open for 10 minutes, HTTPS host %s",unit.host);
+                break;
+            case SERVICE_CLOSE:
+                __atomic_store_n(&opened,false,__ATOMIC_RELEASE);
+                ESP_ERROR_CHECK(esp_wifi_stop());
+                bootloader_random_enable();
+                break;
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }

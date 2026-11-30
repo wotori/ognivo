@@ -31,6 +31,7 @@ struct Applied {
 extern "C" {
     fn settings_read(buf: *mut u8, cap: usize) -> i32;
     fn settings_store(buf: *const u8, len: usize) -> i32;
+    fn settings_confirm_ready() -> bool;
     fn settings_queue(value: *const Applied, trial: i32);
     fn settings_default_host() -> *const c_char;
     fn settings_default_port() -> u16;
@@ -165,7 +166,7 @@ fn execute(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, &'static
             }
             job(&s, id)
         }
-        "confirm" | "cancel" | "expire" => {
+        "confirm" | "cancel" | "confirm_at" | "cancel_at" | "expire" => {
             let target = if op == "expire" {
                 s.pending
                     .as_ref()
@@ -174,11 +175,25 @@ fn execute(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, &'static
             } else {
                 id.to_string()
             };
+            if matches!(op, "confirm_at" | "cancel_at")
+                && s.trial_revision(&target).ok_or("not_found")? != base
+            {
+                return Err("stale_revision");
+            }
             let state = match op {
-                "confirm" => "succeeded",
-                "cancel" => "cancelled",
+                "confirm" | "confirm_at" => "succeeded",
+                "cancel" | "cancel_at" => "cancelled",
                 _ => "rolled_back",
             };
+            if s.last
+                .as_ref()
+                .is_some_and(|last| last.id == target && last.state == state)
+            {
+                return job(&s, &target);
+            }
+            if state == "succeeded" && !unsafe { settings_confirm_ready() } {
+                return Err("candidate_unavailable");
+            }
             s.finish(&target, state)?;
             store(&s)?;
             queue(&s);
@@ -209,7 +224,7 @@ unsafe extern "C" fn ognivo_settings(
         Err(e) => {
             let code = match e {
                 "stale_revision" => 412,
-                "busy" | "conflict" | "no_such_trial" => 409,
+                "busy" | "conflict" | "no_such_trial" | "candidate_unavailable" => 409,
                 "not_found" => 404,
                 "storage" | "identity" => 503,
                 _ => 422,
