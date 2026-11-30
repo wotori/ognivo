@@ -1,58 +1,59 @@
-use core::ffi::{c_char, c_int, CStr};
-use gateway_protocol::wss;
+use core::{
+    ffi::{c_char, CStr},
+    slice,
+};
+use gateway_protocol::wss::{Frame, MAX_MESSAGE_BYTES};
 
-#[no_mangle]
-unsafe extern "C" fn ognivo_wss_envelope(
-    version: c_int,
-    kind: *const c_char,
-    id: *const c_char,
-) -> bool {
-    let (Ok(version), Ok(kind), Ok(id)) = (
-        u8::try_from(version),
-        CStr::from_ptr(kind).to_str(),
-        CStr::from_ptr(id).to_str(),
-    ) else {
-        return false;
-    };
-    wss::valid_envelope(version, kind, id)
+#[repr(C)]
+pub struct Negotiation {
+    heartbeat: u32,
+    message_limit: usize,
+    chunk_limit: usize,
+    port_limit: usize,
+    telemetry: bool,
+    sid: [u8; 37],
 }
 
+/// Освобождать буфер после возврата можно сразу. Результат содержит свои копии.
 #[no_mangle]
-unsafe extern "C" fn ognivo_wss_welcome(
-    version: c_int,
-    selected_version: c_int,
-    id: *const c_char,
-    session_id: *const c_char,
-    reply_to: *const c_char,
+unsafe extern "C" fn ognivo_wss_negotiate(
+    data: *const u8,
+    len: usize,
     request: *const c_char,
+    out: &mut Negotiation,
 ) -> bool {
-    let (Ok(version), Ok(selected_version)) =
-        (u8::try_from(version), u8::try_from(selected_version))
-    else {
+    let Ok(request) = CStr::from_ptr(request).to_str() else {
         return false;
     };
-    let [Ok(id), Ok(session_id), Ok(reply_to), Ok(request)] =
-        [id, session_id, reply_to, request].map(|p| CStr::from_ptr(p).to_str())
-    else {
+    let Ok(frame) = Frame::decode(slice::from_raw_parts(data, len), MAX_MESSAGE_BYTES) else {
         return false;
     };
-    wss::valid_welcome(version, selected_version, id, session_id, reply_to, request)
+    let Ok(welcome) = frame.welcome(request) else {
+        return false;
+    };
+    let Some(sid) = frame.session_id else {
+        return false;
+    };
+    let mut id = [0; 37];
+    id[..36].copy_from_slice(sid.as_bytes());
+    *out = Negotiation {
+        heartbeat: welcome.heartbeat_interval_s.into(),
+        message_limit: welcome.max_message_bytes,
+        chunk_limit: welcome.max_data_chunk_bytes,
+        port_limit: welcome.max_open_channels,
+        telemetry: welcome.telemetry,
+        sid: id,
+    };
+    true
 }
 
 #[no_mangle]
-extern "C" fn ognivo_wss_limits(
-    heartbeat: c_int,
-    message: c_int,
-    chunk: c_int,
-    ports: c_int,
-) -> bool {
-    let (Ok(heartbeat), Ok(message), Ok(chunk), Ok(ports)) = (
-        u8::try_from(heartbeat),
-        usize::try_from(message),
-        usize::try_from(chunk),
-        usize::try_from(ports),
-    ) else {
+unsafe extern "C" fn ognivo_wss_validate(data: *const u8, len: usize, cfg: &Negotiation) -> bool {
+    let Ok(frame) = Frame::decode(slice::from_raw_parts(data, len), cfg.message_limit) else {
         return false;
     };
-    wss::valid_limits(heartbeat, message, chunk, ports)
+    let Ok(sid) = core::str::from_utf8(&cfg.sid[..36]) else {
+        return false;
+    };
+    frame.in_session(sid).is_ok() && frame.validate_device_input(cfg.chunk_limit).is_ok()
 }

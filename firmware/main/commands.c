@@ -3,45 +3,27 @@
 #include "identity.h"
 #include "settings.h"
 #include "diagnostics.h"
-#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 static const char *field(const cJSON *o,const char *key){
     const char *v=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(o,key));return v?v:"";
 }
-static bool deadline_valid(const char *text){
-    if(!trusted_time())return false;
-    struct tm tm={0};char *rest=strptime(text,"%Y-%m-%dT%H:%M:%S",&tm);
-    if(!rest)return false;
-    if(*rest=='.'){++rest;if(!isdigit((unsigned char)*rest))return false;while(isdigit((unsigned char)*rest))++rest;}
-    int offset=0;
-    if(!strcmp(rest,"Z"))offset=0;
-    else{
-        if(strlen(rest)!=6 || (*rest!='+' && *rest!='-') || rest[3]!=':' ||
-            !isdigit((unsigned char)rest[1])||!isdigit((unsigned char)rest[2])||
-            !isdigit((unsigned char)rest[4])||!isdigit((unsigned char)rest[5]))return false;
-        int h=10*(rest[1]-'0')+rest[2]-'0',m=10*(rest[4]-'0')+rest[5]-'0';
-        if(h>23||m>59)return false;
-        offset=(h*3600+m*60)*(*rest=='-'?-1:1);
-    }
-    time_t expiry=mktime(&tm)-offset,now=time(NULL);
-    return expiry>now&&expiry-now<=86400;
-}
+extern bool ognivo_deadline_live(const char *text,int64_t now);
 cJSON *device_config(void){
     char *buf=calloc(1,6144);if(!buf)return NULL;
     int code=settings_action("config","",0,NULL,0,buf,6144);
     cJSON *o=code==200?cJSON_Parse(buf):NULL;free(buf);return o;
 }
-cJSON *run_remote_job(const cJSON *msg){
+cJSON *run_remote_job(const cJSON *msg,const char *relay_host){
     const cJSON *body=cJSON_GetObjectItemCaseSensitive(msg,"body");
     const char *id=field(msg,"id"),*kind=field(msg,"type"),*job_id=field(body,"job_id");
     cJSON *out=cJSON_CreateObject();cJSON_AddStringToObject(out,"job_id",id);
     const char *state="failed",*reason="unsupported_command";
     if(!valid_uuid(id)||strcmp(id,job_id)){reason="invalid_job";}
-    else if(!deadline_valid(field(body,"expires_at"))){state="expired";reason="deadline";}
+    else if(!trusted_time()||!ognivo_deadline_live(field(body,"expires_at"),time(NULL))){state="expired";reason="deadline";}
     else if(!strcmp(kind,"ota.start")){
-        cJSON *answer=ota_download(id,body);if(answer){cJSON_Delete(out);return answer;}reason="release_rejected";
+        cJSON *answer=ota_download(id,body,relay_host);if(answer){cJSON_Delete(out);return answer;}reason="release_rejected";
     }else if(!strcmp(kind,"diagnostics.collect")){
         cJSON_AddItemToObject(out,"events",diag_events());state="succeeded";reason=NULL;
     }else if(!strcmp(kind,"config.apply")||!strcmp(kind,"config.confirm")||!strcmp(kind,"config.cancel")){

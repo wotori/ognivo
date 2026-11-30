@@ -1,4 +1,4 @@
-"""Verify a real ESP32 app with the device's manifest.c, linked with host mbedTLS 3 and cJSON."""
+"""Проверяет образ ESP32 с тем же парсером Rust и адаптером mbedTLS, что и прошивка."""
 import base64
 import ctypes as C
 import hashlib
@@ -26,36 +26,55 @@ def run():
     version=(root/"VERSION").read_text().strip()
     token=sign(image,version,key)
     with tempfile.TemporaryDirectory() as d:
-        lib=Path(d)/"libmanifest.so"
+        host=Path(d)
+        (host/"src").mkdir()
         if sys.platform=="darwin":
-            brew=lambda name:subprocess.check_output(["brew","--prefix",name],text=True).strip()
-            mbed,cjson=brew("mbedtls@3"),brew("cjson")
-            flags=["-I"+mbed+"/include","-I"+cjson+"/include/cjson","-L"+mbed+"/lib","-L"+cjson+"/lib"]
+            mbed=subprocess.check_output(["brew","--prefix","mbedtls@3"],text=True).strip()
+            include=["-I"+mbed+"/include"]
+            libraries=["-L"+mbed+"/lib"]
         else:
-            flags=shlex.split(subprocess.check_output(["pkg-config","--cflags","--libs","libcjson"],text=True))
-        subprocess.run([os.getenv("CC","cc"),"-shared","-fPIC",str(root/"firmware/main/manifest.c"),*flags,
-                        "-lcjson","-lmbedcrypto","-o",str(lib)],check=True)
-        verify=C.CDLL(str(lib)).manifest_verify
-        verify.argtypes=[C.c_char_p,C.c_char_p,C.POINTER(Manifest)];verify.restype=C.c_bool
-        def check(token,expected):
+            include=shlex.split(subprocess.check_output(["pkg-config","--cflags","mbedcrypto"],text=True))
+            libraries=shlex.split(subprocess.check_output(["pkg-config","--libs-only-L","mbedcrypto"],text=True))
+        object_file=host/"signature.o"
+        subprocess.run([os.getenv("CC","cc"),"-fPIC","-c",str(root/"firmware/main/signature.c"),
+                        *include,"-o",str(object_file)],check=True)
+        (host/"Cargo.toml").write_text(
+            '[package]\nname = "ognivo-manifest-test"\nversion = "0.0.0"\nedition = "2021"\n'
+            '[lib]\ncrate-type = ["cdylib"]\n[dependencies]\n'
+            f'gateway-protocol = {{ path = {json.dumps(str(root/"crates/gateway-protocol"))} }}\n'
+        )
+        (host/"src/lib.rs").write_text(
+            f'#[path = {json.dumps(str(root/"firmware/rust/src/manifest.rs"))}]\nmod manifest;\n'
+        )
+        flags=["-C",f"link-arg={object_file}","-l","dylib=mbedcrypto"]
+        for search in libraries:
+            flags += ["-L","native="+search[2:]]
+        subprocess.run(["cargo","build","--release","--manifest-path",str(host/"Cargo.toml"),"--target-dir",str(host/"target")],
+                       env=os.environ|{"CARGO_ENCODED_RUSTFLAGS":"\x1f".join(flags)},check=True)
+        ext="dylib" if sys.platform=="darwin" else "so"
+        verify=C.CDLL(str(host/"target/release"/f"libognivo_manifest_test.{ext}")).manifest_verify
+        verify.argtypes=[C.c_char_p,C.c_char_p,C.c_char_p,C.POINTER(Manifest)];verify.restype=C.c_bool
+        def check(token,expected,release=None):
             m=Manifest()
-            assert verify(token,public,C.byref(m))==expected
+            assert verify(token,public,release,C.byref(m))==expected
             if expected:
                 assert m.size==len(image) and bytes(m.sha)==hashlib.sha256(image).digest() and m.version.decode()==version
         check(token,True)
+        check(token,True,f"ognivo-puls-g1-{version}".encode())
+        check(token,False,b"another-release")
         h,b,s=token.split(b".")
         def resign(header,body):
             msg=segment(json.dumps(header).encode())+b"."+segment(json.dumps(body).encode())
             r,s=decode_dss_signature(key.sign(msg,ec.ECDSA(hashes.SHA256())))
             return msg+b"."+segment(r.to_bytes(32,"big")+s.to_bytes(32,"big"))
         body=json.loads(base64.urlsafe_b64decode(b+b"==="))
-        for diff in [{"model":"other"},{"image_size":4194305},{"channel":"stable"},{"hw_revisions":["other"]},{"secure_version":-1}]:
+        for diff in [{"model":"other"},{"image_size":4194305},{"channel":"stable"},{"hw_revisions":["other"]},{"secure_version":-1},{"version":"1.0.0\0ignored"},{"release_id":"../release"}]:
             check(resign({"alg":"ES256","kid":"bench-release"},body|diff),False)
         check(resign({"alg":"none","kid":"bench-release"},body),False)
         check(h+b"."+b+b"."+segment(bytes(64)),False)
         check(sign(image,version,ec.generate_private_key(ec.SECP256R1())),False)
         check(b"junk",False)
-    print("Validated device JWS verifier against the built ESP32 image and 9 invalid manifests")
+    print("Validated device JWS verifier against the built ESP32 image and 12 invalid manifests")
 
 if __name__=="__main__":
     run()

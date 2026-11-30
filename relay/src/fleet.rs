@@ -336,8 +336,7 @@ fn enqueue(
         .to_string();
     let ttl = body["expires_at"]
         .as_str()
-        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
-        .map(|t| t.unix_timestamp())
+        .and_then(gateway_protocol::deadline::parse)
         .ok_or(Denied(422, "invalid_deadline"))?;
     let base = if wire == "config.apply" {
         Some(
@@ -368,7 +367,7 @@ fn enqueue(
         )
             .into_response());
     }
-    if ttl <= now() || ttl > now() + 86400 {
+    if !gateway_protocol::deadline::is_live(ttl, now()) {
         return Err(Denied(422, "invalid_deadline"));
     }
     let mut cmd = body.clone();

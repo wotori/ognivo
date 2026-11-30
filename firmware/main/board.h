@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "esp_netif.h"
 #define ETH_MOSI 11
 #define ETH_MISO 12
 #define ETH_CLK 13
@@ -13,4 +14,7 @@
 #define RS485_DIR 17
 
 void board_hardware_start(void);
+void board_enable_boot_entropy(void);
+void board_attach_ethernet(esp_netif_t *net);
+void board_boot_ready(void);
 void board_commissioning_unavailable(void);

@@ -18,9 +18,16 @@
 #include "mbedtls/sha256.h"
 #include "nvs.h"
 
-typedef enum {WAITING=1,RECEIVING,STAGED,REBOOTING,SUCCEEDED,FAILED,ROLLED_BACK} state_t;
+typedef uint32_t state_t;
+enum {WAITING=1,RECEIVING,STAGED,REBOOTING,SUCCEEDED,FAILED,ROLLED_BACK};
+enum {BOOT_NONE,BOOT_RETRY,BOOT_CONFIRM,BOOT_REJECT,BOOT_SUCCESS,BOOT_ROLLBACK};
+extern bool ognivo_ota_replace(uint32_t state);
+extern bool ognivo_ota_transition(uint32_t state,uint32_t next);
+extern const char *ognivo_ota_state_name(uint32_t state);
+extern uint32_t ognivo_ota_boot(uint32_t state,bool pending,bool matching,bool ready);
 typedef struct {uint32_t format;char id[37];uint8_t manifest_hash[32];manifest_t manifest;state_t state;
     uint32_t offset;char reason[40];} record_t;
+_Static_assert(sizeof(record_t)==196,"OTA NVS record must retain its layout");
 static record_t job;
 static SemaphoreHandle_t writers;
 static portMUX_TYPE published_lock=portMUX_INITIALIZER_UNLOCKED;
@@ -28,7 +35,6 @@ static record_t published;
 static uint32_t progress;
 static void publish(void){portENTER_CRITICAL(&published_lock);published=job;portEXIT_CRITICAL(&published_lock);}
 
-static const char *states[]={"","awaiting_image","receiving","staged","rebooting","succeeded","failed","rolled_back"};
 static bool persist(const record_t *next){
     nvs_handle_t h;if(nvs_open_from_partition("runtime","ota",NVS_READWRITE,&h)!=ESP_OK)return false;
     bool ok=nvs_set_blob(h,"record",next,sizeof(*next))==ESP_OK&&nvs_commit(h)==ESP_OK;nvs_close(h);
@@ -36,11 +42,12 @@ static bool persist(const record_t *next){
     return ok;
 }
 static bool transition(state_t state,const char *why){
+    if(!ognivo_ota_transition(job.state,state))return false;
     record_t next=job;next.state=state;strlcpy(next.reason,why,sizeof(next.reason));return persist(&next);
 }
 static cJSON *record_json(record_t rec){
     cJSON *o=cJSON_CreateObject();cJSON_AddStringToObject(o,"job_id",rec.id);cJSON_AddStringToObject(o,"kind","firmware_update");
-    cJSON_AddStringToObject(o,"state",states[rec.state]);if(rec.reason[0])cJSON_AddStringToObject(o,"reason",rec.reason);
+    cJSON_AddStringToObject(o,"state",ognivo_ota_state_name(rec.state));if(rec.reason[0])cJSON_AddStringToObject(o,"reason",rec.reason);
     if(rec.state==RECEIVING)cJSON_AddNumberToObject(o,"progress_percent",__atomic_load_n(&progress,__ATOMIC_RELAXED));
     if(rec.state==STAGED||rec.state==SUCCEEDED)cJSON_AddNumberToObject(o,"progress_percent",100);
     cJSON_AddStringToObject(o,"active_slot",esp_ota_get_running_partition()->label);
@@ -50,20 +57,20 @@ static cJSON *record_json(record_t rec){
 static record_t current(void){portENTER_CRITICAL(&published_lock);record_t rec=published;portEXIT_CRITICAL(&published_lock);return rec;}
 static cJSON *summary(void){return record_json(current());}
 cJSON *ota_lookup(const char *id){record_t rec=current();return rec.format==1&&(!id||!strcmp(id,rec.id))?record_json(rec):NULL;}
-static int prepare(const char *key,const char *jws){
+static int prepare(const char *key,const char *jws,const char *release){
     record_t next={.format=1,.state=WAITING};const esp_partition_t *slot=esp_ota_get_next_update_partition(NULL);
-    bool ok=slot&&jws&&manifest_verify(jws,unit.release_pub,&next.manifest)&&next.manifest.size<=slot->size&&
+    bool ok=slot&&jws&&manifest_verify(jws,unit.release_pub,release,&next.manifest)&&next.manifest.size<=slot->size&&
         next.manifest.epoch>=esp_app_get_description()->secure_version&&mbedtls_sha256((const unsigned char*)jws,strlen(jws),next.manifest_hash,0)==0;
     if(!ok)return 422;
     if(job.format && !strcmp(key,job.id))return memcmp(job.manifest_hash,next.manifest_hash,32)?409:202;
-    if(job.state==REBOOTING||job.state==RECEIVING||job.state==STAGED)return 409;
+    if(!ognivo_ota_replace(job.state))return 409;
     strlcpy(next.id,key,sizeof(next.id));next.offset=slot->address;
     return persist(&next)?202:503;
 }
 static esp_err_t create(httpd_req_t *r){
     char key[40];if(!api_header(r,"Idempotency-Key",key,sizeof(key))||!valid_uuid(key))return api_error(r,400,"invalid_idempotency_key");
     cJSON *body=api_body(r,8300);const char *jws=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body,"manifest_jws"));
-    int code=prepare(key,jws);cJSON_Delete(body);
+    int code=prepare(key,jws,NULL);cJSON_Delete(body);
     return code==202?api_json(r,code,summary()):api_error(r,code,"manifest_rejected");
 }
 typedef int (*read_chunk_t)(void *,char *,size_t);
@@ -80,7 +87,7 @@ static int stage(size_t size,read_chunk_t read_chunk,void *source){
     uint8_t buf[2048],digest[32];size_t done=0;int64_t deadline=esp_timer_get_time()+180000000;
     while(ok&&done<size&&esp_timer_get_time()<deadline){
         size_t chunk=size-done;if(chunk>sizeof(buf))chunk=sizeof(buf);
-        int n=read_chunk(source,(char*)buf,chunk);if(n<=0){ok=false;break;}
+        int n=read_chunk(source,(char*)buf,chunk);if(n<=0 || (size_t)n>chunk){ok=false;break;}
         ok=(replay||esp_ota_write(handle,buf,n)==ESP_OK)&&mbedtls_sha256_update(&sha,buf,n)==0;done+=n;__atomic_store_n(&progress,100*done/size,__ATOMIC_RELAXED);
     }
     ok=ok&&done==size&&mbedtls_sha256_finish(&sha,digest)==0&&!memcmp(job.manifest.sha,digest,32);
@@ -146,20 +153,19 @@ static void download_image(void *ctx){
     }
     free(d);vTaskDelete(NULL);
 }
-cJSON *ota_download(const char *id,const cJSON *body){
+cJSON *ota_download(const char *id,const cJSON *body,const char *relay_host){
     const char *jws=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body,"manifest_jws"));
     const char *release=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body,"release_id"));
     const char *token=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body,"download_token"));
     double port=cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(body,"https_port"));
-    board_settings_t config=settings_current();
     if(!release||!*release||strlen(release)>128||strspn(release,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")!=strlen(release)||
         !strcmp(release,".")||!strcmp(release,"..")||!valid_uuid(token)||!(port>=1&&port<=65535)||port!=(uint16_t)port||!writers)return NULL;
     if(xSemaphoreTake(writers,0)!=pdTRUE)return NULL;
-    int code=prepare(id,jws);
+    int code=prepare(id,jws,release);
     bool ok=code==202;
     if(ok&&job.state==WAITING){
         download_t *d=calloc(1,sizeof(*d));ok=d!=NULL;
-        if(d){strlcpy(d->id,id,sizeof(d->id));strlcpy(d->host,config.hosts[0],sizeof(d->host));strlcpy(d->release,release,sizeof(d->release));strlcpy(d->bearer,token,sizeof(d->bearer));d->port=port;
+        if(d){strlcpy(d->id,id,sizeof(d->id));strlcpy(d->host,relay_host,sizeof(d->host));strlcpy(d->release,release,sizeof(d->release));strlcpy(d->bearer,token,sizeof(d->bearer));d->port=port;
             if(xTaskCreate(download_image,"ota-download",10240,d,4,NULL)!=pdPASS){ok=false;free(d);}
         }
     }
@@ -173,15 +179,33 @@ void ota_boot_health(void){
         nvs_close(h);
     }
     publish();
-    const esp_partition_t *running=esp_ota_get_running_partition();esp_ota_img_states_t state;
-    if(esp_ota_get_state_partition(running,&state)==ESP_OK&&state==ESP_OTA_IMG_PENDING_VERIFY){
-        bool healthy=settings_ready()&&uart_is_driver_installed(1)&&uart_is_driver_installed(2)&&ethernet&&
-            job.state==REBOOTING&&job.offset==running->address;
-        if(!healthy){esp_ota_mark_app_invalid_rollback_and_reboot();esp_restart();}
-        ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
+    const esp_partition_t *running=esp_ota_get_running_partition();
+    const esp_app_desc_t *app=esp_app_get_description();
+    esp_ota_img_states_t state;
+    bool pending=esp_ota_get_state_partition(running,&state)==ESP_OK&&state==ESP_OTA_IMG_PENDING_VERIFY;
+    bool matches=job.format==1&&job.offset==running->address&&
+        !strncmp(app->version,job.manifest.version,sizeof(job.manifest.version))&&
+        app->secure_version==job.manifest.epoch;
+    bool services=settings_ready()&&uart_is_driver_installed(1)&&uart_is_driver_installed(2)&&ethernet;
+    switch(ognivo_ota_boot(job.state,pending,matches,services)){
+        case BOOT_CONFIRM:
+            ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
+            transition(SUCCEEDED,"");
+            break;
+        case BOOT_REJECT:
+            esp_ota_mark_app_invalid_rollback_and_reboot();
+            esp_restart();
+            break;
+        case BOOT_SUCCESS:
+            transition(SUCCEEDED,"");
+            break;
+        case BOOT_ROLLBACK:
+            transition(ROLLED_BACK,"previous_slot");
+            break;
+        case BOOT_RETRY:
+            transition(WAITING,"interrupted_upload");
+            break;
+        default:
+            break;
     }
-    if(job.state==REBOOTING) {
-        bool applied=running->address==job.offset&&!strncmp(esp_app_get_description()->version,job.manifest.version,32);
-        transition(applied?SUCCEEDED:ROLLED_BACK,applied?"":"previous_slot");
-    }else if(job.state==RECEIVING)transition(WAITING,"interrupted_upload");
 }

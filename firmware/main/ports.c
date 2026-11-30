@@ -20,7 +20,11 @@ static uint32_t bench_peer;
 #define COUNT(p, field, n) do { portENTER_CRITICAL(&stats_lock); stats[p].field += (n); portEXIT_CRITICAL(&stats_lock); } while (0)
 
 static QueueHandle_t events[3];
+#ifndef OGNIVO_CARGO_APP
 void ports_install_driver(int p){ESP_ERROR_CHECK(uart_driver_install(p,4096,0,32,&events[p],0));}
+#else
+void ports_attach_event_queue(int p, QueueHandle_t queue) { events[p] = queue; }
+#endif
 static void monitor_uart(void *arg){
     int p=(int)(intptr_t)arg;uart_event_t event;
     for(;;)if(xQueueReceive(events[p],&event,portMAX_DELAY)==pdTRUE){
@@ -42,29 +46,113 @@ bool port_lock(int p, uint32_t ms)
 }
 void port_release(int p) { xSemaphoreGive(lock[p]); }
 
+typedef struct { uint32_t baud; uint8_t bits, parity, stop; } line_t;
+typedef enum { IO_READ, IO_WRITE, IO_FLUSH, IO_CONFIGURE } operation_t;
+typedef struct {
+    operation_t operation;
+    void *read;
+    const void *write;
+    size_t size;
+    uint32_t wait_ms;
+    line_t line;
+    int result;
+} port_request_t;
+typedef struct { QueueHandle_t requests; SemaphoreHandle_t completed; line_t line; } port_worker_t;
+static port_worker_t workers[3];
+
+extern int64_t ognivo_port_raw_deadline(int64_t now_us);
+extern uint32_t ognivo_port_rtu_gap(const line_t *line);
+extern bool ognivo_port_write_fits(const line_t *line, size_t len);
+
+static int write_uart(int p, const uint8_t *data, size_t size, const line_t *line)
+{
+    if (!ognivo_port_write_fits(line, size)) return -1;
+    // Let the SDK refill the FIFO from its interrupt to keep RTU frames contiguous.
+    int sent = uart_write_bytes(p, data, size);
+    if (sent > 0) COUNT(p, tx, sent);
+    esp_err_t drained = uart_wait_tx_done(p, pdMS_TO_TICKS(5000));
+    return sent == (int)size && drained == ESP_OK ? sent : -1;
+}
+
+static int configure_uart(int p, port_worker_t *worker, const line_t *line)
+{
+    if (uart_set_baudrate(p,line->baud)!=ESP_OK ||
+        uart_set_word_length(p,line->bits==7 ? UART_DATA_7_BITS : UART_DATA_8_BITS)!=ESP_OK ||
+        uart_set_parity(p,line->parity==0 ? UART_PARITY_DISABLE : line->parity==1 ? UART_PARITY_ODD : UART_PARITY_EVEN)!=ESP_OK ||
+        uart_set_stop_bits(p,line->stop==1 ? UART_STOP_BITS_1 : UART_STOP_BITS_2)!=ESP_OK) return -1;
+    worker->line = *line;
+    return 0;
+}
+
+static void uart_worker(void *arg)
+{
+    int p=(int)(intptr_t)arg;
+    port_worker_t *worker=&workers[p];
+    for (;;) {
+        port_request_t *request;
+        if (xQueueReceive(worker->requests,&request,portMAX_DELAY)!=pdTRUE) continue;
+        int result=0;
+        switch(request->operation) {
+            case IO_READ:
+                result=uart_read_bytes(p,request->read,request->size,pdMS_TO_TICKS(request->wait_ms));
+                if (result>0) COUNT(p,rx,result);
+                break;
+            case IO_WRITE:
+                result=write_uart(p,request->write,request->size,&worker->line);
+                break;
+            case IO_FLUSH:
+                result=uart_flush_input(p)==ESP_OK ? 0 : -1;
+                break;
+            case IO_CONFIGURE:
+                result=configure_uart(p,worker,&request->line);
+                break;
+        }
+        request->result=result;
+        xSemaphoreGive(worker->completed);
+    }
+}
+
+// Вызывается только владельцем mutex порта. Буфер задачи живёт до завершения запроса.
+static int submit(int p, port_request_t *request)
+{
+    port_worker_t *worker=&workers[p];
+    if (xQueueSend(worker->requests,&request,pdMS_TO_TICKS(50))!=pdTRUE) return -1;
+    xSemaphoreTake(worker->completed,portMAX_DELAY);
+    return request->result;
+}
+
 int port_read(int p, void *buf, size_t cap, unsigned ms)
 {
-    int n = uart_read_bytes(p, buf, cap, pdMS_TO_TICKS(ms));
-    if (n > 0) COUNT(p, rx, n);
-    return n;
+    port_request_t request={.operation=IO_READ,.read=buf,.size=cap,.wait_ms=ms};
+    return submit(p,&request);
 }
-int port_write(int p, const void *data, size_t len)
+
+int port_write(int p, const void *data, size_t size)
 {
-    int n = uart_write_bytes(p, data, len);
-    if (n > 0) COUNT(p, tx, n);
-    if (n != (int)len || uart_wait_tx_done(p, pdMS_TO_TICKS(5000)) != ESP_OK) return -1;
-    return n;
+    port_request_t request={.operation=IO_WRITE,.write=data,.size=size};
+    return submit(p,&request);
+}
+
+int port_flush_input(int p)
+{
+    port_request_t request={.operation=IO_FLUSH};
+    return submit(p,&request);
+}
+
+bool port_configure(int p, uint32_t baud, uint8_t data_bits, uint8_t parity, uint8_t stop_bits)
+{
+    port_request_t request={.operation=IO_CONFIGURE,.line={baud,data_bits,parity,stop_bits}};
+    return submit(p,&request)==0;
 }
 
 // Called with the exclusive port lock. Bound both the reply and the recovery drain.
 int bus_rtu(int p, const uint8_t *tx, size_t len, uint8_t *reply, size_t cap)
 {
-    uart_flush_input(p);
-    uint32_t baud=9600; uart_get_baudrate(p,&baud);
-    unsigned gap_ms=baud>19200?2:(42000+baud-1)/baud;
+    if (port_flush_input(p)!=0) return -1;
+    unsigned gap_ms=ognivo_port_rtu_gap(&workers[p].line);
     vTaskDelay(pdMS_TO_TICKS(gap_ms));
     if (port_write(p, tx, len) < 0) return -1;
-    int n = port_read(p, reply, 1, 500);
+    int n = port_read(p, reply, 1, ognivo_port_first_byte_ms());
     if (n == 1) {
         while ((size_t)n < cap) {
             int got = port_read(p, reply+n, 1, gap_ms);
@@ -75,7 +163,7 @@ int bus_rtu(int p, const uint8_t *tx, size_t len, uint8_t *reply, size_t cap)
     }
     COUNT(p, timeouts, 1);
     vTaskDelay(pdMS_TO_TICKS(500));
-    uart_flush_input(p);
+    port_flush_input(p);
     return -1;
 }
 
@@ -131,9 +219,9 @@ static void serve_raw(int fd)
 {
     if (!port_claim(1,0)) return;
     if (!settings_ready() || !settings_current().uart[0].enabled) { port_release(1); return; }
-    uart_flush_input(1);
+    if (port_flush_input(1)!=0) { port_release(1); return; }
     uint8_t buf[256];
-    int64_t deadline = esp_timer_get_time()+60000000;
+    int64_t deadline = ognivo_port_raw_deadline(esp_timer_get_time());
     while (esp_timer_get_time() < deadline) {
         int n = recv(fd,buf,sizeof(buf),MSG_DONTWAIT);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) break;
@@ -175,6 +263,14 @@ static void listener(void *arg)
 void ports_init(void)
 {
     for (int p=1;p<=2;p++) { lock[p]=xSemaphoreCreateMutex(); ESP_ERROR_CHECK(lock[p]?ESP_OK:ESP_ERR_NO_MEM); }
+    for (int p=1;p<=2;p++) {
+        port_worker_t *worker=&workers[p];
+        worker->line=(line_t){9600,8,0,1};
+        worker->requests=xQueueCreate(1,sizeof(port_request_t *));
+        worker->completed=xSemaphoreCreateBinary();
+        ESP_ERROR_CHECK(worker->requests&&worker->completed ? ESP_OK : ESP_ERR_NO_MEM);
+        ESP_ERROR_CHECK(xTaskCreate(uart_worker,p==1?"uart1-io":"uart2-io",4096,(void *)(intptr_t)p,5,NULL)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    }
     for(int p=1;p<=2;p++)ESP_ERROR_CHECK(xTaskCreate(monitor_uart,p==1?"uart1-events":"uart2-events",2048,(void*)(intptr_t)p,5,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
 }
 void ports_start(void)

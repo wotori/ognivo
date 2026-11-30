@@ -4,7 +4,6 @@
 #include "ports.h"
 #include <stdlib.h>
 #include <string.h>
-#include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -75,9 +74,7 @@ static bool apply(void)
     bool ok=true;
     for(int i=0;i<2;i++){
         const uart_setting_t *u=&candidate.uart[i];
-        if (uart_set_baudrate(i+1,u->baud)!=ESP_OK || uart_set_word_length(i+1,u->data==7?UART_DATA_7_BITS:UART_DATA_8_BITS)!=ESP_OK ||
-          uart_set_parity(i+1,u->parity==0?UART_PARITY_DISABLE:u->parity==1?UART_PARITY_ODD:UART_PARITY_EVEN)!=ESP_OK ||
-          uart_set_stop_bits(i+1,u->stop==1?UART_STOP_BITS_1:UART_STOP_BITS_2)!=ESP_OK) ok=false;
+        if (!port_configure(i+1,u->baud,u->data,u->parity,u->stop)) ok=false;
     }
     if (ok && (!settings_ready() || before.dhcp!=candidate.dhcp || before.address!=candidate.address ||
         before.mask!=candidate.mask || before.gateway!=candidate.gateway || memcmp(before.dns,candidate.dns,sizeof(before.dns))!=0))

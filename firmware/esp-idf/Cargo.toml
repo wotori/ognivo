@@ -1,0 +1,23 @@
+[package]
+name = "ognivo-puls-g1"
+version = "0.1.2"
+edition = "2021"
+
+[dependencies]
+ognivo-device = { path = "../rust", features = ["idf-std"] }
+esp-idf-svc = "=0.53.0"
+esp-idf-hal = "=0.47.0"
+esp-idf-sys = "=0.38.1"
+
+[package.metadata.esp-idf-sys]
+esp_idf_version = "tag:v5.4.5"
+
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["../sdk_bridge"]
+
+[build-dependencies]
+embuild = { version = "=0.33.7", features = ["espidf"] }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"

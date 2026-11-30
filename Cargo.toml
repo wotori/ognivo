@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/gateway-protocol", "crates/gateway-core", "relay"]
-exclude = ["firmware/rust"]
+exclude = ["firmware/rust", "firmware/esp-idf"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"

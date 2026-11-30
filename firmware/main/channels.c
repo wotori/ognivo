@@ -2,7 +2,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include "driver/uart.h"
 #include "identity.h"
 #include "mbedtls/base64.h"
 #include "ports.h"
@@ -90,9 +89,9 @@ static cJSON *exchange(ognivo_channels_t *channels, int port, const char *id, co
         count = bus_rtu(port, request, size, response, sizeof(response));
     } else if (port == 1 && !strcmp(profile, "rs232.idle")) {
         if (port_write(port, request, size) == (int)size) {
-            count = port_read(port, response, 1, 500);
+            count = port_read(port, response, 1, ognivo_port_first_byte_ms());
             while (count > 0 && count < sizeof(response)) {
-                int read_count = port_read(port, response + count, 1, 30);
+                int read_count = port_read(port, response + count, 1, ognivo_port_exchange_gap());
                 if (read_count <= 0) break;
                 count += read_count;
             }
@@ -133,7 +132,10 @@ cJSON *channel_command(ognivo_channels_t *channels, const cJSON *msg, const char
             ognivo_channel_close(channels, port);
             return error(type, "channel_unavailable");
         }
-        uart_flush_input(port);
+        if (port_flush_input(port)!=0) {
+            ognivo_channel_close(channels,port);
+            return error(type,"channel_unavailable");
+        }
         return reply(type, "serial.opened", id, NULL);
     }
 

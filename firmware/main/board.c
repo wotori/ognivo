@@ -13,8 +13,13 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
 
 esp_netif_t *ethernet;
+static portMUX_TYPE diagnostic_mutex=portMUX_INITIALIZER_UNLOCKED;
+void diagnostics_lock(void) { portENTER_CRITICAL(&diagnostic_mutex); }
+void diagnostics_unlock(void) { portEXIT_CRITICAL(&diagnostic_mutex); }
+
 
 static void got_address(void *ctx, esp_event_base_t base, int32_t id, void *data)
 {
@@ -23,6 +28,15 @@ static void got_address(void *ctx, esp_event_base_t base, int32_t id, void *data
     ESP_LOGI("ethernet", "DHCP " IPSTR, IP2STR(&event->ip_info.ip));
 }
 
+void board_enable_boot_entropy(void) { bootloader_random_enable(); }
+
+void board_attach_ethernet(esp_netif_t *net)
+{
+    ethernet = net;
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, got_address, NULL));
+}
+
+#ifndef OGNIVO_CARGO_APP
 static void start_ethernet(void)
 {
     spi_bus_config_t bus = {.mosi_io_num = ETH_MOSI, .miso_io_num = ETH_MISO,
@@ -48,10 +62,9 @@ static void start_ethernet(void)
     ESP_ERROR_CHECK(esp_eth_ioctl(eth, ETH_CMD_S_MAC_ADDR, address));
     esp_netif_config_t net_config = ESP_NETIF_DEFAULT_ETH();
     esp_netif_t *net = esp_netif_new(&net_config);
-    ethernet = net;
     ESP_ERROR_CHECK(net ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(esp_netif_attach(net, esp_eth_new_netif_glue(eth)));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, got_address, NULL));
+    board_attach_ethernet(net);
     ESP_ERROR_CHECK(esp_eth_start(eth));
 }
 
@@ -70,15 +83,18 @@ static void start_uart(uart_port_t port, int tx, int rx, int direction)
 
 void board_hardware_start(void)
 {
-    bootloader_random_enable();
+    board_enable_boot_entropy();
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     start_uart(UART_NUM_1, RS232_TX, RS232_RX, UART_PIN_NO_CHANGE);
     start_uart(UART_NUM_2, RS485_TX, RS485_RX, RS485_DIR);
     start_ethernet();
-    diag_event(DIAG_BOOT,true);
+    board_boot_ready();
 }
+#endif
+
+void board_boot_ready(void) { diag_event(DIAG_BOOT,true); }
 
 void board_commissioning_unavailable(void)
 {

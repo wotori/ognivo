@@ -14,8 +14,12 @@
 #define BATCH 4
 typedef struct {int64_t monotonic,utc;int16_t temperature;uint16_t humidity;int8_t quality;} sample_t;
 typedef struct {uint32_t schema;char id[37],boot[37];sample_t value;} stored_t;
-static stored_t entries[SLOTS];
-static unsigned free_count=SLOTS;
+_Static_assert(sizeof(stored_t)==104,"telemetry NVS record must retain its layout");
+extern bool ognivo_spool_store(size_t slot,const stored_t *record);
+extern int ognivo_spool_slot(bool urgent);
+extern size_t ognivo_spool_offer(stored_t *out,size_t max);
+extern int ognivo_spool_ack_slot(const char *id);
+extern void ognivo_spool_erased(size_t slot);
 static uint32_t dropped;
 static QueueHandle_t incoming;
 static SemaphoreHandle_t mutex;
@@ -28,13 +32,13 @@ static void writer(void *arg){
     for(;;){
         if(xQueueReceive(incoming,&s,portMAX_DELAY)!=pdTRUE)continue;
         xSemaphoreTake(mutex,portMAX_DELAY);
-        if(!free_count || (s.quality==0 && free_count<=8)){lose();xSemaphoreGive(mutex);continue;}
-        unsigned slot=0;while(slot<SLOTS && entries[slot].schema)slot++;
-        if(slot<SLOTS){
+        int slot=ognivo_spool_slot(s.quality!=0);
+        if(slot>=0){
             stored_t item={.schema=1,.value=s};uuid_v4(item.id);strlcpy(item.boot,boot_id,sizeof(item.boot));
             char key[8];key_for(slot,key);
-            if(nvs_set_blob(handle,key,&item,sizeof(item))==ESP_OK&&nvs_commit(handle)==ESP_OK){entries[slot]=item;free_count--;}else lose();
-        }
+            if(nvs_set_blob(handle,key,&item,sizeof(item))!=ESP_OK||nvs_commit(handle)!=ESP_OK
+                ||!ognivo_spool_store(slot,&item)) lose();
+        }else lose();
         xSemaphoreGive(mutex);
     }
 }
@@ -47,19 +51,15 @@ void spool_start(void){
     mutex=xSemaphoreCreateMutex();incoming=xQueueCreate(8,sizeof(sample_t));
     ESP_ERROR_CHECK(mutex&&incoming?ESP_OK:ESP_ERR_NO_MEM);
     for(unsigned i=0;i<SLOTS;i++){
-        char k[8];key_for(i,k);size_t n=sizeof(stored_t);
-        esp_err_t e=nvs_get_blob(handle,k,&entries[i],&n);if(e==ESP_ERR_NVS_NOT_FOUND)continue;
-        if(e!=ESP_OK||n!=sizeof(stored_t)||entries[i].schema!=1||entries[i].id[36]!=0||!valid_uuid(entries[i].id)||entries[i].boot[36]!=0||!valid_uuid(entries[i].boot)){
-            entries[i].schema=0;lose();continue;
-        }
-        free_count--;
+        char k[8];key_for(i,k);stored_t item;size_t n=sizeof(item);
+        esp_err_t e=nvs_get_blob(handle,k,&item,&n);if(e==ESP_ERR_NVS_NOT_FOUND)continue;
+        if(e!=ESP_OK||n!=sizeof(item)||!ognivo_spool_store(i,&item))lose();
     }
     ESP_ERROR_CHECK(xTaskCreate(writer,"telemetry",4096,NULL,3,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
 }
 cJSON *spool_batch(void){
     if(!mutex||xSemaphoreTake(mutex,pdMS_TO_TICKS(100))!=pdTRUE)return NULL;
-    stored_t items[BATCH];unsigned n=0;
-    for(int i=0;i<SLOTS && n<BATCH;i++)if(entries[i].schema)items[n++]=entries[i];
+    stored_t items[BATCH];size_t n=ognivo_spool_offer(items,BATCH);
     xSemaphoreGive(mutex);if(!n)return NULL;
     cJSON *body=cJSON_CreateObject(),*records=cJSON_AddArrayToObject(body,"records");
     for(unsigned i=0;i<n;i++){
@@ -76,11 +76,11 @@ void spool_ack(const cJSON *ids){
     if(!mutex||!cJSON_IsArray(ids)||cJSON_GetArraySize(ids)>BATCH||xSemaphoreTake(mutex,pdMS_TO_TICKS(100))!=pdTRUE)return;
     cJSON *id=NULL;cJSON_ArrayForEach(id,ids){
         if(!cJSON_IsString(id))continue;
-        for(unsigned i=0;i<SLOTS;i++)if(entries[i].schema&&!strcmp(entries[i].id,id->valuestring)){
-            char k[8];key_for(i,k);
-            if(nvs_erase_key(handle,k)==ESP_OK&&nvs_commit(handle)==ESP_OK){entries[i].schema=0;free_count++;}
-            break;
-        }
+        int slot=ognivo_spool_ack_slot(id->valuestring);
+        if(slot<0)continue;
+        char k[8];key_for(slot,k);
+        esp_err_t erased=nvs_erase_key(handle,k);
+        if((erased==ESP_OK||erased==ESP_ERR_NVS_NOT_FOUND)&&nvs_commit(handle)==ESP_OK)ognivo_spool_erased(slot);
     }
     xSemaphoreGive(mutex);
 }

@@ -2,3 +2,9 @@
 name = "gateway-protocol"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc", "raw_value"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+time = { version = "0.3", default-features = false, features = ["parsing"] }

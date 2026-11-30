@@ -5,7 +5,7 @@ use gateway_protocol::wss::{self, MAX_MESSAGE_BYTES as MAX, SUBPROTOCOL};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     env, fs,
     io::{self, BufReader},
     sync::{Arc, Mutex},
@@ -93,49 +93,17 @@ fn tls(cert: &str, key: &str, ca: &str) -> Result<TlsAcceptor, Error> {
     .into())
 }
 
-#[derive(Deserialize)]
-struct Hello {
-    v: u8,
-    #[serde(rename = "type")]
-    kind: String,
-    id: String,
-    body: HelloBody,
-}
-#[derive(Deserialize)]
-struct HelloBody {
-    device_id: Uuid,
-    serial: String,
-    model: String,
-    fw_version: String,
-    hw_revision: String,
-    boot_id: Uuid,
-    supported_versions: Vec<u8>,
-    ports: Vec<String>,
-    capabilities: Vec<String>,
-    config_revision: u32,
-}
-fn validate_hello(text: &str, id: Uuid, serial: &str) -> Result<(Uuid, HelloBody), Error> {
-    let hello: Hello = serde_json::from_str(text)?;
-    let b = &hello.body;
-    if !wss::valid_envelope(hello.v, &hello.kind, &hello.id)
-        || hello.kind != "hello"
-        || b.device_id != id
-        || b.serial != serial
-        || b.model != gateway_protocol::MODEL
-        || !b.supported_versions.contains(&wss::VERSION)
-        || b.fw_version.is_empty()
-        || b.hw_revision.is_empty()
-        || b.boot_id.is_nil()
-        || !b
-            .ports
-            .iter()
-            .all(|p| matches!(p.as_str(), "rs232" | "rs485"))
-        || b.ports.iter().collect::<HashSet<_>>().len() != b.ports.len()
-        || b.capabilities.len() > 32
+fn validate_hello(text: &str, id: Uuid, serial: &str) -> Result<(Uuid, wss::Hello), Error> {
+    let envelope =
+        wss::Frame::decode(text.as_bytes(), MAX).map_err(|_| "invalid hello envelope")?;
+    let hello = envelope.hello().map_err(|_| "invalid hello")?;
+    if hello.device_id.parse::<Uuid>()? != id
+        || hello.serial != serial
+        || hello.boot_id.parse::<Uuid>()?.is_nil()
     {
-        return Err("invalid hello".into());
+        return Err("hello does not match device identity".into());
     }
-    Ok((hello.id.parse()?, hello.body))
+    Ok((envelope.id.parse()?, hello))
 }
 #[allow(clippy::result_large_err)]
 fn upgrade(req: &Request, mut res: Response) -> Result<Response, ErrorResponse> {
@@ -186,9 +154,17 @@ async fn serve(
     let (request, info) = validate_hello(&text, id, serial)?;
     let revision = info.config_revision;
     let generation = Uuid::new_v4();
-    let welcome = json!({"v":wss::VERSION,"type":"welcome","id":Uuid::new_v4(),"reply_to":request,"session_id":generation,"body":{
-        "telemetry":fleet.is_some(),"selected_version":wss::VERSION,"heartbeat_interval_s":20,"max_message_bytes":MAX,
-        "max_data_chunk_bytes":wss::MAX_CHUNK_BYTES,"max_open_channels":wss::MAX_OPEN_CHANNELS,"desired_config_revision":revision}});
+    let negotiated = wss::Welcome {
+        selected_version: wss::VERSION,
+        heartbeat_interval_s: 20,
+        max_message_bytes: MAX,
+        max_data_chunk_bytes: wss::MAX_CHUNK_BYTES,
+        max_open_channels: wss::MAX_OPEN_CHANNELS,
+        desired_config_revision: revision,
+        telemetry: fleet.is_some(),
+    };
+    let welcome = json!({"v":wss::VERSION,"type":"welcome","id":Uuid::new_v4(),"reply_to":request,"session_id":generation,"body":negotiated});
+    let session_id = generation.to_string();
     let (samples, _) = tokio::sync::broadcast::channel(32);
     let (work, mut requests) = tokio::sync::mpsc::channel::<meter::Operation>(8);
     let mut waiting: HashMap<Uuid, tokio::sync::oneshot::Sender<Value>> = HashMap::new();
@@ -224,10 +200,10 @@ async fn serve(
                     None|Some(Message::Close(_))=>break,
                     Some(Message::Ping(_) | Message::Pong(_))=>continue,
                     Some(Message::Text(txt))=>{
+                        let frame=wss::Frame::decode(txt.as_bytes(),MAX).map_err(|_|"invalid session envelope")?;
+                        frame.in_session(&session_id).map_err(|_|"invalid session id")?;
+                        frame.validate_relay_input().map_err(|_|"invalid device payload")?;
                         let msg:Value=serde_json::from_str(&txt)?;
-                        let version=msg["v"].as_u64().and_then(|v|u8::try_from(v).ok()).unwrap_or_default();
-                        if !wss::valid_envelope(version,msg["type"].as_str().unwrap_or_default(),msg["id"].as_str().unwrap_or_default()) ||
-                           msg["session_id"].as_str().and_then(|s|Uuid::parse_str(s).ok())!=Some(generation) {return Err("invalid session envelope".into());}
                         let response={let owners=sessions.lock().unwrap();
                         if owners.get(&id).is_none_or(|s|s.generation!=generation){return Err("superseded session".into());}
                         match msg["type"].as_str() {

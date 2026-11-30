@@ -1,13 +1,21 @@
-#![no_std]
+#![cfg_attr(not(feature = "idf-std"), no_std)]
 extern crate alloc;
+#[cfg(not(feature = "idf-std"))]
 mod allocator;
 mod channels;
+mod deadline;
+mod diagnostics;
+mod manifest;
 mod modbus;
+mod ota;
 mod port_access;
 mod settings;
+mod telemetry;
+mod web_access;
 mod wss;
 
 extern "C" {
+    #[cfg(not(feature = "idf-std"))]
     fn board_hardware_start();
     fn board_commissioning_unavailable();
     fn identity_init() -> bool;
@@ -19,19 +27,34 @@ extern "C" {
     fn service_ap_start();
     fn relay_start();
     fn ota_boot_health();
+    #[cfg(not(feature = "idf-std"))]
     fn abort() -> !;
 }
 
+#[cfg(not(feature = "idf-std"))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { abort() }
 }
 
+#[cfg(not(feature = "idf-std"))]
 #[no_mangle]
 pub extern "C" fn app_main() {
-    // ESP-IDF вызывает app_main один раз из своей главной задачи.
+    // ESP-IDF calls app_main once, after FreeRTOS startup.
     unsafe {
         board_hardware_start();
+        start_services();
+    }
+}
+
+/// Starts the firmware after board initialization.
+///
+/// # Safety
+///
+/// Call once with NVS, both UARTs and the Ethernet netif initialized. The
+/// hardware resources must outlive the firmware services.
+pub unsafe fn start_services() {
+    unsafe {
         let provisioned = identity_init();
         spool_start();
         ports_init();

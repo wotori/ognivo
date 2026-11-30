@@ -9,4 +9,8 @@ pub enum Port {
     Rs232,
     Rs485,
 }
+pub mod diagnostics;
+pub mod ota;
 pub mod serial;
+pub mod telemetry;
+pub mod web_access;

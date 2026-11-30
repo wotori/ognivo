@@ -231,3 +231,64 @@ mod tests {
         assert!(gate.claim(|| true, || panic!("unexpected unlock")));
     }
 }
+
+/// Тайминги локального шлюза. Драйвер предоставляет монотонное время и фактические настройки.
+pub const RAW_LEASE_MS: u64 = 60_000;
+pub const RTU_FIRST_BYTE_MS: u32 = 500;
+pub const EXCHANGE_INTERBYTE_MS: u32 = 30;
+pub const MAX_TX_MS: u32 = 5_000;
+
+pub struct LineTiming {
+    pub baud: u32,
+    pub data_bits: u8,
+    pub parity: bool,
+    pub stop_bits: u8,
+}
+
+impl LineTiming {
+    fn bits(&self) -> u32 {
+        1 + u32::from(self.data_bits) + u32::from(self.parity) + u32::from(self.stop_bits)
+    }
+
+    pub fn rtu_gap_ms(&self) -> u32 {
+        if self.baud > 19_200 {
+            return 2;
+        }
+        // Дополнительный тик учитывает округление vTaskDelay до границы текущего тика.
+        (3500 * self.bits()).div_ceil(self.baud.max(1)) + 1
+    }
+
+    pub fn wire_ms(&self, bytes: usize) -> u32 {
+        let bits = u64::from(self.bits()).saturating_mul(bytes as u64);
+        bits.saturating_mul(1000)
+            .div_ceil(u64::from(self.baud.max(1)))
+            .try_into()
+            .unwrap_or(u32::MAX)
+    }
+
+    pub fn allows_write(&self, bytes: usize) -> bool {
+        bytes != 0 && self.wire_ms(bytes).saturating_add(50) <= MAX_TX_MS
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    #[test]
+    fn slow_lines_bound_writes_and_respect_rtu_silence() {
+        let mut line = LineTiming {
+            baud: 9600,
+            data_bits: 8,
+            parity: false,
+            stop_bits: 1,
+        };
+        assert_eq!(line.rtu_gap_ms(), 5);
+        assert!(line.allows_write(4096));
+        line.baud = 300;
+        assert_eq!(line.wire_ms(8), 267);
+        assert_eq!(line.rtu_gap_ms(), 118);
+        assert!(!line.allows_write(4096));
+        line.baud = 115200;
+        assert_eq!(line.rtu_gap_ms(), 2);
+    }
+}

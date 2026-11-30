@@ -62,3 +62,369 @@ mod tests {
         assert!(!valid_limits(0, 16_384, 4096, 2));
     }
 }
+
+use alloc::{string::String, vec::Vec};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+#[derive(Debug, Deserialize)]
+pub struct Frame<'a> {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub kind: &'a str,
+    pub id: &'a str,
+    pub reply_to: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    #[serde(borrow)]
+    pub body: &'a RawValue,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WireError {
+    Size,
+    Json,
+    Envelope,
+    Payload,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Hello {
+    pub device_id: String,
+    pub serial: String,
+    pub model: String,
+    pub fw_version: String,
+    pub hw_revision: String,
+    pub boot_id: String,
+    pub supported_versions: Vec<u8>,
+    pub ports: Vec<Port>,
+    pub capabilities: Vec<String>,
+    pub config_revision: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Welcome {
+    pub selected_version: u8,
+    pub heartbeat_interval_s: u8,
+    pub max_message_bytes: usize,
+    pub max_data_chunk_bytes: usize,
+    pub max_open_channels: usize,
+    #[serde(default)]
+    pub telemetry: bool,
+    #[serde(default)]
+    pub desired_config_revision: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Port {
+    Rs232,
+    Rs485,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Raw,
+    Exchange,
+}
+
+#[derive(Deserialize)]
+struct SerialOpen<'a> {
+    #[serde(rename = "port_id")]
+    _port_id: Port,
+    #[serde(rename = "mode")]
+    _mode: Mode,
+    channel_id: &'a str,
+    lease_ms: u32,
+}
+
+#[derive(Deserialize)]
+struct Channel<'a> {
+    channel_id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct SerialData<'a> {
+    channel_id: &'a str,
+    seq: u32,
+    data_b64: &'a str,
+    profile_id: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SerialStatus {
+    Ok,
+    UnknownOutcome,
+}
+
+#[derive(Deserialize)]
+struct SerialResult<'a> {
+    channel_id: &'a str,
+    status: SerialStatus,
+    data_b64: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct Job<'a> {
+    job_id: &'a str,
+    expires_at: &'a str,
+    base_revision: Option<u32>,
+    target_job_id: Option<&'a str>,
+    config_revision: Option<u32>,
+    #[serde(borrow)]
+    config: Option<&'a RawValue>,
+    release_id: Option<&'a str>,
+    manifest_jws: Option<&'a str>,
+    download_token: Option<&'a str>,
+    https_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct JobResult<'a> {
+    job_id: &'a str,
+    state: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody<'a> {
+    code: &'a str,
+}
+
+#[derive(Deserialize)]
+struct TelemetryIds<'a> {
+    #[serde(borrow)]
+    record_ids: Vec<&'a str>,
+}
+
+fn body<T: for<'a> Deserialize<'a>>(raw: &RawValue) -> Result<T, WireError> {
+    serde_json::from_str(raw.get()).map_err(|_| WireError::Payload)
+}
+
+impl<'a> Frame<'a> {
+    pub fn decode(bytes: &'a [u8], limit: usize) -> Result<Self, WireError> {
+        if bytes.is_empty() || bytes.len() > limit.min(MAX_MESSAGE_BYTES) {
+            return Err(WireError::Size);
+        }
+        let frame: Self = serde_json::from_slice(bytes).map_err(|_| WireError::Json)?;
+        if !valid_envelope(frame.v, frame.kind, frame.id)
+            || frame.session_id.is_some_and(|id| !uuid(id))
+            || frame.reply_to.is_some_and(|id| !uuid(id))
+            || !frame.body.get().starts_with('{')
+        {
+            return Err(WireError::Envelope);
+        }
+        Ok(frame)
+    }
+
+    pub fn hello(&self) -> Result<Hello, WireError> {
+        if self.kind != "hello" || self.session_id.is_some() || self.reply_to.is_some() {
+            return Err(WireError::Envelope);
+        }
+        let hello: Hello = body(self.body)?;
+        let ports = &hello.ports;
+        if !uuid(&hello.device_id)
+            || !uuid(&hello.boot_id)
+            || hello.model != crate::MODEL
+            || !hello.supported_versions.contains(&VERSION)
+            || hello.serial.is_empty()
+            || hello.fw_version.is_empty()
+            || hello.hw_revision.is_empty()
+            || ports.len() > 2
+            || ports.len() == 2 && ports[0] == ports[1]
+            || hello.capabilities.len() > 32
+        {
+            return Err(WireError::Payload);
+        }
+        Ok(hello)
+    }
+
+    pub fn welcome(&self, request: &str) -> Result<Welcome, WireError> {
+        let welcome: Welcome = body(self.body)?;
+        if self.kind != "welcome"
+            || !valid_welcome(
+                self.v,
+                welcome.selected_version,
+                self.id,
+                self.session_id.unwrap_or_default(),
+                self.reply_to.unwrap_or_default(),
+                request,
+            )
+            || !valid_limits(
+                welcome.heartbeat_interval_s,
+                welcome.max_message_bytes,
+                welcome.max_data_chunk_bytes,
+                welcome.max_open_channels,
+            )
+        {
+            return Err(WireError::Envelope);
+        }
+        Ok(welcome)
+    }
+
+    pub fn in_session(&self, session: &str) -> Result<(), WireError> {
+        if self.session_id != Some(session) {
+            return Err(WireError::Envelope);
+        }
+        Ok(())
+    }
+
+    /// Проверяет данные, которые получает устройство, до передачи команде или UART.
+    pub fn validate_device_input(&self, chunk_limit: usize) -> Result<(), WireError> {
+        let raw = self.body.get();
+        let valid = match self.kind {
+            "serial.open" => {
+                let b: SerialOpen<'_> =
+                    serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                uuid(b.channel_id) && (100..=60_000).contains(&b.lease_ms)
+            }
+            "serial.close" => {
+                let b: Channel<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                uuid(b.channel_id)
+            }
+            "serial.data" | "serial.exchange" => self.validate_data(chunk_limit)?,
+            "telemetry.ack" => {
+                let b: TelemetryIds<'_> =
+                    serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                self.reply_to.is_some()
+                    && b.record_ids.len() <= 4
+                    && b.record_ids.iter().all(|id| uuid(id))
+            }
+            "status" => self.reply_to.is_some(),
+            "config.apply"
+            | "config.confirm"
+            | "config.cancel"
+            | "ota.start"
+            | "device.reboot"
+            | "diagnostics.collect" => {
+                let job: Job<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                let specific = match self.kind {
+                    "config.apply" => {
+                        job.base_revision.is_some()
+                            && job.config.is_some_and(|c| c.get().starts_with('{'))
+                    }
+                    "config.confirm" | "config.cancel" => {
+                        job.target_job_id.is_some_and(uuid) && job.config_revision.is_some()
+                    }
+                    "ota.start" => {
+                        job.release_id
+                            .is_some_and(|r| !r.is_empty() && r.len() <= 128)
+                            && job
+                                .manifest_jws
+                                .is_some_and(|jws| !jws.is_empty() && jws.len() <= 8192)
+                            && job.download_token.is_some_and(uuid)
+                            && job.https_port.is_some_and(|port| port != 0)
+                    }
+                    _ => true,
+                };
+                job.job_id == self.id && !job.expires_at.is_empty() && specific
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(WireError::Payload)
+        }
+    }
+
+    /// Проверяет данные устройства до маршрутизации к оператору или в хранилище.
+    pub fn validate_relay_input(&self) -> Result<(), WireError> {
+        let raw = self.body.get();
+        let valid = match self.kind {
+            "heartbeat" | "status" | "telemetry.batch" => true,
+            "serial.data" => self.validate_data(MAX_CHUNK_BYTES)?,
+            "serial.opened" | "serial.closed" => {
+                let b: Channel<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                self.reply_to.is_some() && uuid(b.channel_id)
+            }
+            "serial.result" => {
+                let b: SerialResult<'_> =
+                    serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                self.reply_to.is_some()
+                    && uuid(b.channel_id)
+                    && match b.status {
+                        SerialStatus::Ok => b.data_b64.is_none_or(|data| bounded_base64(data, 256)),
+                        SerialStatus::UnknownOutcome => b.data_b64.is_none(),
+                    }
+            }
+            "error" => {
+                let b: ErrorBody<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                self.reply_to.is_some() && !b.code.is_empty() && b.code.len() <= 64
+            }
+            "job.result" => {
+                let b: JobResult<'_> = serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
+                self.reply_to == Some(b.job_id) && !b.state.is_empty()
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(WireError::Payload)
+        }
+    }
+
+    fn validate_data(&self, chunk_limit: usize) -> Result<bool, WireError> {
+        let b: SerialData<'_> =
+            serde_json::from_str(self.body.get()).map_err(|_| WireError::Payload)?;
+        let limit = if self.kind == "serial.exchange" {
+            chunk_limit.min(256)
+        } else {
+            chunk_limit
+        };
+        Ok(uuid(b.channel_id)
+            && b.seq != u32::MAX
+            && bounded_base64(b.data_b64, limit)
+            && (self.kind != "serial.exchange"
+                || matches!(b.profile_id, Some("modbus.read" | "rs232.idle"))))
+    }
+}
+
+fn bounded_base64(encoded: &str, cap: usize) -> bool {
+    // Base64 без пробелов, с каноническим хвостом и точным декодированным размером.
+    if !encoded.is_ascii()
+        || encoded.is_empty()
+        || !encoded.len().is_multiple_of(4)
+        || encoded.len() > cap.div_ceil(3) * 4
+    {
+        return false;
+    }
+    let (main, tail) = encoded.split_at(encoded.len() - 4);
+    let mut decoded = [0_u8; 3];
+    main.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        && STANDARD
+            .decode_slice(tail, &mut decoded)
+            .is_ok_and(|n| main.len() / 4 * 3 + n <= cap)
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn session_commands_reject_duplicates_wrong_owners_and_overlong_payloads() {
+        let wire = br#"{"v":1,"type":"serial.data","id":"90d6dcd0-45d6-45a8-9d84-2ce106341bda","session_id":"42e8aed0-d636-47c5-86a6-497dc8b4f503","body":{"channel_id":"810fc64f-c28c-4a06-97e1-a5eafbe35965","seq":0,"data_b64":"AQI="}}"#;
+        let frame = Frame::decode(wire, MAX_MESSAGE_BYTES).unwrap();
+        assert!(frame
+            .in_session("42e8aed0-d636-47c5-86a6-497dc8b4f503")
+            .is_ok());
+        assert_eq!(
+            frame.in_session("810fc64f-c28c-4a06-97e1-a5eafbe35965"),
+            Err(WireError::Envelope)
+        );
+        assert!(frame.validate_device_input(2).is_ok());
+        assert_eq!(frame.validate_device_input(1), Err(WireError::Payload));
+        assert!(Frame::decode(wire, wire.len() - 1).is_err());
+        let duplicate = core::str::from_utf8(wire)
+            .unwrap()
+            .replace("\"seq\":0", "\"seq\":0,\"seq\":1");
+        assert!(Frame::decode(duplicate.as_bytes(), MAX_MESSAGE_BYTES)
+            .unwrap()
+            .validate_device_input(2)
+            .is_err());
+        assert!(!bounded_base64("AAAAAR==", 4));
+    }
+}
