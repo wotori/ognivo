@@ -1,3 +1,4 @@
+#include "ota.h"
 #include "diagnostics.h"
 #include "web_api.h"
 #include "identity.h"
@@ -211,7 +212,11 @@ static esp_err_t route(httpd_req_t *r){
         if(valid_uuid(id) && r->method==HTTP_POST&&!strcmp(part+36,"/confirm"))return config_action(r,"confirm",id);
         if(valid_uuid(id) && r->method==HTTP_DELETE&&!part[36])return config_action(r,"cancel",id);
     }
-    if(!strncmp(path,"/api/v1/jobs/",13)&&!write&&valid_uuid(path+13))return config_action(r,"job",path+13);
+    if(!strncmp(path,"/api/v1/firmware/jobs",21) && write)return ota_route(r);
+    if(!strncmp(path,"/api/v1/jobs/",13)&&!write&&valid_uuid(path+13)){
+        cJSON *item=ota_lookup(path+13);if(item)return api_json(r,200,item);
+        return config_action(r,"job",path+13);
+    }
     return api_error(r,404,"not_found");
 }
 void management_start(void){

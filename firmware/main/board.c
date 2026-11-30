@@ -4,6 +4,7 @@
 #include "identity.h"
 #include "settings.h"
 #include "service_ap.h"
+#include "ota.h"
 esp_netif_t *ethernet;
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -81,7 +82,8 @@ void board_start(void)
         bool provisioned = identity_init();
     ports_start();
     if (provisioned && settings_init()) { management_start(); service_ap_start(); relay_start(); }
-    else ESP_LOGW("commissioning","factory partition empty, management disabled");
+    else ESP_LOGW("commissioning","factory or runtime unavailable, management disabled");
+    ota_boot_health();
 }
 
 void app_main(void)
