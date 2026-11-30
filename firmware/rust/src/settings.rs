@@ -188,13 +188,33 @@ fn publish(value: Option<Applied>) {
     }
 }
 
-fn published() -> Option<Applied> {
+fn applied_snapshot() -> (Option<Applied>, u32) {
     unsafe {
         settings_snapshot_lock();
-        let value = *PUBLISHED.0.get();
+        let snapshot = (*PUBLISHED.0.get(), EPOCH.load(Ordering::Relaxed));
         settings_snapshot_unlock();
-        value
+        snapshot
     }
+}
+
+fn published() -> Option<Applied> {
+    applied_snapshot().0
+}
+
+pub struct RelaySettings {
+    pub hosts: [[u8; 128]; 2],
+    pub ports: [u16; 2],
+    pub epoch: u32,
+}
+
+pub fn relay_settings() -> Option<RelaySettings> {
+    let (applied, epoch) = applied_snapshot();
+    let applied = applied?;
+    Some(RelaySettings {
+        hosts: applied.hosts,
+        ports: applied.ports,
+        epoch,
+    })
 }
 
 fn program(value: Applied, previous: Option<Applied>) -> bool {
@@ -324,8 +344,7 @@ pub extern "C" fn settings_ready() -> bool {
     published().is_some()
 }
 
-#[no_mangle]
-pub extern "C" fn settings_epoch() -> u32 {
+pub fn settings_epoch() -> u32 {
     EPOCH.load(Ordering::Acquire)
 }
 

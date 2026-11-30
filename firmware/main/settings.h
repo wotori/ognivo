@@ -18,6 +18,5 @@ typedef struct {
     modbus_access_t modbus;
 } board_settings_t;
 bool settings_init(void);
-uint32_t settings_epoch(void);
 board_settings_t settings_current(void);
 bool settings_ready(void);

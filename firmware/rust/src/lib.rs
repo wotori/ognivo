@@ -33,7 +33,6 @@ extern "C" {
     fn settings_init() -> bool;
     fn management_start();
     fn service_ap_start();
-    fn relay_start();
     #[cfg(not(feature = "idf-std"))]
     fn abort() -> !;
 }
@@ -77,7 +76,7 @@ pub unsafe fn start_services() {
         // starts successfully. The relay and update operations wait for it.
         ota::boot_health(management_ready);
         if management_ready {
-            relay_start();
+            wss::start();
         } else {
             board_commissioning_unavailable();
         }

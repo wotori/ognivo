@@ -13,10 +13,10 @@ use gateway_protocol::{
 };
 use serde_json::Value;
 
-use crate::{command_store::CommandStore, diagnostics, ota, settings};
+use crate::{command_store::CommandStore, diagnostics, identity::trusted_time, ota, settings};
 
 extern "C" {
-    fn relay_command_time(now: &mut i64) -> bool;
+    fn relay_utc() -> i64;
     fn mbedtls_sha256(data: *const u8, count: usize, digest: *mut u8, sha224: c_int) -> c_int;
 }
 
@@ -45,10 +45,10 @@ fn config_result(id: &str, data: Option<Value>) -> JobReport {
 
 pub fn run(frame: &Frame<'_>, job: RemoteJob<'_>, relay_host: &CStr) -> JobReport {
     let id = frame.id;
-    let mut now = 0;
-    let Some(expires) = deadline::parse(job.expires_at).filter(|&expiry| {
-        (unsafe { relay_command_time(&mut now) }) && deadline::is_live(expiry, now)
-    }) else {
+    let now = unsafe { relay_utc() };
+    let Some(expires) = deadline::parse(job.expires_at)
+        .filter(|&expiry| trusted_time() && deadline::is_live(expiry, now))
+    else {
         return rejected(id, JobState::Expired, "deadline");
     };
     let Some(request) = journal_request(frame, expires) else {

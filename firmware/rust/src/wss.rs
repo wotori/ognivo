@@ -1,20 +1,22 @@
+mod transport;
+
 use alloc::vec::Vec;
-use core::ffi::{c_char, c_int, c_void, CStr};
-use gateway_protocol::wss::{
-    self, report::Heartbeat, Frame, Welcome, WireError, MAX_MESSAGE_BYTES,
+use core::ffi::{c_void, CStr};
+use gateway_protocol::wss::{self, report::Heartbeat, Frame, Welcome, MAX_MESSAGE_BYTES};
+
+use crate::{
+    channels::Channels, commands, identity, ota, reports::DeviceSnapshot, serial_io, settings,
+    telemetry,
 };
+use transport::Transport;
 
-use crate::{channels::Channels, commands, ota, reports::DeviceSnapshot, telemetry};
-
-type Buffer = [u8; MAX_MESSAGE_BYTES + 1];
+type Buffer = [u8; MAX_MESSAGE_BYTES];
 
 extern "C" {
     fn esp_timer_get_time() -> i64;
-    fn uuid_v4(out: *mut c_char);
-    fn settings_epoch() -> u32;
-    fn esp_transport_poll_read(ws: *mut c_void, timeout_ms: c_int) -> c_int;
-    fn relay_send_text(ws: *mut c_void, data: *const u8, len: usize) -> bool;
-    fn relay_receive(ws: *mut c_void, data: *mut u8, limit: usize, until: i64) -> usize;
+    fn relay_ethernet_ready() -> bool;
+    fn relay_spawn(task: extern "C" fn(*mut c_void));
+    fn relay_finish();
     fn relay_link_changed(online: bool);
 }
 
@@ -23,34 +25,11 @@ struct PacketId([u8; 37]);
 
 impl PacketId {
     fn new() -> Self {
-        let mut bytes = [0; 37];
-        unsafe { uuid_v4(bytes.as_mut_ptr().cast()) };
-        Self(bytes)
+        Self(identity::uuid())
     }
 
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.0[..36]).unwrap_or_default()
-    }
-}
-
-struct Transport(*mut c_void);
-
-impl Transport {
-    fn send(&self, packet: Result<Vec<u8>, WireError>) -> bool {
-        packet.is_ok_and(|packet| unsafe { relay_send_text(self.0, packet.as_ptr(), packet.len()) })
-    }
-
-    fn receive<'a>(
-        &self,
-        buffer: &'a mut Buffer,
-        limit: usize,
-        until: i64,
-    ) -> Result<Frame<'a>, WireError> {
-        let count = unsafe { relay_receive(self.0, buffer.as_mut_ptr(), limit, until) };
-        if count > limit {
-            return Err(WireError::Size);
-        }
-        Frame::decode(&buffer[..count], limit)
     }
 }
 
@@ -114,9 +93,13 @@ fn now() -> i64 {
     unsafe { esp_timer_get_time() }
 }
 
-fn session(transport: Transport, buffer: &mut Buffer, relay_host: &CStr) -> bool {
+fn session(
+    transport: Transport,
+    buffer: &mut Buffer,
+    relay_host: &CStr,
+    configuration_epoch: u32,
+) -> bool {
     let request = PacketId::new();
-    let configuration_epoch = unsafe { settings_epoch() };
     let snapshot = DeviceSnapshot::read();
     let boot_id = snapshot.boot_id();
     if !transport.send(wss::encode(
@@ -138,6 +121,9 @@ fn session(transport: Transport, buffer: &mut Buffer, relay_host: &CStr) -> bool
     let Some(session_id) = welcome.session_id.map(alloc::string::String::from) else {
         return false;
     };
+    if settings::settings_epoch() != configuration_epoch {
+        return false;
+    }
     let _online = Online::start();
     let channels = Channels::new(config.max_open_channels, config.max_data_chunk_bytes);
     let interval = config.heartbeat_interval_s;
@@ -209,7 +195,7 @@ impl ActiveSession<'_> {
 
     fn run(mut self, buffer: &mut Buffer) {
         let limit = self.config.max_message_bytes;
-        while unsafe { settings_epoch() } == self.configuration_epoch {
+        while settings::settings_epoch() == self.configuration_epoch {
             let time = now();
             self.channels.expire();
             if self.heartbeats.expired(time)
@@ -225,7 +211,7 @@ impl ActiveSession<'_> {
             }) {
                 break;
             }
-            let ready = unsafe { esp_transport_poll_read(self.transport.0, 10) };
+            let ready = self.transport.poll(10);
             if ready < 0 {
                 break;
             }
@@ -294,14 +280,87 @@ impl ActiveSession<'_> {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn ognivo_relay_session(
-    transport: *mut c_void,
-    buffer: &mut Buffer,
-    relay_host: *const c_char,
-) -> bool {
-    // C owns the transport and buffer for this synchronous session invocation.
-    session(Transport(transport), buffer, unsafe {
-        CStr::from_ptr(relay_host)
-    })
+struct Retry {
+    backoff_ms: u32,
+    use_backup: bool,
+}
+
+impl Retry {
+    const fn new() -> Self {
+        Self {
+            backoff_ms: 1_000,
+            use_backup: false,
+        }
+    }
+
+    fn endpoint(&mut self, has_backup: bool) -> usize {
+        if !has_backup {
+            return 0;
+        }
+        let selection = usize::from(self.use_backup);
+        self.use_backup = !self.use_backup;
+        selection
+    }
+
+    fn delay(&mut self, connected: bool, jitter: u32) -> u32 {
+        if connected {
+            self.backoff_ms = 1_000;
+        }
+        let wait = self.backoff_ms + jitter % 500;
+        self.backoff_ms = (self.backoff_ms * 2).min(60_000);
+        wait
+    }
+}
+
+pub fn start() {
+    unsafe { relay_spawn(task) };
+}
+
+extern "C" fn task(_: *mut c_void) {
+    let mut buffer = Vec::new();
+    if buffer.try_reserve_exact(MAX_MESSAGE_BYTES).is_err() {
+        unsafe { relay_finish() };
+        return;
+    }
+    buffer.resize(MAX_MESSAGE_BYTES, 0);
+    let buffer: &mut Buffer = buffer.as_mut_slice().try_into().expect("relay buffer size");
+    let mut retry = Retry::new();
+    loop {
+        let config = settings::relay_settings()
+            .filter(|_| identity::trusted_time() && (unsafe { relay_ethernet_ready() }));
+        let Some(config) = config else {
+            serial_io::delay(1_000);
+            continue;
+        };
+        let slot = retry.endpoint(config.hosts[1][0] != 0);
+        let connected = CStr::from_bytes_until_nul(&config.hosts[slot])
+            .ok()
+            .and_then(|host| {
+                let transport = Transport::connect(host, config.ports[slot])?;
+                Some(session(transport, buffer, host, config.epoch))
+            })
+            .unwrap_or(false);
+        let mut jitter = [0; 4];
+        identity::fill_random(&mut jitter);
+        serial_io::delay(retry.delay(connected, u32::from_ne_bytes(jitter)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Retry;
+
+    #[test]
+    fn alternates_provisioned_endpoints_and_caps_backoff() {
+        let mut retry = Retry::new();
+        assert_eq!(retry.endpoint(false), 0);
+        assert_eq!(retry.endpoint(true), 0);
+        assert_eq!(retry.endpoint(true), 1);
+        assert_eq!(retry.endpoint(true), 0);
+        for ms in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+            assert_eq!(retry.delay(false, 502), ms + 2);
+        }
+        assert_eq!(retry.delay(true, 0), 1_000);
+        assert_eq!(retry.delay(false, 0), 2_000);
+    }
 }

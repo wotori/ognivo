@@ -64,7 +64,7 @@ pub fn start() -> bool {
 }
 
 #[no_mangle]
-extern "C" fn trusted_time() -> bool {
+pub extern "C" fn trusted_time() -> bool {
     TIME_TRUSTED.load(Ordering::Acquire)
 }
 
