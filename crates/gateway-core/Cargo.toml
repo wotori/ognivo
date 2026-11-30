@@ -5,3 +5,7 @@ edition.workspace = true
 
 [dependencies]
 gateway-protocol = { path = "../gateway-protocol" }
+serde = { version = "1", default-features = false, features = ["derive","alloc"] }
+
+[dev-dependencies]
+serde_json = "1"

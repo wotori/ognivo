@@ -1,5 +1,6 @@
 #include "identity.h"
 #include "ports.h"
+#include "settings.h"
 #include <stdlib.h>
 #include <string.h>
 #include "cJSON.h"
@@ -85,7 +86,8 @@ static bool session(esp_transport_handle_t ws,char *buf)
     char build[17]; for (int i=0;i<8;i++) snprintf(build+2*i,3,"%02x",app->app_elf_sha256[i]);
     cJSON_AddStringToObject(b,"fw_version",app->version); cJSON_AddStringToObject(b,"build_id",build);
     cJSON_AddStringToObject(b,"boot_id",boot_id); cJSON_AddStringToObject(b,"uplink","ethernet");
-    cJSON_AddNumberToObject(b,"config_revision",0);
+    uint32_t config_epoch=settings_epoch();
+    cJSON_AddNumberToObject(b,"config_revision",settings_current().revision);
     const int v[]={1}; const char *ports[]={"rs232","rs485"}; const char *caps[]={"status"};
     cJSON_AddItemToObject(b,"supported_versions",cJSON_CreateIntArray(v,1));
     cJSON_AddItemToObject(b,"ports",cJSON_CreateStringArray(ports,2));
@@ -111,19 +113,22 @@ static bool session(esp_transport_handle_t ws,char *buf)
         ok=number(msg,"v")==1 && !strcmp(str_field(msg,"type"),"status") && !strcmp(str_field(msg,"session_id"),sid)
             && !strcmp(str_field(msg,"reply_to"),request);
         cJSON_Delete(msg); if (!ok) break;
-        vTaskDelay(pdMS_TO_TICKS(heartbeat*1000));
+        for (int i=0;i<heartbeat*10 && config_epoch==settings_epoch();i++) vTaskDelay(pdMS_TO_TICKS(100));
+        if (config_epoch!=settings_epoch()) break;
     }
     __atomic_store_n(&relay_online,false,__ATOMIC_RELEASE);
     return true;
 }
 static void relay_task(void *args)
 {
-    int backoff=1;
+    int backoff=1; unsigned next=0;
     char *buf=malloc(FRAME_LIMIT+1);
     if (!buf) {vTaskDelete(NULL);return;}
     for (;;) {
         esp_netif_ip_info_t ip;
         if (!trusted_time() || esp_netif_get_ip_info(ethernet,&ip)!=ESP_OK || !ip.ip.addr) {vTaskDelay(pdMS_TO_TICKS(1000));continue;}
+        board_settings_t cfg=settings_current();
+        unsigned selected=cfg.hosts[1][0]?next++%2:0;
         esp_transport_handle_t tls=esp_transport_ssl_init();
         esp_transport_handle_t ws=tls?esp_transport_ws_init(tls):NULL;
         if (ws) {
@@ -132,7 +137,7 @@ static void relay_task(void *args)
             esp_transport_ssl_set_client_key_data(tls,unit.client_key,strlen(unit.client_key));
             esp_transport_ws_set_path(ws,"/device/v1/connect");
             if (esp_transport_ws_set_subprotocol(ws,"meteor.gateway.v1")==ESP_OK &&
-                esp_transport_connect(ws,unit.relay_host,atoi(unit.relay_port),5000)==0 && session(ws,buf)) backoff=1;
+                esp_transport_connect(ws,cfg.hosts[selected],cfg.ports[selected],5000)==0 && session(ws,buf)) backoff=1;
             esp_transport_close(ws); esp_transport_destroy(ws);
         }
         if (tls) esp_transport_destroy(tls);

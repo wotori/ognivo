@@ -1,4 +1,7 @@
 #![no_std]
+extern crate alloc;
+mod allocator;
+mod settings;
 
 extern "C" {
     fn board_start();

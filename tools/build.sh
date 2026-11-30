@@ -8,7 +8,7 @@ if [[ -f "$root/.local/esp-env.sh" ]]; then source "$root/.local/esp-env.sh"; fi
 source "$IDF_PATH/export.sh" >/dev/null
 target=xtensa-esp32s3-none-elf
 export CARGO_TARGET_DIR="$root/target/xtensa"
-cargo +esp build --manifest-path firmware/rust/Cargo.toml --locked --release --target "$target" -Zbuild-std=core
+cargo +esp build --manifest-path firmware/rust/Cargo.toml --locked --release --target "$target" -Zbuild-std=core,alloc
 mkdir -p "$root/build/rust"
 cp "$CARGO_TARGET_DIR/$target/release/libognivo_device.a" "$root/build/rust/"
 idf.py -C firmware -B "$root/build" -D IDF_TARGET=esp32s3 build

@@ -1,6 +1,7 @@
 #include "board.h"
 #include "ports.h"
 #include "identity.h"
+#include "settings.h"
 esp_netif_t *ethernet;
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -75,7 +76,7 @@ void board_start(void)
     start_ethernet();
     bool provisioned = identity_init();
     ports_start();
-    if (provisioned) relay_start();
+    if (provisioned && settings_init()) relay_start();
     else ESP_LOGW("commissioning","factory partition empty, management disabled");
 }
 

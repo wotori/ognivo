@@ -1,4 +1,5 @@
 #include "ports.h"
+#include "settings.h"
 #include <errno.h>
 #include <string.h>
 #include "driver/uart.h"
@@ -44,12 +45,14 @@ int port_write(int p, const void *data, size_t len)
 int bus_rtu(int p, const uint8_t *tx, size_t len, uint8_t *reply, size_t cap)
 {
     uart_flush_input(p);
-    vTaskDelay(pdMS_TO_TICKS(5));
+    uint32_t baud=9600; uart_get_baudrate(p,&baud);
+    unsigned gap_ms=baud>19200?2:(42000+baud-1)/baud;
+    vTaskDelay(pdMS_TO_TICKS(gap_ms));
     if (port_write(p, tx, len) < 0) return -1;
     int n = port_read(p, reply, 1, 500);
     if (n == 1) {
         while ((size_t)n < cap) {
-            int got = port_read(p, reply+n, 1, 5);
+            int got = port_read(p, reply+n, 1, gap_ms);
             if (got <= 0) break;
             n += got;
         }
@@ -70,7 +73,7 @@ void board_sample(int status, int16_t t, uint16_t rh)
 static void poll_sensor(void *args)
 {
     for (;;) {
-        if (port_claim(2, 10)) { ognivo_sample(); port_release(2); }
+        if (port_claim(2, 10)) { if (!settings_ready() || settings_current().uart[1].enabled) ognivo_sample(); port_release(2); }
         vTaskDelay(pdMS_TO_TICKS(10000));
     }
 }
@@ -103,7 +106,7 @@ static void serve_modbus(int fd)
         int size = ognivo_tcp_length(req);
         if (size < 8 || size > sizeof(req) || recv_exact(fd,req+6,size-6)<0) break;
         if (!port_claim(2,250)) break;
-        int count = ognivo_modbus(req,size,reply);
+        int count = settings_ready() && settings_current().uart[1].enabled ? ognivo_modbus(req,size,reply) : -1;
         port_release(2);
         if (count <= 0 || !send_all(fd,reply,count)) break;
     }
@@ -111,6 +114,7 @@ static void serve_modbus(int fd)
 static void serve_raw(int fd)
 {
     if (!port_claim(1,0)) return;
+    if (!settings_ready() || !settings_current().uart[0].enabled) { port_release(1); return; }
     uart_flush_input(1);
     uint8_t buf[256];
     int64_t deadline = esp_timer_get_time()+60000000;

@@ -214,6 +214,8 @@ name = "gateway-core"
 version = "0.1.0"
 dependencies = [
  "gateway-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
