@@ -98,6 +98,14 @@ async def exercise(tmp):
                     result.update(status="ok",data_b64=base64.b64encode(expected).decode())
                 await ws.send(json.dumps(env(answer,result)|{"reply_to":message["id"],"session_id":sid}))
             assert await future==expected
+            record={"record_id":str(uuid.uuid4()),"boot_id":hello["body"]["boot_id"],"profile_id":"sht30","unit_id":1,"quality":"good","monotonic_ms":250,"utc_epoch":None,"temperature_c":23.7,"humidity_percent":53.6}
+            for _ in range(2):
+                packet=env("telemetry.batch",{"records":[record]})|{"session_id":sid}
+                await ws.send(json.dumps(packet));ack=json.loads(await ws.recv())
+                assert ack["type"]=="telemetry.ack" and ack["reply_to"]==packet["id"] and ack["body"]["record_ids"]==[record["record_id"]]
+            import sqlite3
+            with sqlite3.connect(tmp/"fleet.db") as db:assert db.execute("SELECT COUNT(*) FROM measurements").fetchone()[0]==1
+
         p.terminate();p.wait(4);p,url,wsurl=start()
         assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"
         assert http("GET",path)[1]["desired_revision"]==1

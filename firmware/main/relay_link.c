@@ -1,3 +1,4 @@
+#include "spool.h"
 #include "channels.h"
 #include "commands.h"
 #include "diagnostics.h"
@@ -100,6 +101,7 @@ static bool session(esp_transport_handle_t ws,char *buf)
     msg=receive(ws,buf,esp_timer_get_time()+5000000);
     b=cJSON_GetObjectItemCaseSensitive(msg,"body");
     int heartbeat=number(b,"heartbeat_interval_s");
+    bool telemetry=cJSON_IsTrue(cJSON_GetObjectItem(b,"telemetry"));char batch_id[37]={0};
     ok=number(msg,"v")==1 && !strcmp(str_field(msg,"type"),"welcome") && !strcmp(str_field(msg,"reply_to"),request)
         && valid_uuid(str_field(msg,"id")) && valid_uuid(str_field(msg,"session_id")) && number(b,"selected_version")==1
         && heartbeat>=1 && heartbeat<=60 && number(b,"max_message_bytes")>=512 && number(b,"max_message_bytes")<=FRAME_LIMIT
@@ -120,6 +122,12 @@ static bool session(esp_transport_handle_t ws,char *buf)
             cJSON_AddStringToObject(b,"boot_id",boot_id);cJSON_AddNumberToObject(b,"uptime_ms",now/1000);
             cJSON_AddItemToObject(b,"status",device_status());cJSON_AddItemToObject(b,"config",device_config());
             ok=send_message(ws,msg);cJSON_Delete(msg);if(!ok)break;
+            if(telemetry){
+                cJSON *batch=spool_batch();
+                if(batch){uuid_v4(batch_id);cJSON *packet=envelope("telemetry.batch",batch_id,sid);
+                    cJSON_AddItemToObject(packet,"body",batch);ok=send_message(ws,packet);cJSON_Delete(packet);if(!ok)break;
+                }
+            }
             next=now+(int64_t)heartbeat*1000000;
         }
         int ready=esp_transport_poll_read(ws,100);if(ready<0)break;if(!ready)continue;
@@ -128,7 +136,11 @@ static bool session(esp_transport_handle_t ws,char *buf)
             cJSON_Delete(command);break;
         }
         const char *kind=str_field(command,"type");
-        if(!strcmp(kind,"status")){
+        if(!strcmp(kind,"telemetry.ack")){
+            if(batch_id[0]&&!strcmp(str_field(command,"reply_to"),batch_id)){
+                spool_ack(cJSON_GetObjectItem(cJSON_GetObjectItem(command,"body"),"record_ids"));batch_id[0]=0;
+            }
+        }else if(!strcmp(kind,"status")){
             const char *reply_to=str_field(command,"reply_to");
             for(int i=0;i<3;i++)if(heartbeat_requests[i][0]&&!strcmp(heartbeat_requests[i],reply_to)){
                 last_ack=esp_timer_get_time();heartbeat_requests[i][0]=0;break;

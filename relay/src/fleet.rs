@@ -126,6 +126,44 @@ impl Fleet {
             params![status.to_string(),report.map(Value::to_string),report.map(|s|s["active_config"].to_string()),id.to_string()])?;
         Ok(())
     }
+    pub fn store_batch(&self, id: Uuid, body: &Value) -> Result<Vec<Uuid>, Error> {
+        let records = body["records"].as_array().ok_or("missing batch")?;
+        if records.is_empty() || records.len() > 16 {
+            return Err("invalid batch size".into());
+        }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let mut ids = Vec::new();
+        for record in records {
+            let key: Uuid = serde_json::from_value(record["record_id"].clone())?;
+            let _: Uuid = serde_json::from_value(record["boot_id"].clone())?;
+            if record["profile_id"] != "sht30"
+                || record["unit_id"] != 1
+                || !record["monotonic_ms"].is_u64()
+                || !matches!(record["quality"].as_str(), Some("good" | "read_error"))
+            {
+                return Err("invalid measurement".into());
+            }
+            let bytes = record.to_string();
+            let rows = tx.execute(
+                "INSERT OR IGNORE INTO measurements(device,record,payload) VALUES(?,?,?)",
+                params![id.to_string(), key.to_string(), &bytes],
+            )?;
+            if rows == 0 {
+                let saved: String = tx.query_row(
+                    "SELECT payload FROM measurements WHERE device=? AND record=?",
+                    params![id.to_string(), key.to_string()],
+                    |r| r.get(0),
+                )?;
+                if bytes != saved {
+                    return Err("measurement ID conflict".into());
+                }
+            }
+            ids.push(key);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
     pub fn offline(&self, id: Uuid) -> Result<(), Error> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
@@ -403,6 +441,7 @@ pub async fn start(
     let db = Connection::open(&opts.database)?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
        CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,status TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,desired TEXT,report TEXT);
+       CREATE TABLE IF NOT EXISTS measurements(device TEXT,record TEXT,payload TEXT NOT NULL,PRIMARY KEY(device,record));
        CREATE TABLE IF NOT EXISTS jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,result TEXT,PRIMARY KEY(device,id));
        UPDATE devices SET status=json_set(status,'$.link','offline');
        UPDATE jobs SET state='unknown_outcome' WHERE state='applying';")?;

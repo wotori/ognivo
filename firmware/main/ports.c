@@ -1,3 +1,4 @@
+#include "spool.h"
 #include "ports.h"
 #include "settings.h"
 #include "identity.h"
@@ -67,6 +68,7 @@ int bus_rtu(int p, const uint8_t *tx, size_t len, uint8_t *reply, size_t cap)
 
 void board_sample(int status, int16_t t, uint16_t rh)
 {
+    spool_sample(status,t,rh);
     if (status == 0) ESP_LOGI("sht30", "temperature_x10=%d humidity_x10=%u", (int)t, (unsigned)rh);
     else ESP_LOGD("sht30", "no valid sample");
 }

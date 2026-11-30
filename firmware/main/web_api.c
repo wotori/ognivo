@@ -1,3 +1,4 @@
+#include "spool.h"
 #include "commands.h"
 #include "ota.h"
 #include "diagnostics.h"
@@ -133,6 +134,7 @@ cJSON *device_status(void){
     cJSON *s=cJSON_CreateObject();cJSON_AddStringToObject(s,"device_id",unit.id);cJSON_AddStringToObject(s,"serial",unit.serial);
     cJSON_AddStringToObject(s,"fw_version",esp_app_get_description()->version);cJSON_AddStringToObject(s,"hw_revision","bench-1");
     cJSON_AddStringToObject(s,"active_slot",slot->label);
+    cJSON_AddNumberToObject(s,"dropped_measurements",spool_dropped());
     cJSON_AddNumberToObject(s,"active_config_revision",settings_current().revision);
     cJSON_AddStringToObject(s,"link",__atomic_load_n(&relay_online,__ATOMIC_ACQUIRE)?"online":"offline");
     cJSON_AddStringToObject(s,"time_quality",trusted_time()?"trusted":"unknown");cJSON_AddNullToObject(s,"observed_at");

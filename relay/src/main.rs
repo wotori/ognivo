@@ -187,7 +187,7 @@ async fn serve(
     let revision = info.config_revision;
     let generation = Uuid::new_v4();
     let welcome = json!({"v":1,"type":"welcome","id":Uuid::new_v4(),"reply_to":request,"session_id":generation,"body":{
-        "selected_version":1,"heartbeat_interval_s":20,"max_message_bytes":MAX,"max_data_chunk_bytes":4096,
+        "telemetry":fleet.is_some(),"selected_version":1,"heartbeat_interval_s":20,"max_message_bytes":MAX,"max_data_chunk_bytes":4096,
         "max_open_channels":2,"desired_config_revision":revision}});
     let (work, mut requests) = tokio::sync::mpsc::channel::<meter::Operation>(8);
     let mut waiting: HashMap<Uuid, tokio::sync::oneshot::Sender<Value>> = HashMap::new();
@@ -245,6 +245,10 @@ async fn serve(
                                     if let Some(tx)=waiting.remove(&k){let _=tx.send(msg.clone());}
                                 }
                                 vec![]
+                            }
+                            Some("telemetry.batch")=>{
+                                let f=fleet.as_ref().ok_or("telemetry not negotiated")?;let ids=f.store_batch(id,&msg["body"])?;
+                                vec![json!({"v":1,"type":"telemetry.ack","id":Uuid::new_v4(),"session_id":generation,"reply_to":msg["id"],"body":{"record_ids":ids}})]
                             }
                             Some("job.result")=>{if let Some(f)=&fleet{f.result(id,&msg)?;}vec![]},
                             _=>return Err("unsupported operation".into()),

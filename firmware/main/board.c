@@ -1,3 +1,4 @@
+#include "spool.h"
 #include "diagnostics.h"
 #include "board.h"
 #include "ports.h"
@@ -80,6 +81,7 @@ void board_start(void)
     start_ethernet();
     diag_event(DIAG_BOOT,true);
         bool provisioned = identity_init();
+    spool_start();
     ports_start();
     if (provisioned && settings_init()) { management_start(); service_ap_start(); relay_start(); }
     else ESP_LOGW("commissioning","factory or runtime unavailable, management disabled");
