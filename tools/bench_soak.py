@@ -92,6 +92,29 @@ def flag(value):
     return value
 
 
+def storage_usage(storage):
+    card = storage["microsd"]
+    state = card["state"]
+    if state not in ("disabled", "unavailable", "ready", "invalid_journal", "io_error"):
+        raise ValueError("invalid microSD state")
+    capacity = count(card["capacity"])
+    microsd = {"state": state, "capacity": capacity}
+    if state == "ready":
+        queued = count(card["queued"])
+        if not capacity or queued > capacity:
+            raise ValueError("invalid microSD occupancy")
+        microsd["queued"] = queued
+    elif capacity or "queued" in card:
+        raise ValueError("inaccessible microSD reported space or occupancy")
+    observation = {"nvs_capacity": count(storage["nvs_capacity"]), "microsd": microsd}
+    if "nvs_queued" in storage:
+        queued = count(storage["nvs_queued"])
+        if queued > observation["nvs_capacity"]:
+            raise ValueError("invalid NVS occupancy")
+        observation["nvs_queued"] = queued
+    return observation
+
+
 def verify_identity(status, baseline, image):
     observed = (
         fingerprint(uuid.UUID(status["device_id"]).bytes), status["hw_revision"],
@@ -129,6 +152,8 @@ def management(gateway, password, baseline, image):
         observation["uart"] = {
             port: {name: count(diag[port][name]) for name in COUNTERS} for port in EXCHANGES
         }
+        if "telemetry_storage" in diag:
+            observation["telemetry_storage"] = storage_usage(diag["telemetry_storage"])
     except BenchChanged:
         raise
     except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:

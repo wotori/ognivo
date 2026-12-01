@@ -10,7 +10,7 @@ use core::{
 };
 use gateway_core::telemetry::{Queue, Slot};
 use gateway_protocol::wss::{
-    report::{Measurement, MeasurementQuality, TelemetryBatch},
+    report::{Measurement, MeasurementQuality, SupportTelemetryStorage, TelemetryBatch},
     uuid,
 };
 
@@ -144,18 +144,20 @@ fn lose() {
     });
 }
 
-pub fn queue_usage() -> (u16, Option<u16>) {
-    if !STORAGE_OPEN.load(Ordering::Acquire) {
-        return (0, None);
+pub fn queue_usage() -> SupportTelemetryStorage {
+    let (nvs_capacity, nvs_queued) = if STORAGE_OPEN.load(Ordering::Acquire) {
+        Access::take(0).map_or((SLOTS as u16, None), |mut access| {
+            let queue = access.queue();
+            (queue.capacity() as u16, Some(queue.occupied() as u16))
+        })
+    } else {
+        (0, None)
+    };
+    SupportTelemetryStorage {
+        nvs_capacity,
+        nvs_queued,
+        microsd: card::usage(),
     }
-    let (card_capacity, card_waiting) = card::usage();
-    Access::take(0).map_or((SLOTS as u16 + card_capacity, None), |mut access| {
-        let queue = access.queue();
-        (
-            queue.capacity() as u16 + card_capacity,
-            Some(queue.occupied() as u16 + card_waiting),
-        )
-    })
 }
 
 #[no_mangle]

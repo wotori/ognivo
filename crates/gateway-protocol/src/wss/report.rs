@@ -219,9 +219,37 @@ pub struct SupportDiagnostics {
     pub telemetry_capacity: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub telemetry_queued: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry_storage: Option<SupportTelemetryStorage>,
     pub dropped_measurements: u32,
     pub rs232: SupportPort,
     pub rs485: SupportPort,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SupportTelemetryStorage {
+    pub nvs_capacity: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nvs_queued: Option<u16>,
+    pub microsd: SupportMicroSd,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SupportMicroSd {
+    pub state: MicroSdState,
+    pub capacity: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicroSdState {
+    Disabled,
+    Unavailable,
+    Ready,
+    InvalidJournal,
+    IoError,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

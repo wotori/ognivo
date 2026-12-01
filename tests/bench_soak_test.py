@@ -93,6 +93,10 @@ class BenchSoakTest(unittest.TestCase):
             "schema_version": 1, "ethernet_up": True, "relay_online": False, "time_trusted": True,
             "effective_config_revision": BASELINE["revision"], "active_slot": BASELINE["slot"],
             **{port: dict.fromkeys(bench_soak.COUNTERS, 0) for port in bench_soak.EXCHANGES},
+            "telemetry_storage": {
+                "nvs_capacity": 96, "nvs_queued": 88,
+                "microsd": {"state": "ready", "capacity": 32768, "queued": 5, "cid": "private-card"},
+            },
             "do_not_export": "internal.example",
         }
         gateway = Mock()
@@ -105,6 +109,10 @@ class BenchSoakTest(unittest.TestCase):
         gateway.login.assert_called_once_with("bench-password")
         self.assertIs(observation["relay_online"], False)
         self.assertEqual(observation["minimum_internal_bytes"], 200)
+        self.assertEqual(observation["telemetry_storage"], {
+            "nvs_capacity": 96, "nvs_queued": 88,
+            "microsd": {"state": "ready", "capacity": 32768, "queued": 5},
+        })
         self.assertNotIn("site-identifier", str(observation))
         self.assertNotIn("internal.example", str(observation))
         self.assertNotIn("private", str(observation))
@@ -113,6 +121,14 @@ class BenchSoakTest(unittest.TestCase):
         gateway.login.side_effect = bench_soak.HttpStatus("POST", "/api/v1/session", 401)
         with self.assertRaisesRegex(bench_soak.BenchChanged, "rejected renewal"):
             bench_soak.management(gateway, "bench-password", BASELINE, IMAGE)
+
+    def test_storage_observation_omits_inaccessible_queues_and_rejects_impossible_counts(self):
+        storage = {"nvs_capacity": 96, "microsd": {"state": "invalid_journal", "capacity": 0}}
+        self.assertEqual(bench_soak.storage_usage(storage), storage)
+        with self.assertRaisesRegex(ValueError, "inaccessible microSD"):
+            bench_soak.storage_usage(storage | {"microsd": storage["microsd"] | {"queued": 0}})
+        with self.assertRaisesRegex(ValueError, "invalid NVS occupancy"):
+            bench_soak.storage_usage(storage | {"nvs_queued": 97})
 
     def test_unexpected_application_or_config_yields_terminal_evidence(self):
         for stage in ("sample", "final"):

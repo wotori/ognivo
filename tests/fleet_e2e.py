@@ -308,8 +308,13 @@ async def exercise(tmp):
             assert json.loads(await ws.recv())["id"] == diagnostic_job
             support = json.loads((Path(__file__).parent / "fixtures" / "support-report.json").read_text())
             events = support["events"]
+            storage = support["diagnostics"]["telemetry_storage"]
+            diagnostic = support["diagnostics"] | {
+                "hostname": "private.test",
+                "telemetry_storage": storage | {"microsd": storage["microsd"] | {"cid": "private-card"}},
+            }
             result = env("job.result", {"job_id": diagnostic_job, "state": "succeeded",
-                "diagnostics": support["diagnostics"] | {"hostname": "private.test"},
+                "diagnostics": diagnostic,
                 "events": events + [{"code": "private.test", "level": "info", "monotonic_ms": 300}]})
             await ws.send(json.dumps(result | {"session_id": sid, "reply_to": diagnostic_job}))
             await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))

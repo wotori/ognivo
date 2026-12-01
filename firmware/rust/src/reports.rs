@@ -97,7 +97,7 @@ impl From<PortSnapshot> for PortStatus {
 impl DeviceSnapshot {
     pub fn support(&self) -> SupportDiagnostics {
         let [rs232, rs485] = self.ports.map(PortSnapshot::support);
-        let (telemetry_capacity, telemetry_queued) = crate::telemetry::queue_usage();
+        let telemetry = crate::telemetry::queue_usage();
         let relay_position = crate::wss::active_relay_position();
         let utc = crate::identity::utc();
         let [local_certificate, relay_client_certificate] =
@@ -123,8 +123,11 @@ impl DeviceSnapshot {
                 _ => SupportSlot::Unknown,
             },
             ota_state: crate::ota::diagnostic_state(),
-            telemetry_capacity,
-            telemetry_queued,
+            telemetry_capacity: telemetry.nvs_capacity + telemetry.microsd.capacity,
+            telemetry_queued: telemetry
+                .nvs_queued
+                .map(|queued| queued + telemetry.microsd.queued.unwrap_or_default()),
+            telemetry_storage: Some(telemetry),
             dropped_measurements: self.dropped,
             rs232,
             rs485,

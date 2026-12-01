@@ -1309,9 +1309,23 @@ export interface components {
             ota_state?: "awaiting_image" | "receiving" | "staged" | "rebooting" | "succeeded" | "failed" | "rolled_back";
             telemetry_capacity: number;
             telemetry_queued?: number;
+            telemetry_storage?: components["schemas"]["SupportTelemetryStorage"];
             dropped_measurements: number;
             rs232: components["schemas"]["SupportPort"];
             rs485: components["schemas"]["SupportPort"];
+        };
+        SupportTelemetryStorage: {
+            /** @description Число доступных слотов NVS. Если очередь занята, указывается штатная ёмкость. */
+            nvs_capacity: number;
+            /** @description Записи в NVS, включая ожидающие записи во Flash. Поле опускается, если очередь занята или не открылась. */
+            nvs_queued?: number;
+            microsd: {
+                /** @enum {unknown} */
+                state: "disabled" | "unavailable" | "ready" | "invalid_journal" | "io_error";
+                capacity: number;
+                /** @description Число записей доступного журнала. Для недоступной карты поле опускается. */
+                queued?: number;
+            };
         };
         /**
          * @description Состояние срока действия загруженного сертификата по доверенным часам устройства.

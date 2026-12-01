@@ -7,7 +7,10 @@ use gateway_core::{
 use gateway_protocol::{
     deadline,
     wss::{
-        report::{ConfigReport, JobReport, JobState, SUPPORT_JOB_EVENTS},
+        report::{
+            ConfigReport, JobReport, JobState, MicroSdState, SupportMicroSd,
+            SupportTelemetryStorage, SUPPORT_JOB_EVENTS,
+        },
         Frame, RemoteCommand, RemoteJob,
     },
 };
@@ -112,19 +115,41 @@ fn journal_result(result: &JobReport) -> Result<alloc::vec::Vec<u8>, serde_json:
             .take_while(|event| event.previous_boot)
             .count()
     });
-    if restored == 0 {
+    let storage = result
+        .diagnostics
+        .as_ref()
+        .and_then(|diagnostics| diagnostics.telemetry_storage.as_ref());
+    if restored == 0 && storage.is_none() {
         return serde_json::to_vec(result);
     }
-    // The snapshots are oldest first. Record the historical prefix once in NVS.
     let mut stored = serde_json::to_value(result)?;
-    if let Some(events) = stored["events"].as_array_mut() {
-        for event in events.iter_mut().take(restored) {
-            if let Some(event) = event.as_object_mut() {
-                event.remove("previous_boot");
+    if restored > 0 {
+        // The snapshots are oldest first. Record the historical prefix once in NVS.
+        if let Some(events) = stored["events"].as_array_mut() {
+            for event in events.iter_mut().take(restored) {
+                if let Some(event) = event.as_object_mut() {
+                    event.remove("previous_boot");
+                }
             }
         }
+        stored["previous_boot_events"] = restored.into();
     }
-    stored["previous_boot_events"] = restored.into();
+    if let Some(storage) = storage {
+        // Keep the existing journal size and all events. Older firmware can still
+        // replay the aggregate counters and ignores the optional storage tuple.
+        let diagnostics = &mut stored["diagnostics"];
+        diagnostics
+            .as_object_mut()
+            .unwrap()
+            .remove("telemetry_storage");
+        diagnostics["storage"] = serde_json::to_value((
+            storage.nvs_capacity,
+            storage.nvs_queued,
+            storage.microsd.state,
+            storage.microsd.capacity,
+            storage.microsd.queued,
+        ))?;
+    }
     serde_json::to_vec(&stored)
 }
 
@@ -137,6 +162,30 @@ fn replay_result(data: &[u8]) -> Option<JobReport> {
             event
                 .as_object_mut()?
                 .insert("previous_boot".into(), Value::Bool(true));
+        }
+    }
+    if let Some(diagnostics) = stored.get_mut("diagnostics").and_then(Value::as_object_mut) {
+        if let Some(storage) = diagnostics.remove("storage") {
+            let (nvs_capacity, nvs_queued, state, capacity, queued): (
+                u16,
+                Option<u16>,
+                MicroSdState,
+                u16,
+                Option<u16>,
+            ) = serde_json::from_value(storage).ok()?;
+            diagnostics.insert(
+                "telemetry_storage".into(),
+                serde_json::to_value(SupportTelemetryStorage {
+                    nvs_capacity,
+                    nvs_queued,
+                    microsd: SupportMicroSd {
+                        state,
+                        capacity,
+                        queued,
+                    },
+                })
+                .ok()?,
+            );
         }
     }
     serde_json::from_value(stored).ok()
@@ -246,6 +295,12 @@ mod tests {
         diagnostics.effective_config_revision = u32::MAX;
         diagnostics.telemetry_queued = Some(u16::MAX);
         diagnostics.telemetry_capacity = u16::MAX;
+        let storage = diagnostics.telemetry_storage.as_mut().unwrap();
+        storage.nvs_capacity = u16::MAX;
+        storage.nvs_queued = Some(u16::MAX);
+        storage.microsd.state = MicroSdState::InvalidJournal;
+        storage.microsd.capacity = u16::MAX;
+        storage.microsd.queued = Some(u16::MAX);
         diagnostics.dropped_measurements = u32::MAX;
         for port in [&mut diagnostics.rs232, &mut diagnostics.rs485] {
             port.rx_bytes = u64::MAX;
@@ -283,5 +338,23 @@ mod tests {
             serde_json::to_value(restored).unwrap(),
             serde_json::to_value(&report).unwrap()
         );
+        assert!(serde_json::from_slice::<JobReport>(&stored)
+            .unwrap()
+            .diagnostics
+            .unwrap()
+            .telemetry_storage
+            .is_none());
+
+        let mut previous = serde_json::to_value(&report).unwrap();
+        previous["diagnostics"]
+            .as_object_mut()
+            .unwrap()
+            .remove("telemetry_storage");
+        assert!(replay_result(&serde_json::to_vec(&previous).unwrap())
+            .unwrap()
+            .diagnostics
+            .unwrap()
+            .telemetry_storage
+            .is_none());
     }
 }
