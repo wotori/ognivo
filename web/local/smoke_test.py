@@ -29,6 +29,9 @@ LINE_OVERRIDE = {
     "rx": {"baud_rate": 9600, "data_bits": 8, "parity": "none", "stop_bits": 1},
     "tx": {"baud_rate": 19200, "data_bits": 7, "parity": "even", "stop_bits": 2},
 }
+SERIAL_NUMBER = 0xFEDCBA98
+CUSTOM_ID = "AABBCCDDEEFF00112233445566778899"
+SERIAL_PREAMBLE = SERIAL_NUMBER.to_bytes(4, "little").hex() + CUSTOM_ID + "00" * 16
 RESERVE_PROFILES = [
     {"enabled": False, "port": "rs485", "protocol": "modbus_tcp",
      "transport": {"mode": "client", "addresses": [{"host": f"reserve-{index}.test", "port": 4201}]}}
@@ -135,7 +138,7 @@ def main():
                               "addresses": [{"host": "meter.test", "port": 4002}]},
                 "frame": {"idle_ms": 150, "max_bytes": 256, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
                 "utc_windows": [{"start_minute": 555, "end_minute": 630}],
-                "identification_hex": "aa52", "serial": LINE_OVERRIDE,
+                "identification_hex": SERIAL_PREAMBLE, "serial": LINE_OVERRIDE,
                 "identification_ack": {"expected_hex": "a0b1c2", "timeout_ms": 800},
             }
             assert state["candidate"]["connections"][1:] == RESERVE_PROFILES
@@ -248,8 +251,9 @@ def main():
             page.locator('[name="tcp0.mode"]').select_option("client")
             page.locator('[name="tcp0.addresses"]').fill("meter.test:4002")
             page.locator('[name="tcp0.hours"]').fill("09:15-10:30")
-            page.locator('[name="tcp0.identity"]').select_option("hex")
-            page.locator('[name="tcp0.identification_hex"]').fill("aa52")
+            page.locator('[name="tcp0.identity"]').select_option(label="Серийный номер и HEX")
+            page.locator('[name="tcp0.serial_number"]').fill(str(SERIAL_NUMBER))
+            page.locator('[name="tcp0.custom_id_hex"]').fill(CUSTOM_ID)
             page.locator('[name="tcp0.ack_hex"]').fill("a0b1c2")
             page.locator('[name="tcp0.ack_timeout_ms"]').fill("800")
             page.locator('[name="tcp0.max_wait_ms"]').fill("1500")
@@ -314,6 +318,9 @@ def main():
             assert page.locator('[name="tcp0.hours"]').input_value() == "09:15–10:30"
             assert page.locator('[name="tcp0.delimiter_hex"]').input_value() == "0d0a"
             assert page.locator('[name="tcp0.network"]').input_value() == "ethernet_then_lte"
+            assert page.locator('[name="tcp0.identity"]').input_value() == "serial_hex"
+            assert page.locator('[name="tcp0.serial_number"]').input_value() == str(SERIAL_NUMBER)
+            assert page.locator('[name="tcp0.custom_id_hex"]').input_value() == CUSTOM_ID
             assert page.locator('[name="tcp0.ack_hex"]').input_value() == "a0b1c2"
             assert page.locator('[name="tcp0.ack_timeout_ms"]').input_value() == "800"
             assert page.locator('[name="tcp0.tx.baud_rate"]').input_value() == "19200"

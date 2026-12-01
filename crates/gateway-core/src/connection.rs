@@ -10,6 +10,9 @@ pub const MAX_WAKE_SECONDS: i64 = 300;
 pub const MAX_DIRECT_SOCKETS: u8 = 8;
 pub const MAX_ADDRESSES: usize = 8;
 pub const MAX_RAW_FRAME: usize = 1024;
+/// Key used only when importing a configuration from an older build.
+#[doc(hidden)]
+pub const PREVIOUS_SERIAL_HEX_KEY: &str = "eldis_serial_hex";
 const MAX_RAW_DELIMITER_BYTES: usize = 16;
 pub const MAX_PREAMBLE_BYTES: usize = 192;
 pub const MAX_IDENTIFICATION_ACK_BYTES: usize = 64;
@@ -17,7 +20,7 @@ const MINUTES_PER_DAY: u16 = 1440;
 const MAX_UTC_WINDOWS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ConnectionInput")]
 pub struct Connection {
     pub enabled: bool,
     pub port: Port,
@@ -34,9 +37,50 @@ pub struct Connection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identification_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eldis_serial_hex: Option<EldisSerialHex>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identification_ack: Option<IdentificationAck>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectionInput {
+    enabled: bool,
+    port: Port,
+    protocol: Protocol,
+    transport: Transport,
+    #[serde(default)]
+    utc_hours: Vec<u8>,
+    #[serde(default)]
+    utc_windows: Vec<UtcWindow>,
+    frame: Option<RawFrame>,
+    serial: Option<RawSerial>,
+    identification_hex: Option<String>,
+    #[serde(rename = "eldis_serial_hex")]
+    previous_serial_hex: Option<SerialHex>,
+    identification_ack: Option<IdentificationAck>,
+}
+
+impl TryFrom<ConnectionInput> for Connection {
+    type Error = &'static str;
+
+    fn try_from(input: ConnectionInput) -> Result<Self, Self::Error> {
+        let identification_hex = match (input.identification_hex, input.previous_serial_hex) {
+            (Some(_), Some(_)) => return Err("multiple identification formats"),
+            (None, Some(previous)) => Some(previous.to_hex().ok_or("invalid serial preamble")?),
+            (hex, None) => hex,
+        };
+        Ok(Self {
+            enabled: input.enabled,
+            port: input.port,
+            protocol: input.protocol,
+            transport: input.transport,
+            utc_hours: input.utc_hours,
+            utc_windows: input.utc_windows,
+            frame: input.frame,
+            serial: input.serial,
+            identification_hex,
+            identification_ack: input.identification_ack,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,24 +196,28 @@ impl SerialFormat {
     }
 }
 
-/// Legacy "Serial number + HEX" profile accepted by the METEOR reader.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// Input-only conversion of the structured field in older configuration snapshots.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct EldisSerialHex {
-    pub serial_number: u32,
-    pub custom_id_hex: String,
+struct SerialHex {
+    serial_number: u32,
+    custom_id_hex: String,
 }
 
-impl EldisSerialHex {
-    pub fn encode(&self) -> Option<[u8; 36]> {
-        if self.serial_number == 0 || self.custom_id_hex.len() != 32 {
+impl SerialHex {
+    fn to_hex(&self) -> Option<String> {
+        if self.serial_number == 0
+            || self.custom_id_hex.len() != 32
+            || !valid_hex(&self.custom_id_hex, 16)
+        {
             return None;
         }
-        let custom_id = decode_hex(&self.custom_id_hex)?;
-        let mut bytes = [0; 36];
-        bytes[..4].copy_from_slice(&self.serial_number.to_le_bytes());
-        bytes[4..20].copy_from_slice(&custom_id);
-        Some(bytes)
+        let [a, b, c, d] = self.serial_number.to_le_bytes();
+        Some(alloc::format!(
+            "{a:02x}{b:02x}{c:02x}{d:02x}{}{}",
+            self.custom_id_hex.to_ascii_lowercase(),
+            "00000000000000000000000000000000"
+        ))
     }
 }
 
@@ -255,9 +303,6 @@ impl Connection {
     }
 
     pub fn preamble(&self) -> Option<Vec<u8>> {
-        if let Some(id) = &self.eldis_serial_hex {
-            return id.encode().map(|bytes| bytes.to_vec());
-        }
         self.identification_hex.as_deref().and_then(decode_hex)
     }
 
@@ -335,7 +380,6 @@ impl Connection {
                 || self.frame.is_some()
                 || self.serial.is_some()
                 || self.identification_hex.is_some()
-                || self.eldis_serial_hex.is_some()
                 || self.identification_ack.is_some()
             {
                 return false;
@@ -349,13 +393,9 @@ impl Connection {
                 .as_deref()
                 .is_some_and(|id| !valid_hex(id, MAX_PREAMBLE_BYTES))
             || self
-                .eldis_serial_hex
+                .identification_ack
                 .as_ref()
-                .is_some_and(|id| self.identification_hex.is_some() || id.encode().is_none())
-            || self.identification_ack.as_ref().is_some_and(|ack| {
-                !ack.valid()
-                    || (self.identification_hex.is_none() && self.eldis_serial_hex.is_none())
-            })
+                .is_some_and(|ack| !ack.valid() || self.identification_hex.is_none())
         {
             return false;
         }
@@ -712,10 +752,7 @@ mod tests {
         );
         profile.identification_hex = None;
         assert!(!profile.valid());
-        profile.eldis_serial_hex = Some(EldisSerialHex {
-            serial_number: 1,
-            custom_id_hex: "00".repeat(16),
-        });
+        profile.identification_hex = Some("00".repeat(36));
         profile.protocol = Protocol::RawMonitor;
         profile.frame = None;
         assert!(profile.valid());
@@ -740,28 +777,45 @@ mod tests {
         assert!(profile.valid());
         profile.protocol = Protocol::ModbusTcp;
         profile.port = Port::Rs485;
-        profile.eldis_serial_hex = None;
+        profile.identification_hex = None;
         assert!(!profile.valid());
     }
 
     #[test]
-    fn builds_the_eldis_serial_hex_frame_with_exact_lengths() {
-        let mut profile = raw();
-        profile.identification_hex = None;
-        profile.eldis_serial_hex = Some(EldisSerialHex {
-            serial_number: 0x12345678,
-            custom_id_hex: "00000000000000000000000000000002".into(),
+    fn reads_old_preamble_and_writes_hex_for_both_firmware_versions() {
+        let mut original = to_value(raw()).unwrap();
+        original
+            .as_object_mut()
+            .unwrap()
+            .remove("identification_hex");
+        original[PREVIOUS_SERIAL_HEX_KEY] = json!({
+            "serial_number": 0x12345678,
+            "custom_id_hex": "000000000000000000000000000000AB",
         });
+        let mut profile: Connection = from_value(original.clone()).unwrap();
         let preamble = profile.preamble().unwrap();
         assert_eq!(preamble.len(), 36);
         assert_eq!(preamble[..4], [0x78, 0x56, 0x34, 0x12]);
         assert_eq!(preamble[4..19], [0; 15]);
-        assert_eq!(preamble[19], 2);
+        assert_eq!(preamble[19], 0xab);
         assert_eq!(preamble[20..], [0; 16]);
         assert!(profile.valid());
+        let saved = to_value(&profile).unwrap();
+        assert_eq!(
+            saved["identification_hex"],
+            alloc::format!("78563412{}ab{}", "0".repeat(30), "0".repeat(32))
+        );
+        assert!(saved.get(PREVIOUS_SERIAL_HEX_KEY).is_none());
+        assert_eq!(from_value::<Connection>(saved).unwrap(), profile);
+        original["identification_hex"] = json!("abcd");
+        assert!(from_value::<Connection>(original.clone()).is_err());
+        original
+            .as_object_mut()
+            .unwrap()
+            .remove("identification_hex");
+        original[PREVIOUS_SERIAL_HEX_KEY]["serial_number"] = json!(0);
+        assert!(from_value::<Connection>(original).is_err());
         profile.identification_hex = Some("ab".repeat(MAX_PREAMBLE_BYTES));
-        assert!(!profile.valid());
-        profile.eldis_serial_hex = None;
         assert!(profile.valid());
         profile.identification_hex.as_mut().unwrap().push_str("cd");
         assert!(!profile.valid());

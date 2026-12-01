@@ -76,12 +76,12 @@
 </div>
 <label>Идентификация<select name="identityMode">
 <option value="">Без преамбулы</option><option value="hex">Готовая преамбула (HEX)</option>
-<option value="eldis">ЭЛДИС · серийный номер и HEX</option>
+<option value="serial_hex">Серийный номер и HEX</option>
 </select></label>
 <div data-hex hidden><label>Преамбула (HEX)<input name="identification" maxlength="384" spellcheck="false"></label></div>
-<div data-eldis hidden>
-<label>Серийный номер<input name="eldisSerial" type="number" min="1" max="4294967295"></label>
-<label>Идентификатор (32 HEX-символа)<input name="eldisCustomId" maxlength="32" spellcheck="false"></label>
+<div data-serial-hex hidden>
+<label>Серийный номер<input name="identitySerial" type="number" min="1" max="4294967295" required></label>
+<label>Идентификатор (32 HEX-символа)<input name="identityCustomId" maxlength="32" pattern="[0-9a-fA-F]{32}" spellcheck="false" required></label>
 </div>
 <div data-ack hidden>
 <label>Ожидаемый ответ на преамбулу, HEX<input name="ackHex" maxlength="128" pattern="([0-9a-fA-F]{2}){1,64}" placeholder="Без подтверждения" spellcheck="false"></label>

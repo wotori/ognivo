@@ -72,6 +72,17 @@ function showConnectionForms(count) {
   el("addConnection").hidden=profiles.length>=maxProfiles;
 }
 const fields=group=>Object.fromEntries(Array.from(group.querySelectorAll("[name]"),field=>[field.name,field]));
+function decodeSerialPreamble(hex) {
+  if(typeof hex!=="string"||hex.length!==72||!/^[0-9a-f]{40}0{32}$/i.test(hex)) return null;
+  const bytes=Uint8Array.from([0,2,4,6],offset=>parseInt(hex.slice(offset,offset+2),16));
+  const serial=new DataView(bytes.buffer).getUint32(0,true);
+  return serial ? {serial,customId:hex.slice(8,40)} : null;
+}
+function encodeSerialPreamble(serial,customId) {
+  const bytes=new Uint8Array(4);
+  new DataView(bytes.buffer).setUint32(0,serial,true);
+  return Array.from(bytes,byte=>byte.toString(16).padStart(2,"0")).join("")+customId+"0".repeat(32);
+}
 function showProfile(group,f) {
   const active=!!f.transport.value, modbus=f.protocol.value==="modbus_tcp", source=f.protocol.value==="raw";
   if(modbus) f.port.value="rs485";
@@ -79,7 +90,8 @@ function showProfile(group,f) {
       server:active&&f.transport.value==="server",raw:active&&!modbus,modbus:active&&modbus,
       "raw-source":active&&source,monitor:active&&f.protocol.value==="raw_monitor",
       serial:active&&source&&f.serial.checked,
-      hex:active&&!modbus&&f.identityMode.value==="hex",eldis:active&&!modbus&&f.identityMode.value==="eldis",
+      hex:active&&!modbus&&f.identityMode.value==="hex",
+      "serial-hex":active&&!modbus&&f.identityMode.value==="serial_hex",
       ack:active&&!modbus&&!!f.identityMode.value})) {
     const pane=group.querySelector("[data-"+name+"]");
     pane.hidden=!show;
@@ -128,10 +140,11 @@ function drawProfile(group,c) {
     f[direction+"Parity"].value=format?.parity??"none";
     f[direction+"Stop"].value=format?.stop_bits??1;
   }
-  f.identityMode.value=c?.eldis_serial_hex?"eldis":c?.identification_hex?"hex":"";
+  const preamble=decodeSerialPreamble(c?.identification_hex);
+  f.identityMode.value=preamble?"serial_hex":c?.identification_hex?"hex":"";
   f.identification.value=c?.identification_hex||"";
-  f.eldisSerial.value=c?.eldis_serial_hex?.serial_number??"";
-  f.eldisCustomId.value=c?.eldis_serial_hex?.custom_id_hex||"";
+  f.identitySerial.value=preamble?.serial??"";
+  f.identityCustomId.value=preamble?.customId||"";
   f.ackHex.value=c?.identification_ack?.expected_hex??"";
   f.ackTimeout.value=c?.identification_ack?.timeout_ms??1000;
   showProfile(group,f);
@@ -171,9 +184,12 @@ function readProfile(group) {
   }
   if(c.protocol!=="modbus_tcp") {
     if(f.identityMode.value==="hex") c.identification_hex=f.identification.value.trim();
-    if(f.identityMode.value==="eldis") c.eldis_serial_hex={
-      serial_number:Number(f.eldisSerial.value),custom_id_hex:f.eldisCustomId.value.trim()
-    };
+    if(f.identityMode.value==="serial_hex") {
+      if(!f.identitySerial.checkValidity()||!f.identityCustomId.checkValidity()) {
+        throw new Error("Укажите серийный номер и идентификатор из 32 HEX-символов.");
+      }
+      c.identification_hex=encodeSerialPreamble(f.identitySerial.valueAsNumber,f.identityCustomId.value);
+    }
     if(f.identityMode.value&&f.ackHex.value) c.identification_ack={
       expected_hex:f.ackHex.value,timeout_ms:Number(f.ackTimeout.value)
     };

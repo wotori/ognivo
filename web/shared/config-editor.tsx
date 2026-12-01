@@ -49,6 +49,19 @@ function scheduleText(profile?: TcpConnection) {
     : profile?.utc_hours?.join(", ");
 }
 
+function decodeSerialPreamble(hex?: string) {
+  if (typeof hex !== "string" || hex.length !== 72 || !/^[0-9a-f]{40}0{32}$/i.test(hex)) return null;
+  const bytes = Uint8Array.from([0, 2, 4, 6], (offset) => parseInt(hex.slice(offset, offset + 2), 16));
+  const serial = new DataView(bytes.buffer).getUint32(0, true);
+  return serial ? { serial, customId: hex.slice(8, 40) } : null;
+}
+
+function encodeSerialPreamble(serial: number, customId: string) {
+  const bytes = new Uint8Array(4);
+  new DataView(bytes.buffer).setUint32(0, serial, true);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("") + customId + "0".repeat(32);
+}
+
 function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfig {
   const formData = new FormData(form);
   const get = (name: string) => String(formData.get(name) ?? "").trim();
@@ -102,7 +115,6 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
       frame: undefined,
       serial: undefined,
       identification_hex: undefined,
-      eldis_serial_hex: undefined,
       identification_ack: undefined,
       transport: transportMode === "client"
         ? {
@@ -143,16 +155,16 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
       };
     }
     if (protocol !== "modbus_tcp") {
-      if (get(key("identity")) === "hex") profile.identification_hex = get(key("identification_hex"));
-      if (get(key("identity")) === "eldis") {
-        profile.eldis_serial_hex = {
-          ...original?.eldis_serial_hex,
-          serial_number: integer(key("serial_number"), 1, 4294967295),
-          custom_id_hex: get(key("custom_id_hex")),
-        };
+      const identity = get(key("identity"));
+      if (identity === "hex") profile.identification_hex = get(key("identification_hex"));
+      if (identity === "serial_hex") {
+        profile.identification_hex = encodeSerialPreamble(
+          integer(key("serial_number"), 1, 4294967295),
+          get(key("custom_id_hex")),
+        );
       }
       const ack = get(key("ack_hex"));
-      if (get(key("identity")) && ack) {
+      if (identity && ack) {
         profile.identification_ack = { expected_hex: ack, timeout_ms: integer(key("ack_timeout_ms"), 50, 5000) };
       }
     }
@@ -243,9 +255,10 @@ function SerialFields({ port, initial }: { port: PortName; initial: SerialPort }
 }
 
 function ConnectionFields({ index, initial }: { index: number; initial?: TcpConnection }) {
+  const preamble = decodeSerialPreamble(initial?.identification_hex);
   const [mode, setMode] = useState(initial?.transport.mode ?? "");
   const [protocol, setProtocol] = useState(initial?.protocol ?? "raw");
-  const [identity, setIdentity] = useState(initial?.eldis_serial_hex ? "eldis" : initial?.identification_hex ? "hex" : "");
+  const [identity, setIdentity] = useState(preamble ? "serial_hex" : initial?.identification_hex ? "hex" : "");
   const [overrideSerial, setOverrideSerial] = useState(!!initial?.serial);
   const name = (field: string) => `tcp${index}.${field}`;
   const client = initial?.transport.mode === "client" ? initial.transport : undefined;
@@ -321,18 +334,18 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
             <select name={name("identity")} value={identity} onChange={(event) => setIdentity(event.target.value)}>
               <option value="">Без преамбулы</option>
               <option value="hex">Готовая преамбула (HEX)</option>
-              <option value="eldis">ЭЛДИС · серийный номер и HEX</option>
+              <option value="serial_hex">Серийный номер и HEX</option>
             </select>
           </label>
           {identity === "hex" && <label>Преамбула (HEX)
             <input name={name("identification_hex")} defaultValue={initial?.identification_hex} pattern="([0-9a-fA-F]{2}){1,192}" maxLength={384} spellCheck={false} required />
           </label>}
-          {identity === "eldis" && <div className="field-grid">
+          {identity === "serial_hex" && <div className="field-grid">
             <label>Серийный номер
-              <input name={name("serial_number")} type="number" min={1} max={4294967295} defaultValue={initial?.eldis_serial_hex?.serial_number} required />
+              <input name={name("serial_number")} type="number" min={1} max={4294967295} defaultValue={preamble?.serial} required />
             </label>
             <label>Идентификатор (32 HEX-символа)
-              <input name={name("custom_id_hex")} defaultValue={initial?.eldis_serial_hex?.custom_id_hex} pattern="[0-9a-fA-F]{32}" maxLength={32} spellCheck={false} required />
+              <input name={name("custom_id_hex")} defaultValue={preamble?.customId} pattern="[0-9a-fA-F]{32}" maxLength={32} spellCheck={false} required />
             </label>
           </div>}
           {identity && <div className="field-grid">

@@ -17,6 +17,9 @@ LINE_OVERRIDE = {
     "rx": {"baud_rate": 9600, "data_bits": 8, "parity": "none", "stop_bits": 1},
     "tx": {"baud_rate": 19200, "data_bits": 7, "parity": "even", "stop_bits": 2},
 }
+SERIAL_NUMBER = 0x12345678
+CUSTOM_ID = "00000000000000000000000000000002"
+SERIAL_PREAMBLE = SERIAL_NUMBER.to_bytes(4, "little").hex() + CUSTOM_ID + "00" * 16
 RESERVE_PROFILES = [
     {"enabled": False, "port": "rs485", "protocol": "modbus_tcp",
      "transport": {"mode": "client", "addresses": [{"host": f"reserve-{index}.test", "port": 4201}]}}
@@ -76,8 +79,7 @@ def mocked(route):
                          {"start_minute": 495, "end_minute": 525}, {"start_minute": 1410, "end_minute": 60}],
                  "frame": {"idle_ms": 150, "max_bytes": 768, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
                  "serial": LINE_OVERRIDE,
-                 "eldis_serial_hex": {"serial_number": 305419896,
-                     "custom_id_hex": "00000000000000000000000000000002"},
+                 "identification_hex": SERIAL_PREAMBLE,
                  "identification_ack": {"expected_hex": "a0b1c2", "timeout_ms": 800}},
                 {"enabled": True, "port": "rs485", "protocol": "modbus_tcp",
                  "transport": {"mode": "server", "tcp_port": 4502, "allowed_sources": ["192.0.2.9"]}}
@@ -158,9 +160,10 @@ def main():
             first.locator('[name=identityMode]').select_option("hex")
             first.locator('[name=identification]').fill("0002")
             assert page.evaluate("JSON.parse(document.getElementById('conf').value).connections[0].identification_hex") == "0002"
-            first.locator('[name=identityMode]').select_option("eldis")
-            first.locator('[name=eldisSerial]').fill("305419896")
-            first.locator('[name=eldisCustomId]').fill("00000000000000000000000000000002")
+            first.locator('[name=identityMode]').select_option(label="Серийный номер и HEX")
+            first.locator('[name=identitySerial]').fill(str(SERIAL_NUMBER))
+            first.locator('[name=identityCustomId]').fill(CUSTOM_ID)
+            assert page.evaluate("JSON.parse(document.getElementById('conf').value).connections[0].identification_hex") == SERIAL_PREAMBLE
             first.locator('[name=ackHex]').fill("a0b1c2")
             first.locator('[name=ackTimeout]').fill("800")
             second = page.locator("#connection2")
@@ -225,11 +228,12 @@ def main():
             page.get_by_text("Настройки подтверждены. Активная ревизия 1.").wait_for()
             assert state["revision"]==1 and confirm.is_hidden() and submit.is_disabled() and not errors,errors
             page.get_by_role("button",name="Обновить",exact=True).click()
-            page.wait_for_function("document.querySelector('#connection1 [name=identityMode]').value === 'eldis'")
+            page.wait_for_function("document.querySelector('#connection1 [name=identityMode]').value === 'serial_hex'")
             assert submit.is_enabled()
             assert page.locator("#sht30interval").input_value() == "0"
-            assert first.locator('[name=identityMode]').input_value() == "eldis"
-            assert first.locator('[name=eldisSerial]').input_value() == "305419896"
+            assert first.locator('[name=identityMode]').input_value() == "serial_hex"
+            assert first.locator('[name=identitySerial]').input_value() == str(SERIAL_NUMBER)
+            assert first.locator('[name=identityCustomId]').input_value() == CUSTOM_ID
             assert first.locator('[name=ackHex]').input_value() == "a0b1c2"
             assert first.locator('[name=ackTimeout]').input_value() == "800"
             assert first.locator('[name=utcHours]').input_value() == "08:15–08:45, 23:30–01:00"

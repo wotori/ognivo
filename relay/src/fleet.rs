@@ -10,6 +10,7 @@ use axum::{
 use axum_server::tls_rustls::RustlsConfig;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use gateway_core::config::{Config, MAX_CONFIG_JSON_BYTES};
+use gateway_core::connection::PREVIOUS_SERIAL_HEX_KEY;
 use gateway_protocol::manifest;
 use gateway_protocol::wss::{
     self,
@@ -210,6 +211,29 @@ fn header<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
 fn parse(value: &str) -> Result<Value, Denied> {
     serde_json::from_str(value).map_err(|_| Denied(503, "storage"))
 }
+
+fn normalize_preambles(value: &mut Value) -> Result<(), serde_json::Error> {
+    if !value["connections"].as_array().is_some_and(|profiles| {
+        profiles
+            .iter()
+            .any(|profile| profile.get(PREVIOUS_SERIAL_HEX_KEY).is_some())
+    }) {
+        return Ok(());
+    }
+    let config: Config = serde_json::from_value(value.clone())?;
+    if let Some(profiles) = value["connections"].as_array_mut() {
+        for (profile, parsed) in profiles.iter_mut().zip(config.connections) {
+            if let Some(fields) = profile.as_object_mut() {
+                let migrated = fields.remove(PREVIOUS_SERIAL_HEX_KEY).is_some();
+                if let Some(hex) = parsed.identification_hex.filter(|_| migrated) {
+                    fields.insert("identification_hex".into(), Value::String(hex));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Fleet {
     fn authenticated(&self, h: &HeaderMap) -> Result<Claims, Denied> {
         let token = header(h, "authorization")
@@ -337,9 +361,13 @@ impl Fleet {
     ) -> Result<(), Error> {
         status.link = Link::Online;
         status.observed_at = Some(utc());
-        let report = snapshot.filter(|value| {
-            serde_json::from_value::<Config>(value.active_config.clone())
-                .is_ok_and(|config| config.valid())
+        let report = snapshot.and_then(|mut report| {
+            let config: Config = serde_json::from_value(report.active_config.clone()).ok()?;
+            if !config.valid() {
+                return None;
+            }
+            normalize_preambles(&mut report.active_config).ok()?;
+            Some(report)
         });
         let snapshot_json = report.as_ref().map(serde_json::to_string).transpose()?;
         let mut db = self.db.lock().unwrap();
@@ -807,7 +835,20 @@ async fn config(State(f): State<Shared>, Path(id): Path<Uuid>, h: HeaderMap) -> 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
     let desired = desired.ok_or(Denied(409, "device_has_not_reported_config"))?;
-    Ok(([("etag",format!("\"{rev}\""))],Json(json!({"desired_revision":rev,"desired_config":parse(&desired)?,"reported":reported.as_deref().map(parse).transpose()?}))).into_response())
+    let mut desired = parse(&desired)?;
+    normalize_preambles(&mut desired).map_err(|_| Denied(503, "storage"))?;
+    let mut reported = reported.as_deref().map(parse).transpose()?;
+    if let Some(active) = reported
+        .as_mut()
+        .and_then(|report| report.get_mut("active_config"))
+    {
+        normalize_preambles(active).map_err(|_| Denied(503, "storage"))?;
+    }
+    Ok((
+        [("etag", format!("\"{rev}\""))],
+        Json(json!({"desired_revision":rev,"desired_config":desired,"reported":reported})),
+    )
+        .into_response())
 }
 fn enqueue(
     f: &Fleet,
@@ -882,6 +923,7 @@ fn enqueue(
         artifact_sha256 = Some(artifact.sha256.as_str());
     }
     if let Some(tag) = base {
+        normalize_preambles(&mut cmd["config"]).map_err(|_| Denied(422, "invalid_config"))?;
         let rev: u32 = tx.query_row(
             "SELECT revision FROM devices WHERE id=?",
             [id.to_string()],
@@ -895,7 +937,7 @@ fn enqueue(
             .ok_or(Denied(409, "revision_exhausted"))?;
         tx.execute(
             "UPDATE devices SET revision=?,desired=? WHERE id=?",
-            params![next, body["config"].to_string(), id.to_string()],
+            params![next, cmd["config"].to_string(), id.to_string()],
         )?;
         cmd["desired_revision"] = json!(next);
     }
@@ -1486,6 +1528,28 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use tokio::sync::watch;
+
+    #[test]
+    fn normalizes_previous_preamble_without_rewriting_other_fields() {
+        let mut config = serde_json::to_value(Config::bench("relay.test", 443)).unwrap();
+        config["connections"] = json!([{
+            "enabled": true, "port": "rs232", "protocol": "raw",
+            "utc_hours": [],
+            "transport": {"mode": "client", "addresses": [{"host": "relay.test", "port": 4201}]}
+        }]);
+        let mut expected = config.clone();
+        config["connections"][0][PREVIOUS_SERIAL_HEX_KEY] = json!({
+            "serial_number": 0x87654321_u32,
+            "custom_id_hex": "AB".repeat(16),
+        });
+        expected["connections"][0]["identification_hex"] =
+            json!(format!("21436587{}{}", "ab".repeat(16), "00".repeat(16)));
+
+        normalize_preambles(&mut config).unwrap();
+        assert_eq!(config, expected);
+        normalize_preambles(&mut config).unwrap();
+        assert_eq!(config, expected);
+    }
 
     #[tokio::test]
     async fn image_stream_interrupts_on_revocation_and_disconnect() {

@@ -1206,11 +1206,8 @@ export interface components {
                 rx: components["schemas"]["SerialFormat"];
                 tx: components["schemas"]["SerialFormat"];
             };
+            /** @description Двоичная преамбула в HEX. Пресет «Серийный номер и HEX» формирует 36 байт из ненулевого uint32 little-endian, 16 байт идентификатора и 16 нулевых байт. */
             identification_hex?: string;
-            eldis_serial_hex?: {
-                serial_number: number;
-                custom_id_hex: string;
-            };
             /** @description Ожидаемый ответ на преамбулу. До совпадения шлюз не передаёт байты в UART. */
             identification_ack?: {
                 expected_hex: string;
