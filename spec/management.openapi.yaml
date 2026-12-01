@@ -1466,6 +1466,14 @@ components:
           properties:
             idle_ms: { type: integer, minimum: 0, maximum: 1000 }
             max_bytes: { type: integer, minimum: 1, maximum: 1024 }
+        serial:
+          type: object
+          additionalProperties: false
+          description: Форматы UART для прозрачного TCP. Без переопределения действует формат физического порта.
+          required: [rx, tx]
+          properties:
+            rx: { $ref: '#/components/schemas/SerialFormat' }
+            tx: { $ref: '#/components/schemas/SerialFormat' }
         identification_hex:
           type: string
           pattern: '^([0-9a-fA-F]{2}){1,192}$'
@@ -1485,8 +1493,18 @@ components:
         properties:
           port: { const: rs485 }
           frame: false
+          serial: false
           identification_hex: false
           eldis_serial_hex: false
+    SerialFormat:
+      type: object
+      additionalProperties: false
+      required: [baud_rate, data_bits, parity, stop_bits]
+      properties:
+        baud_rate: { type: integer, minimum: 300, maximum: 230400 }
+        data_bits: { enum: [7, 8] }
+        parity: { enum: [none, odd, even] }
+        stop_bits: { enum: [1, 2] }
     EthernetConfig:
       oneOf:
         - type: object

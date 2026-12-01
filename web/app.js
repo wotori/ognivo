@@ -71,6 +71,7 @@ function showProfile(group,f) {
   if(modbus) f.port.value="rs485";
   for(const [name,show] of Object.entries({options:active,client:active&&f.transport.value==="client",
       server:active&&f.transport.value==="server",raw:active&&!modbus,modbus:active&&modbus,
+      serial:active&&!modbus&&f.serial.checked,
       hex:active&&!modbus&&f.identityMode.value==="hex",eldis:active&&!modbus&&f.identityMode.value==="eldis"})) {
     const pane=group.querySelector("[data-"+name+"]");
     pane.hidden=!show;
@@ -87,6 +88,14 @@ function drawProfile(group,c) {
   f.tcpPort.value=t?.tcp_port??"";f.sources.value=(t?.allowed_sources||[]).join(", ");
   f.utcHours.value=(c?.utc_hours||[]).join(", ");
   f.idleMs.value=c?.frame?.idle_ms??150;f.maxBytes.value=c?.frame?.max_bytes??256;
+  f.serial.checked=!!c?.serial;
+  for(const direction of ["rx","tx"]) {
+    const format=c?.serial?.[direction];
+    f[direction+"Baud"].value=format?.baud_rate??9600;
+    f[direction+"Bits"].value=format?.data_bits??8;
+    f[direction+"Parity"].value=format?.parity??"none";
+    f[direction+"Stop"].value=format?.stop_bits??1;
+  }
   f.identityMode.value=c?.eldis_serial_hex?"eldis":c?.identification_hex?"hex":"";
   f.identification.value=c?.identification_hex||"";
   f.eldisSerial.value=c?.eldis_serial_hex?.serial_number??"";
@@ -111,6 +120,11 @@ function readProfile(group) {
   const hours=words(f.utcHours.value).map(Number);
   if(hours.length) c.utc_hours=hours;
   if(c.protocol==="raw") {
+    if(f.serial.checked) {
+      const format=direction=>({baud_rate:Number(f[direction+"Baud"].value),data_bits:Number(f[direction+"Bits"].value),
+        parity:f[direction+"Parity"].value,stop_bits:Number(f[direction+"Stop"].value)});
+      c.serial={rx:format("rx"),tx:format("tx")};
+    }
     c.frame={idle_ms:Number(f.idleMs.value),max_bytes:Number(f.maxBytes.value)};
     if(f.identityMode.value==="hex") c.identification_hex=f.identification.value.trim();
     if(f.identityMode.value==="eldis") c.eldis_serial_hex={

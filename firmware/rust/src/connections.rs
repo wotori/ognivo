@@ -195,7 +195,17 @@ fn raw(index: usize, profile: &Connection, socket: &tcp::Socket, active: impl Fn
     let Some(_lease) = port_access::Lease::acquire(uart, 0) else {
         return;
     };
-    if !active() || settings::settings_port_mode(uart) != 1 || !serial_io::flush(uart) {
+    if !active() || settings::settings_port_mode(uart) != 1 {
+        return;
+    }
+    let mut line = match profile.serial {
+        Some(format) => match serial_io::ProfileLine::open(uart, format) {
+            Some(line) => Some(line),
+            None => return,
+        },
+        None => None,
+    };
+    if !serial_io::flush(uart) {
         return;
     }
     if let Some(id) = profile.preamble() {
@@ -214,7 +224,12 @@ fn raw(index: usize, profile: &Connection, socket: &tcp::Socket, active: impl Fn
         match socket.receive(&mut incoming, 0) {
             -2 => (),
             n if n > 0 && (n as usize) <= incoming.len() => {
-                if !serial_io::write_stream(uart, &incoming[..n as usize]) {
+                let bytes = &incoming[..n as usize];
+                let sent = match &mut line {
+                    Some(line) => line.write(bytes),
+                    None => serial_io::write_stream(uart, bytes),
+                };
+                if !sent {
                     return;
                 }
             }

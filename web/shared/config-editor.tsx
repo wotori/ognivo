@@ -1,6 +1,8 @@
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { ConfigSnapshot, Ethernet, GatewayConfig, PortName, SerialPort, TcpConnection } from "./management";
 
+type SerialFormat = NonNullable<TcpConnection["serial"]>["rx"];
+const defaultLine: SerialFormat = { baud_rate: 9600, data_bits: 8, parity: "none", stop_bits: 1 };
 const ports = ["rs232", "rs485"] as const;
 const maxProfiles = 8;
 const profileIndexes = Array.from({ length: maxProfiles }, (_, index) => index);
@@ -44,15 +46,17 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
     serial_chunk_bytes: get("relay.serial_chunk_bytes") ? integer("relay.serial_chunk_bytes", 256, 4096) : undefined,
   };
 
-  function serial(port: PortName): SerialPort {
+  function format(prefix: string): SerialFormat {
     return {
-      ...base.ports[port],
-      mode: get(`${port}.mode`) as SerialPort["mode"],
-      baud_rate: integer(`${port}.baud_rate`, 300, 230400),
-      data_bits: integer(`${port}.data_bits`, 7, 8) as SerialPort["data_bits"],
-      parity: get(`${port}.parity`) as SerialPort["parity"],
-      stop_bits: integer(`${port}.stop_bits`, 1, 2) as SerialPort["stop_bits"],
+      baud_rate: integer(`${prefix}.baud_rate`, 300, 230400),
+      data_bits: integer(`${prefix}.data_bits`, 7, 8) as SerialFormat["data_bits"],
+      parity: get(`${prefix}.parity`) as SerialFormat["parity"],
+      stop_bits: integer(`${prefix}.stop_bits`, 1, 2) as SerialFormat["stop_bits"],
     };
+  }
+
+  function serial(port: PortName): SerialPort {
+    return { ...base.ports[port], ...format(port), mode: get(`${port}.mode`) as SerialPort["mode"] };
   }
 
   function connection(index: number): TcpConnection | null {
@@ -69,6 +73,7 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
       protocol,
       utc_hours: utcHours.length ? utcHours : undefined,
       frame: undefined,
+      serial: undefined,
       identification_hex: undefined,
       eldis_serial_hex: undefined,
       transport: transportMode === "client"
@@ -92,6 +97,9 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
           },
     };
     if (protocol === "raw") {
+      if (formData.has(key("serial"))) {
+        profile.serial = { rx: format(key("rx")), tx: format(key("tx")) };
+      }
       profile.frame = {
         ...original?.frame,
         idle_ms: integer(key("idle_ms"), 0, 1000),
@@ -143,6 +151,38 @@ function EthernetFields({ initial }: { initial: Ethernet }) {
   );
 }
 
+function SerialFormatFields({ prefix, initial, modbus = false }: {
+  prefix: string;
+  initial: SerialFormat;
+  modbus?: boolean;
+}) {
+  return (
+    <>
+      <label>Скорость, бит/с
+        <input name={`${prefix}.baud_rate`} type="number" min={300} max={230400} defaultValue={initial.baud_rate} required />
+      </label>
+      <div className="field-grid compact">
+        <label>Биты данных
+          <select name={`${prefix}.data_bits`} key={String(modbus)} defaultValue={modbus ? 8 : initial.data_bits}>
+            {!modbus && <option value={7}>7</option>}
+            <option value={8}>8</option>
+          </select>
+        </label>
+        <label>Чётность
+          <select name={`${prefix}.parity`} defaultValue={initial.parity}>
+            <option value="none">Нет</option><option value="even">Чётная</option><option value="odd">Нечётная</option>
+          </select>
+        </label>
+        <label>Стоп-биты
+          <select name={`${prefix}.stop_bits`} defaultValue={initial.stop_bits}>
+            <option value={1}>1</option><option value={2}>2</option>
+          </select>
+        </label>
+      </div>
+    </>
+  );
+}
+
 function SerialFields({ port, initial }: { port: PortName; initial: SerialPort }) {
   const [mode, setMode] = useState(initial.mode);
   return (
@@ -155,27 +195,7 @@ function SerialFields({ port, initial }: { port: PortName; initial: SerialPort }
           {port === "rs485" && <option value="modbus_gateway">Modbus RTU</option>}
         </select>
       </label>
-      <label>Скорость, бит/с
-        <input name={`${port}.baud_rate`} type="number" min={300} max={230400} defaultValue={initial.baud_rate} required />
-      </label>
-      <div className="field-grid compact">
-        <label>Биты данных
-          <select name={`${port}.data_bits`} key={mode} defaultValue={mode === "modbus_gateway" ? 8 : initial.data_bits}>
-            {mode !== "modbus_gateway" && <option value={7}>7</option>}
-            <option value={8}>8</option>
-          </select>
-        </label>
-        <label>Чётность
-          <select name={`${port}.parity`} defaultValue={initial.parity}>
-            <option value="none">Нет</option><option value="even">Чётная</option><option value="odd">Нечётная</option>
-          </select>
-        </label>
-        <label>Стоп-биты
-          <select name={`${port}.stop_bits`} defaultValue={initial.stop_bits}>
-            <option value={1}>1</option><option value={2}>2</option>
-          </select>
-        </label>
-      </div>
+      <SerialFormatFields prefix={port} initial={initial} modbus={mode === "modbus_gateway"} />
     </fieldset>
   );
 }
@@ -184,6 +204,7 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
   const [mode, setMode] = useState(initial?.transport.mode ?? "");
   const [protocol, setProtocol] = useState(initial?.protocol ?? "raw");
   const [identity, setIdentity] = useState(initial?.eldis_serial_hex ? "eldis" : initial?.identification_hex ? "hex" : "");
+  const [overrideSerial, setOverrideSerial] = useState(!!initial?.serial);
   const name = (field: string) => `tcp${index}.${field}`;
   const client = initial?.transport.mode === "client" ? initial.transport : undefined;
   const server = initial?.transport.mode === "server" ? initial.transport : undefined;
@@ -223,6 +244,20 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
         )}
         <label>Часы работы по UTC <input name={name("hours")} defaultValue={initial?.utc_hours?.join(", ")} placeholder="Пусто — круглосуточно" /></label>
         {protocol === "raw" && <>
+          <label className="checkbox">
+            <input type="checkbox" name={name("serial")} checked={overrideSerial} onChange={(event) => setOverrideSerial(event.target.checked)} />
+            Использовать параметры UART профиля
+          </label>
+          {overrideSerial && <div className="field-grid">
+            <fieldset>
+              <legend>Приём UART</legend>
+              <SerialFormatFields prefix={name("rx")} initial={initial?.serial?.rx ?? defaultLine} />
+            </fieldset>
+            <fieldset>
+              <legend>Передача UART</legend>
+              <SerialFormatFields prefix={name("tx")} initial={initial?.serial?.tx ?? defaultLine} />
+            </fieldset>
+          </div>}
           <div className="field-grid">
             <label>Пауза сборки пакета, мс <input name={name("idle_ms")} type="number" min={0} max={1000} defaultValue={initial?.frame?.idle_ms ?? 150} required /></label>
             <label>Максимум байт в пакете <input name={name("max_bytes")} type="number" min={1} max={1024} defaultValue={initial?.frame?.max_bytes ?? 256} required /></label>

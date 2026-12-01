@@ -240,6 +240,10 @@ def main():
             body = request.post_data_json
             assert body["base_revision"] == 2
             assert body["config"]["ports"]["rs232"]["baud_rate"] == 19200
+            assert body["config"]["connections"][0]["serial"] == {
+                "rx": {"baud_rate": 9600, "data_bits": 8, "parity": "none", "stop_bits": 1},
+                "tx": {"baud_rate": 4800, "data_bits": 7, "parity": "odd", "stop_bits": 2},
+            }
             writes.append((key, request.post_data))
             if len(writes) == 1:
                 reply({"code": "busy"}, 503)
@@ -395,6 +399,14 @@ def main():
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_role("button", name="Настройки", exact=True).click()
             page.locator('[name="rs232.baud_rate"]').fill("19200")
+            page.get_by_text("Профили TCP для приборов").click()
+            page.locator('[name="tcp0.mode"]').select_option("client")
+            page.locator('[name="tcp0.addresses"]').fill("meter.test:4201")
+            page.locator('[name="tcp0.serial"]').check()
+            page.locator('[name="tcp0.tx.baud_rate"]').fill("4800")
+            page.locator('[name="tcp0.tx.data_bits"]').select_option("7")
+            page.locator('[name="tcp0.tx.parity"]').select_option("odd")
+            page.locator('[name="tcp0.tx.stop_bits"]').select_option("2")
             apply = page.get_by_role("button", name="Применить на 90 секунд")
             apply.click()
             page.get_by_text("Устройство уже выполняет работу. Повторите позже.").wait_for()

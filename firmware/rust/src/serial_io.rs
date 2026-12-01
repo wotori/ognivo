@@ -1,12 +1,15 @@
 use core::ffi::c_int;
-use gateway_core::serial::{LineTiming, EXCHANGE_INTERBYTE_MS, RTU_FIRST_BYTE_MS};
+use gateway_core::{
+    connection::{Parity, RawSerial, SerialFormat},
+    serial::{LineTiming, EXCHANGE_INTERBYTE_MS, RTU_FIRST_BYTE_MS},
+};
 
 const RTU_BUS_WAIT_MS: u32 = 500;
 const RTU_LATE_REPLY_MS: u32 = 500;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(C)]
-struct PortTiming {
+pub struct PortTiming {
     baud: u32,
     data_bits: u8,
     parity: u8,
@@ -14,6 +17,15 @@ struct PortTiming {
 }
 
 impl PortTiming {
+    pub const fn new(baud: u32, data_bits: u8, parity: u8, stop_bits: u8) -> Self {
+        Self {
+            baud,
+            data_bits,
+            parity,
+            stop_bits,
+        }
+    }
+
     fn line(&self) -> LineTiming {
         LineTiming {
             baud: self.baud,
@@ -28,6 +40,21 @@ impl PortTiming {
     }
 }
 
+impl From<SerialFormat> for PortTiming {
+    fn from(format: SerialFormat) -> Self {
+        Self::new(
+            format.baud_rate,
+            format.data_bits,
+            match format.parity {
+                Parity::None => 0,
+                Parity::Odd => 1,
+                Parity::Even => 2,
+            },
+            format.stop_bits,
+        )
+    }
+}
+
 #[no_mangle]
 extern "C" fn ognivo_port_write_fits(line: &PortTiming, bytes: usize) -> bool {
     line.line().allows_write(bytes)
@@ -38,6 +65,7 @@ extern "C" {
     fn port_write(port: c_int, data: *const u8, size: usize) -> c_int;
     fn port_flush_input(port: c_int) -> c_int;
     fn port_line(port: c_int, line: &mut PortTiming);
+    fn port_configure(port: c_int, baud: u32, bits: u8, parity: u8, stop: u8) -> bool;
     fn port_timeout(port: c_int);
     fn ports_delay(ms: u32);
     fn esp_timer_get_time() -> i64;
@@ -74,6 +102,73 @@ pub fn write_stream(port: c_int, mut data: &[u8]) -> bool {
 
 pub fn flush(port: c_int) -> bool {
     unsafe { port_flush_input(port) == 0 }
+}
+
+fn configure(port: c_int, timing: PortTiming) -> bool {
+    unsafe {
+        port_configure(
+            port,
+            timing.baud,
+            timing.data_bits,
+            timing.parity,
+            timing.stop_bits,
+        )
+    }
+}
+
+pub fn configure_base(port: c_int, timing: PortTiming) -> bool {
+    let ready = configure(port, timing) && flush(port);
+    crate::port_access::set_line_healthy(port, ready);
+    ready
+}
+
+// The caller owns the port until this guard restores the physical configuration.
+pub struct ProfileLine {
+    port: c_int,
+    baseline: PortTiming,
+    active: Option<PortTiming>,
+    rx: PortTiming,
+    tx: PortTiming,
+}
+
+impl ProfileLine {
+    pub fn open(port: c_int, format: RawSerial) -> Option<Self> {
+        let mut baseline = PortTiming::default();
+        unsafe { port_line(port, &mut baseline) };
+        let mut line = Self {
+            port,
+            baseline,
+            active: Some(baseline),
+            rx: format.rx.into(),
+            tx: format.tx.into(),
+        };
+        let configured = line.select(line.rx);
+        configured.then_some(line)
+    }
+
+    fn select(&mut self, timing: PortTiming) -> bool {
+        if self.active == Some(timing) {
+            return true;
+        }
+        self.active = None;
+        if !configure(self.port, timing) {
+            return false;
+        }
+        self.active = Some(timing);
+        true
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> bool {
+        self.select(self.tx) && write_stream(self.port, data) && self.select(self.rx)
+    }
+}
+
+impl Drop for ProfileLine {
+    fn drop(&mut self) {
+        if self.active != Some(self.baseline) && !configure_base(self.port, self.baseline) {
+            crate::diagnostics::diag_event(4, false);
+        }
+    }
 }
 
 pub fn delay(ms: u32) {
@@ -153,7 +248,12 @@ pub fn rtu(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{rtu, PortTiming, RtuError, RTU_BUS_WAIT_MS, RTU_FIRST_BYTE_MS, RTU_LATE_REPLY_MS};
+    use super::{
+        configure_base, rtu, PortTiming, ProfileLine, RtuError, RTU_BUS_WAIT_MS, RTU_FIRST_BYTE_MS,
+        RTU_LATE_REPLY_MS,
+    };
+    use crate::port_access::{tests::SCENARIO, Lease, Maintenance};
+    use gateway_core::connection::{Parity, RawSerial, SerialFormat};
     use std::{cell::RefCell, collections::VecDeque};
 
     #[derive(Debug, PartialEq, Eq)]
@@ -161,6 +261,7 @@ pub(crate) mod tests {
         Flush,
         Delay(u32),
         Write(Vec<u8>),
+        Configure(PortTiming),
         Read(u32),
         Timeout,
         CrcError,
@@ -179,10 +280,12 @@ pub(crate) mod tests {
         events: Vec<Event>,
         elapsed_us: i64,
         fail_write: bool,
+        line: PortTiming,
+        fail_configure: bool,
     }
 
     thread_local! {
-        static UART: RefCell<Uart> = RefCell::new(Uart::default());
+        static UART: RefCell<Uart> = RefCell::new(Uart { line: LINE, ..Uart::default() });
     }
 
     const LINE: PortTiming = PortTiming {
@@ -207,7 +310,20 @@ pub(crate) mod tests {
 
     #[no_mangle]
     extern "C" fn port_line(_: i32, out: &mut PortTiming) {
-        *out = LINE;
+        *out = UART.with_borrow(|uart| uart.line);
+    }
+
+    #[no_mangle]
+    extern "C" fn port_configure(_: i32, baud: u32, bits: u8, parity: u8, stop: u8) -> bool {
+        let timing = PortTiming::new(baud, bits, parity, stop);
+        UART.with_borrow_mut(|uart| {
+            uart.events.push(Event::Configure(timing));
+            if uart.fail_configure {
+                return false;
+            }
+            uart.line = timing;
+            true
+        })
     }
 
     #[no_mangle]
@@ -272,6 +388,68 @@ pub(crate) mod tests {
     #[no_mangle]
     extern "C" fn port_modbus_reply(_: i32) {
         UART.with_borrow_mut(|uart| uart.events.push(Event::VerifiedReply));
+    }
+
+    #[test]
+    fn raw_profile_switches_direction_and_restores_the_line_before_releasing_it() {
+        let _scenario = SCENARIO.lock().unwrap();
+        let rx = SerialFormat {
+            baud_rate: 4_800,
+            data_bits: 7,
+            parity: Parity::Even,
+            stop_bits: 2,
+        };
+        let tx = SerialFormat {
+            baud_rate: 19_200,
+            data_bits: 8,
+            parity: Parity::Odd,
+            stop_bits: 1,
+        };
+        let format = RawSerial { rx, tx };
+        {
+            let _lease = Lease::acquire(1, 0).unwrap();
+            let mut profile = ProfileLine::open(1, format).unwrap();
+            assert!(profile.write(&[1, 2]));
+        }
+        assert_eq!(
+            events(),
+            [
+                Event::Configure(rx.into()),
+                Event::Configure(tx.into()),
+                Event::Write(vec![1, 2]),
+                Event::Configure(rx.into()),
+                Event::Configure(LINE),
+                Event::Flush,
+            ]
+        );
+
+        {
+            let _lease = Lease::acquire(1, 0).unwrap();
+            let mut profile = ProfileLine::open(1, format).unwrap();
+            UART.with_borrow_mut(|uart| uart.fail_write = true);
+            assert!(!profile.write(&[3]));
+            UART.with_borrow_mut(|uart| uart.fail_configure = true);
+        }
+        assert_eq!(
+            events(),
+            [
+                Event::Configure(rx.into()),
+                Event::Configure(tx.into()),
+                Event::Write(vec![3]),
+                Event::Configure(LINE),
+            ]
+        );
+        assert!(Lease::acquire(1, 0).is_none());
+        assert!(Lease::acquire(2, 0).is_some());
+        {
+            let _maintenance = Maintenance::acquire(0).unwrap();
+            UART.with_borrow_mut(|uart| {
+                uart.fail_configure = false;
+                uart.fail_write = false;
+            });
+            assert!(configure_base(1, LINE));
+        }
+        assert!(Lease::acquire(1, 0).is_some());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Confirmed and candidate configurations share one atomic storage record.
 use crate::connection::{
-    fits_socket_budget, valid_hex, valid_host, Connection, Protocol, MAX_CONNECTIONS,
+    fits_socket_budget, valid_hex, valid_host, valid_line, Connection, Protocol, MAX_CONNECTIONS,
 };
 use alloc::{format, string::String, vec::Vec};
 use core::net::Ipv4Addr;
@@ -209,10 +209,8 @@ impl Config {
             }
         }
         let uart = |p: &Serial| {
-            (300..=230400).contains(&p.baud_rate)
-                && matches!(p.data_bits, 7 | 8)
+            valid_line(p.baud_rate, p.data_bits, p.stop_bits)
                 && matches!(p.parity.as_str(), "none" | "odd" | "even")
-                && matches!(p.stop_bits, 1 | 2)
         };
         matches!(self.ports.rs232.mode.as_str(), "raw" | "disabled")
             && matches!(

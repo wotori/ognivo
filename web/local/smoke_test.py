@@ -23,6 +23,10 @@ CONFIG = {
         for port, mode in [("rs232", "raw"), ("rs485", "modbus_gateway")]
     },
 }
+LINE_OVERRIDE = {
+    "rx": {"baud_rate": 9600, "data_bits": 8, "parity": "none", "stop_bits": 1},
+    "tx": {"baud_rate": 19200, "data_bits": 7, "parity": "even", "stop_bits": 2},
+}
 RESERVE_PROFILES = [
     {"enabled": False, "port": "rs485", "protocol": "modbus_tcp",
      "transport": {"mode": "client", "addresses": [{"host": f"reserve-{index}.test", "port": 4201}]}}
@@ -115,7 +119,7 @@ def main():
                 "enabled": True, "port": "rs232", "protocol": "raw",
                 "transport": {"mode": "client", "addresses": [{"host": "meter.test", "port": 4002}]},
                 "frame": {"idle_ms": 150, "max_bytes": 256}, "utc_hours": [9, 10],
-                "identification_hex": "aa52",
+                "identification_hex": "aa52", "serial": LINE_OVERRIDE,
             }
             assert state["candidate"]["connections"][1:] == RESERVE_PROFILES
             state["trial"] = {
@@ -216,6 +220,11 @@ def main():
             page.locator('[name="tcp0.hours"]').fill("9, 10")
             page.locator('[name="tcp0.identity"]').select_option("hex")
             page.locator('[name="tcp0.identification_hex"]').fill("aa52")
+            page.locator('[name="tcp0.serial"]').check()
+            page.locator('[name="tcp0.tx.baud_rate"]').fill("19200")
+            page.locator('[name="tcp0.tx.data_bits"]').select_option("7")
+            page.locator('[name="tcp0.tx.parity"]').select_option("even")
+            page.locator('[name="tcp0.tx.stop_bits"]').select_option("2")
             add = page.get_by_role("button", name="Добавить профиль")
             for _ in range(5):
                 add.click()
@@ -239,6 +248,8 @@ def main():
             page.get_by_text("Настройки подтверждены.").wait_for()
             assert page.locator('[name="rs232.baud_rate"]').input_value() == "19200"
             assert page.locator('[name="sht30_interval_seconds"]').input_value() == "30"
+            assert page.locator('[name="tcp0.tx.baud_rate"]').input_value() == "19200"
+            assert page.locator('[name="tcp0.tx.parity"]').input_value() == "even"
             assert page.locator('[name="tcp7.addresses"]').input_value() == "reserve-8.test:4201"
             assert not page.locator('[name="tcp7.enabled"]').is_checked()
 

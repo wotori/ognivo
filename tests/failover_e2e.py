@@ -75,6 +75,13 @@ async def scenario(root, binary):
          ]}}
         for index in range(1, 9)
     ]
+    connections[0] |= {
+        "port": "rs232", "protocol": "raw",
+        "serial": {
+            "rx": {"baud_rate": 9600, "data_bits": 8, "parity": "none", "stop_bits": 1},
+            "tx": {"baud_rate": 19200, "data_bits": 7, "parity": "even", "stop_bits": 2},
+        },
+    }
     candidate = config | {"sht30_interval_seconds": 42, "connections": connections}
     status = {"device_id": device, "serial": serial, "hw_revision": "bench-1", "fw_version": "0.1.13",
               "link": "online", "time_quality": "trusted", "ports": {

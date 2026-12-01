@@ -44,6 +44,21 @@
 </div>
 <label>Часы работы по UTC<input name="utcHours" placeholder="Пусто — круглосуточно, или 8, 9, 10" spellcheck="false"></label>
 <div data-raw>
+<label class="check"><input name="serial" type="checkbox"> Использовать параметры UART профиля</label>
+<div data-serial hidden>
+<fieldset><legend>Приём UART</legend>
+<label>Скорость, бит/с<input name="rxBaud" type="number" min="300" max="230400" value="9600"></label>
+<label>Биты данных<select name="rxBits"><option value="7">7</option><option value="8" selected>8</option></select></label>
+<label>Чётность<select name="rxParity"><option value="none">Нет</option><option value="odd">Нечётная</option><option value="even">Чётная</option></select></label>
+<label>Стоп-биты<select name="rxStop"><option value="1">1</option><option value="2">2</option></select></label>
+</fieldset>
+<fieldset><legend>Передача UART</legend>
+<label>Скорость, бит/с<input name="txBaud" type="number" min="300" max="230400" value="9600"></label>
+<label>Биты данных<select name="txBits"><option value="7">7</option><option value="8" selected>8</option></select></label>
+<label>Чётность<select name="txParity"><option value="none">Нет</option><option value="odd">Нечётная</option><option value="even">Чётная</option></select></label>
+<label>Стоп-биты<select name="txStop"><option value="1">1</option><option value="2">2</option></select></label>
+</fieldset>
+</div>
 <label>Тишина перед отправкой пакета, мс<input name="idleMs" type="number" min="0" max="1000" value="150"></label>
 <label>Максимум данных в пакете, байт<input name="maxBytes" type="number" min="1" max="1024" value="256"></label>
 <label>Идентификация<select name="identityMode">

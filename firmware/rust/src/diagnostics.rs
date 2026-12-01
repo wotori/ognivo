@@ -67,3 +67,22 @@ pub fn latest_events(limit: usize) -> Vec<Diagnostic> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+
+    #[no_mangle]
+    extern "C" fn diagnostics_lock() {
+        while LOCKED.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[no_mangle]
+    extern "C" fn diagnostics_unlock() {
+        LOCKED.store(false, Ordering::Release);
+    }
+}

@@ -107,6 +107,7 @@ static int write_uart(int p, const uint8_t *data, size_t size, const line_t *lin
 
 static int configure_uart(int p, port_worker_t *worker, const line_t *line)
 {
+    if (uart_wait_tx_done(p, pdMS_TO_TICKS(5000)) != ESP_OK) return -1;
     if (uart_set_baudrate(p,line->baud)!=ESP_OK ||
         uart_set_word_length(p,line->bits==7 ? UART_DATA_7_BITS : UART_DATA_8_BITS)!=ESP_OK ||
         uart_set_parity(p,line->parity==0 ? UART_PARITY_DISABLE : line->parity==1 ? UART_PARITY_ODD : UART_PARITY_EVEN)!=ESP_OK ||

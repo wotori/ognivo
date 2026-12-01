@@ -1121,11 +1121,25 @@ export interface components {
                 idle_ms: number;
                 max_bytes: number;
             };
+            /** @description Форматы UART для прозрачного TCP. Без переопределения действует формат физического порта. */
+            serial?: {
+                rx: components["schemas"]["SerialFormat"];
+                tx: components["schemas"]["SerialFormat"];
+            };
             identification_hex?: string;
             eldis_serial_hex?: {
                 serial_number: number;
                 custom_id_hex: string;
             };
+        };
+        SerialFormat: {
+            baud_rate: number;
+            /** @enum {unknown} */
+            data_bits: 7 | 8;
+            /** @enum {unknown} */
+            parity: "none" | "odd" | "even";
+            /** @enum {unknown} */
+            stop_bits: 1 | 2;
         };
         EthernetConfig: {
             /** @constant */

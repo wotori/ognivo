@@ -11,6 +11,10 @@ ROOT=Path(__file__).resolve().parents[1]
 SUPPORT=json.loads((ROOT/"tests"/"fixtures"/"support-report.json").read_text())
 CFG={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy":"mtls","endpoints":["wss://relay.test/device/v1/connect"]},
      "ports":{p:{"mode":mode,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p, mode in [("rs232","raw"),("rs485","modbus_gateway")]}}
+LINE_OVERRIDE = {
+    "rx": {"baud_rate": 9600, "data_bits": 8, "parity": "none", "stop_bits": 1},
+    "tx": {"baud_rate": 19200, "data_bits": 7, "parity": "even", "stop_bits": 2},
+}
 RESERVE_PROFILES = [
     {"enabled": False, "port": "rs485", "protocol": "modbus_tcp",
      "transport": {"mode": "client", "addresses": [{"host": f"reserve-{index}.test", "port": 4201}]}}
@@ -59,7 +63,7 @@ def mocked(route):
                 {"enabled": True, "port": "rs232", "protocol": "raw",
                  "transport": {"mode": "client", "addresses": [{"host": "one.test", "port": 4201},
                      {"host": "two.test", "port": 4202}]}, "utc_hours": [8, 18],
-                 "frame": {"idle_ms": 150, "max_bytes": 768},
+                 "frame": {"idle_ms": 150, "max_bytes": 768}, "serial": LINE_OVERRIDE,
                  "eldis_serial_hex": {"serial_number": 305419896,
                      "custom_id_hex": "00000000000000000000000000000002"}},
                 {"enabled": True, "port": "rs485", "protocol": "modbus_tcp",
@@ -120,6 +124,11 @@ def main():
             first.locator('[name=addresses]').fill("one.test:4201\ntwo.test:4202")
             first.locator('[name=utcHours]').fill("8, 18")
             first.locator('[name=maxBytes]').fill("768")
+            first.locator('[name=serial]').check()
+            first.locator('[name=txBaud]').fill("19200")
+            first.locator('[name=txBits]').select_option("7")
+            first.locator('[name=txParity]').select_option("even")
+            first.locator('[name=txStop]').select_option("2")
             first.locator('[name=identityMode]').select_option("hex")
             first.locator('[name=identification]').fill("0002")
             assert page.evaluate("JSON.parse(document.getElementById('conf').value).connections[0].identification_hex") == "0002"
@@ -169,6 +178,8 @@ def main():
             assert page.locator("#sht30interval").input_value() == "0"
             assert first.locator('[name=identityMode]').input_value() == "eldis"
             assert first.locator('[name=eldisSerial]').input_value() == "305419896"
+            assert first.locator('[name=txBaud]').input_value() == "19200"
+            assert first.locator('[name=txParity]').input_value() == "even"
             assert second.locator('[name=port]').input_value() == "rs485"
             assert page.locator('#connection8 [name=addresses]').input_value() == "reserve-8.test:4201"
             assert not page.locator('#connection8 [name=enabled]').is_checked()

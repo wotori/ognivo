@@ -23,6 +23,8 @@ pub struct Connection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<RawFrame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<RawSerial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identification_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eldis_serial_hex: Option<EldisSerialHex>,
@@ -59,6 +61,40 @@ pub struct Address {
 pub struct RawFrame {
     pub idle_ms: u16,
     pub max_bytes: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawSerial {
+    pub rx: SerialFormat,
+    pub tx: SerialFormat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerialFormat {
+    pub baud_rate: u32,
+    pub data_bits: u8,
+    pub parity: Parity,
+    pub stop_bits: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Parity {
+    None,
+    Odd,
+    Even,
+}
+
+pub(crate) fn valid_line(baud_rate: u32, data_bits: u8, stop_bits: u8) -> bool {
+    (300..=230_400).contains(&baud_rate) && matches!(data_bits, 7 | 8) && matches!(stop_bits, 1 | 2)
+}
+
+impl SerialFormat {
+    fn valid(self) -> bool {
+        valid_line(self.baud_rate, self.data_bits, self.stop_bits)
+    }
 }
 
 /// Legacy "Serial number + HEX" profile accepted by the METEOR reader.
@@ -193,6 +229,7 @@ impl Connection {
         if self.protocol == Protocol::ModbusTcp {
             if self.port != Port::Rs485
                 || self.frame.is_some()
+                || self.serial.is_some()
                 || self.identification_hex.is_some()
                 || self.eldis_serial_hex.is_some()
             {
@@ -201,9 +238,12 @@ impl Connection {
         } else if self.frame.is_some_and(|f| {
             f.idle_ms > 1000 || !(1..=MAX_RAW_FRAME).contains(&(f.max_bytes as usize))
         }) || self
-            .identification_hex
-            .as_deref()
-            .is_some_and(|id| !valid_hex(id, MAX_PREAMBLE_BYTES))
+            .serial
+            .is_some_and(|line| !line.rx.valid() || !line.tx.valid())
+            || self
+                .identification_hex
+                .as_deref()
+                .is_some_and(|id| !valid_hex(id, MAX_PREAMBLE_BYTES))
             || self
                 .eldis_serial_hex
                 .as_ref()
@@ -303,6 +343,43 @@ mod tests {
             "identification_hex": "0002bD00"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn accepts_directional_formats_only_for_raw_profiles() {
+        let mut profile = raw();
+        assert_eq!(profile.serial, None);
+        let rx = SerialFormat {
+            baud_rate: 9_600,
+            data_bits: 8,
+            parity: Parity::None,
+            stop_bits: 1,
+        };
+        let mut tx = SerialFormat {
+            baud_rate: 19_200,
+            data_bits: 7,
+            parity: Parity::Even,
+            stop_bits: 2,
+        };
+        profile.serial = Some(RawSerial { rx, tx });
+        assert!(profile.valid());
+        assert_eq!(
+            from_value::<Connection>(to_value(&profile).unwrap()).unwrap(),
+            profile
+        );
+
+        tx.baud_rate = 299;
+        profile.serial = Some(RawSerial { rx, tx });
+        assert!(!profile.valid());
+
+        profile.port = Port::Rs485;
+        profile.protocol = Protocol::ModbusTcp;
+        profile.frame = None;
+        profile.identification_hex = None;
+        profile.serial = Some(RawSerial { rx, tx: rx });
+        assert!(!profile.valid());
+        profile.serial = None;
+        assert!(profile.valid());
     }
 
     #[test]

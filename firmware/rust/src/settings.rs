@@ -58,7 +58,6 @@ extern "C" {
     fn settings_net_address(address: u32, mask: u32, gateway: u32) -> bool;
     fn settings_net_dns(backup: bool, address: u32) -> bool;
     fn esp_timer_get_time() -> i64;
-    fn port_configure(port: c_int, baud: u32, bits: u8, parity: u8, stop: u8) -> bool;
     fn settings_default_host() -> *const c_char;
     fn settings_default_port() -> u16;
 }
@@ -243,15 +242,9 @@ pub fn links() -> Option<(Arc<Links>, u32)> {
 
 fn program(value: Applied, previous: Option<Applied>) -> bool {
     for (index, uart) in value.uart.iter().enumerate() {
-        if !unsafe {
-            port_configure(
-                index as c_int + 1,
-                uart.baud,
-                uart.data,
-                uart.parity,
-                uart.stop,
-            )
-        } {
+        let timing =
+            crate::serial_io::PortTiming::new(uart.baud, uart.data, uart.parity, uart.stop);
+        if !crate::serial_io::configure_base(index as c_int + 1, timing) {
             return false;
         }
     }

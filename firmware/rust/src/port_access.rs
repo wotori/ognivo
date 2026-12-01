@@ -1,7 +1,20 @@
-use core::ffi::c_int;
+use core::{
+    ffi::c_int,
+    sync::atomic::{AtomicU8, Ordering},
+};
 use gateway_core::serial::AccessGate;
 
 static PORT_ACCESS: AccessGate = AccessGate::new();
+static LINE_FAULTS: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_line_healthy(port: c_int, healthy: bool) {
+    let bit = 1 << port;
+    if healthy {
+        LINE_FAULTS.fetch_and(!bit, Ordering::Release);
+    } else {
+        LINE_FAULTS.fetch_or(bit, Ordering::Release);
+    }
+}
 
 extern "C" {
     fn port_lock(port: c_int, wait_ms: u32) -> bool;
@@ -14,7 +27,16 @@ pub fn maintenance_pending() -> bool {
 
 pub fn claim(port: c_int, wait_ms: u32) -> bool {
     PORT_ACCESS.claim(
-        || unsafe { port_lock(port, wait_ms) },
+        || {
+            if !unsafe { port_lock(port, wait_ms) } {
+                return false;
+            }
+            if LINE_FAULTS.load(Ordering::Acquire) & (1 << port) != 0 {
+                unsafe { port_release(port) };
+                return false;
+            }
+            true
+        },
         || unsafe { port_release(port) },
     )
 }
@@ -59,7 +81,7 @@ impl Drop for Lease {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{Lease, Maintenance, PORT_ACCESS};
     use crate::{
         channels::{Channels, Reply},
@@ -72,7 +94,7 @@ mod tests {
     };
 
     static LOCKS: AtomicU32 = AtomicU32::new(0);
-    static SCENARIO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static SCENARIO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const LINE_ONE: &str = "0d236501-35a3-431e-aaf0-a179c5b5a612";
     const LINE_TWO: &str = "0d236501-35a3-431e-aaf0-a179c5b5a613";
