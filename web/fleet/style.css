@@ -95,6 +95,7 @@ thead { color: var(--subtle); }
 .fleet-nav a[aria-current="page"] { border-color: var(--border); background: var(--paper); text-decoration: none; }
 .rollout-details, .rollout-release, .rollout-wave { margin-top: 14px; }
 .rollout-details a { color: var(--accent); }
+.rotation-record { margin-top: 14px; }
 
 @media (max-width: 760px) {
   .fleet-layout { grid-template-columns: minmax(0, 1fr); }

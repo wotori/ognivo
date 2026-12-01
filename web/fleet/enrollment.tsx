@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { describeError, FleetError, type Enrollment, type EnrollmentCode, type FleetApi } from "./api";
+import { CertificateForm, downloadCsr, readCertificate } from "./certificate";
 
 const states: Record<Enrollment["state"], string> = {
   unclaimed: "Ожидает запроса шлюза",
@@ -8,32 +9,8 @@ const states: Record<Enrollment["state"], string> = {
   revoked: "Код отозван",
   expired: "Срок кода истёк",
 };
-// The device reserves one byte each for a separator and the terminating NUL.
-const maxBundleBytes = 6142;
-
 function time(value: string) {
   return new Date(value).toLocaleString("ru-RU");
-}
-
-function certificateCount(pem: string): number {
-  const parts = pem.trim().split("-----END CERTIFICATE-----");
-  if (parts.pop()?.trim()) return -1;
-  for (const part of parts) {
-    const [begin, ...payload] = part.trim().split(/\r?\n/);
-    if (begin !== "-----BEGIN CERTIFICATE-----" || !/^[A-Za-z0-9+/]+={0,2}$/.test(payload.join(""))) {
-      return -1;
-    }
-  }
-  return parts.length;
-}
-
-function downloadCsr(id: string, csr: string) {
-  const url = URL.createObjectURL(new Blob([csr], { type: "application/pkcs10" }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `ognivo-${id}.csr.pem`;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function EnrollmentPanel({ id, api, onExpired }: {
@@ -106,25 +83,10 @@ export function EnrollmentPanel({ id, api, onExpired }: {
     run(async () => setCode(await api.createEnrollment(id, minutes)));
   }
 
-  function publish(event: FormEvent<HTMLFormElement>, claim: Enrollment) {
-    event.preventDefault();
-    const form = event.currentTarget;
+  function publish(form: HTMLFormElement, claim: Enrollment) {
     const inputs = new FormData(form);
-    const leaf = inputs.get("certificate");
-    const chain = inputs.get("chain");
     run(async () => {
-      if (!(leaf instanceof File) || !(chain instanceof File) || !leaf.size ||
-        leaf.size + chain.size > maxBundleBytes) {
-        throw new Error("Выберите сертификат и, при необходимости, цепочку PEM общим размером до 6142 байт.");
-      }
-      const [certificate, intermediates] = await Promise.all([leaf.text(), chain.text()]);
-      const chainCount = certificateCount(intermediates);
-      if (certificateCount(certificate) !== 1 || chainCount < 0 || chainCount > 4) {
-        throw new Error("Выберите один сертификат шлюза и до четырёх промежуточных сертификатов в формате PEM.");
-      }
-      const updated = await api.publishEnrollment(id, claim.enrollment_id, {
-        client_certificate_pem: certificate, issuer_chain_pem: intermediates,
-      });
+      const updated = await api.publishEnrollment(id, claim.enrollment_id, await readCertificate(inputs));
       setItems((previous) => previous?.map((item) => item.enrollment_id === updated.enrollment_id ? updated : item) ?? null);
       form.reset();
       setNotice("Сертификат опубликован. Отправьте тот же код с локальной панели шлюза.");
@@ -195,12 +157,9 @@ export function EnrollmentPanel({ id, api, onExpired }: {
             });
           }}>Отозвать код</button>}
         </div>}
-        {!disabled && claim.state === "pending" && <form className="update-form" onSubmit={(event) => publish(event, claim)}>
-          <p>Передайте CSR доверенному УЦ и добавьте отпечаток выданного сертификата в реестр relay.</p>
-          <label>Сертификат шлюза (PEM)<input name="certificate" type="file" accept=".pem,.crt,.cer" required disabled={busy} /></label>
-          <label>Промежуточная цепочка (PEM)<input name="chain" type="file" accept=".pem,.crt,.cer" disabled={busy} /></label>
-          <button type="submit" disabled={busy}>Опубликовать сертификат</button>
-        </form>}
+        {!disabled && claim.state === "pending" && <CertificateForm busy={busy} onPublish={(form) => publish(form, claim)}>
+          Передайте CSR доверенному УЦ и добавьте отпечаток выданного сертификата в реестр relay.
+        </CertificateForm>}
       </details>;
     })}
   </section>;

@@ -172,6 +172,7 @@ def run(relay):
             "audience": "fleet",
             "issuer_public_pem": str(public_key),
             "enrollment_enabled": True,
+            "certificate_renew_listen": "127.0.0.1:0",
             "console": {
                 "origin": origin,
                 "client_id": "ognivo-console",
@@ -190,6 +191,7 @@ def run(relay):
         try:
             ready = process.stderr.readline().strip()
             assert ready.startswith("fleet "), ready + process.stderr.read() if process.poll() else ready
+            assert process.stderr.readline().startswith("certificate renewal ")
             assert process.stderr.readline().startswith("listening ")
             cookies = http.cookiejar.CookieJar()
             # Bench CAs share a subject. Select the test trust root by origin.
@@ -268,6 +270,14 @@ def run(relay):
             assert json.loads(payload)["items"][0]["state"] == "unclaimed"
             limited = access_token(provider, int(time.time()), scopes="gateway.read")
             assert request(enrollment, headers={"Authorization": f"Bearer {limited}"})[0] == 403
+            rotations = f"/api/v1/devices/{device_id}/certificate-rotations"
+            assert request(rotations, headers={"Authorization": f"Bearer {limited}"})[0] == 403
+            assert json.loads(request(rotations)[2]) == {"items": []}
+            rotation_request = {"expires_at": job["expires_at"]}
+            assert request(rotations, "POST", rotation_request)[0] == 403
+            status, headers, payload = request(rotations, "POST", rotation_request, csrf)
+            assert status == 409 and headers["Cache-Control"] == "private, no-store"
+            assert json.loads(payload)["code"] == "rotation_session_required"
             claim = f"{enrollment}/{issued['enrollment_id']}"
             assert request(claim, "DELETE", headers=csrf)[0] == 204
             assert json.loads(request(claim)[2])["state"] == "revoked"
@@ -288,7 +298,7 @@ def run(relay):
                 provider.shutdown()
                 provider_thread.join(timeout=5)
             provider.server_close()
-    print("Fleet console OIDC HTTPS, PKCE, callback replay, CSRF, scoped enrollment and logout passed")
+    print("Fleet console OIDC HTTPS, PKCE, CSRF, scoped enrollment and rotation, and logout passed")
 
 
 if __name__ == "__main__":

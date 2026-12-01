@@ -55,6 +55,7 @@ def main():
     writes = []
     campaign = {}
     enrollments = []
+    rotations = []
 
     def status(device_id=ID):
         return {
@@ -179,6 +180,48 @@ def main():
                     return
                 claim.update(state="issued", issued_at=datetime.now(timezone.utc).isoformat(), issued_by="tech")
                 reply({**claim, "csr_pem": CSR})
+        elif path == "/certificate-rotations":
+            assert "gateway.enroll" in state["scopes"]
+            if state.get("rotation_disabled"):
+                reply({}, 404)
+            elif request.method == "GET":
+                reply({"items": rotations})
+            else:
+                assert request.method == "POST" and state["online"]
+                assert not any(item["state"] in {"awaiting_csr", "awaiting_certificate", "ready"} for item in rotations)
+                expiry = request.post_data_json["expires_at"]
+                now = datetime.now(timezone.utc)
+                assert 3 * 3600 < (datetime.fromisoformat(expiry) - now).total_seconds() <= 4 * 3600
+                rotation = {
+                    "rotation_id": str(uuid4()), "state": "awaiting_csr", "expires_at": expiry,
+                    "created_at": now.isoformat(), "created_by": "rotation-operator",
+                    "previous_certificate_sha256": "12" * 32, "candidate_certificate_sha256": None,
+                    "issued_at": None, "issued_by": None, "confirmed_at": None,
+                    "cancelled_at": None, "cancelled_by": None,
+                }
+                rotations.insert(0, rotation)
+                reply(rotation, 201)
+        elif path.startswith("/certificate-rotations/"):
+            assert "gateway.enroll" in state["scopes"]
+            rotation = next(item for item in rotations if item["rotation_id"] == path.split("/")[2])
+            if request.method == "GET":
+                assert rotation["state"] == "awaiting_certificate"
+                reply({**rotation, "csr_pem": CSR})
+            elif request.method == "DELETE":
+                assert rotation["state"] in {"awaiting_csr", "awaiting_certificate", "ready"}
+                rotation.update(state="cancelled", cancelled_at=datetime.now(timezone.utc).isoformat(),
+                                cancelled_by="rotation-cancelled-by")
+                reply(code=204)
+            else:
+                assert request.method == "PUT" and path.endswith("/certificate")
+                assert rotation["state"] == "awaiting_certificate"
+                assert request.post_data_json == {"client_certificate_pem": CERTIFICATE, "issuer_chain_pem": CERTIFICATE}
+                if not state.get("rotation_pinned"):
+                    reply({"code": "rotation_overlap_required"}, 409)
+                    return
+                rotation.update(state="ready", issued_at=datetime.now(timezone.utc).isoformat(),
+                                issued_by="rotation-issuer", candidate_certificate_sha256="ab" * 32)
+                reply({**rotation, "csr_pem": CSR})
         elif path == "/config" and request.method == "GET":
             trial = state["trial"]
             reply({
@@ -309,7 +352,47 @@ def main():
             page.get_by_role("button", name="Скрыть код").click()
             assert not secret.count()
             assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
+            state["rotation_disabled"] = True
+            page.get_by_role("button", name="Ротация сертификата", exact=True).click()
+            rotation_panel = page.get_by_role("region", name="Ротация сертификата")
+            rotation_panel.get_by_text("На этом сервере ротация сертификатов отключена.").wait_for()
+            state["rotation_disabled"] = False
+            rotation_panel.get_by_role("button", name="Обновить ротации").click()
+            rotation_start = rotation_panel.get_by_role("button", name="Начать ротацию")
+            rotation_panel.get_by_text("Для запуска ротации дождитесь свежего отчёта от шлюза.").wait_for()
+            assert rotation_start.is_disabled()
             state["online"] = True
+            rotation_start.click()
+            rotation_panel.get_by_text("Ожидает CSR от шлюза", exact=False).wait_for()
+            rotation_panel.get_by_role("button", name="Отменить ротацию").click()
+            rotation_panel.get_by_text("rotation-cancelled-by", exact=False).wait_for()
+            rotation_start.click()
+            rotation_panel.get_by_text("Ожидает CSR от шлюза", exact=False).wait_for()
+            active_rotation = rotations[0]
+            active_rotation["state"] = "awaiting_certificate"
+            rotation_panel.get_by_role("button", name="Обновить ротации").click()
+            with page.expect_download() as rotation_csr:
+                rotation_panel.get_by_role("button", name="Скачать CSR").click()
+            assert rotation_csr.value.suggested_filename == f"ognivo-{active_rotation['rotation_id']}.csr.pem"
+            assert rotation_csr.value.path().read_text() == CSR
+            pem_file = {"name": "certificate.pem", "mimeType": "application/x-pem-file", "buffer": CERTIFICATE.encode()}
+            rotation_panel.get_by_label("Сертификат шлюза (PEM)").set_input_files(pem_file)
+            rotation_panel.get_by_label("Промежуточная цепочка (PEM)").set_input_files(pem_file)
+            rotation_publish = rotation_panel.get_by_role("button", name="Опубликовать сертификат")
+            rotation_publish.click()
+            rotation_panel.get_by_role("alert").filter(has_text="одновременно допущены оба отпечатка").wait_for()
+            state["rotation_pinned"] = True
+            rotation_publish.click()
+            rotation_panel.get_by_text("Ожидает подтверждения шлюза", exact=False).wait_for()
+            rotation_panel.get_by_text("Сохраните допуск обоих отпечатков", exact=False).wait_for()
+            assert rotation_panel.get_by_text("ab" * 32, exact=True).is_visible()
+            assert rotation_panel.get_by_text("rotation-issuer", exact=False).is_visible()
+            assert rotation_panel.get_by_text("Допуск прежнего отпечатка можно снять", exact=False).count() == 0
+            active_rotation.update(state="confirmed", confirmed_at=datetime.now(timezone.utc).isoformat())
+            rotation_panel.get_by_text("Ротация подтверждена", exact=False).wait_for()
+            rotation_panel.get_by_text("Допуск прежнего отпечатка можно снять", exact=False).wait_for()
+            assert rotation_panel.get_by_role("button", name="Отменить ротацию").count() == 0
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_role("button", name="Настройки", exact=True).click()
             page.locator('[name="rs232.baud_rate"]').fill("19200")
             apply = page.get_by_role("button", name="Применить на 90 секунд")
@@ -380,6 +463,7 @@ def main():
             assert apply.count() == 0
             assert page.get_by_role("link", name="Кампании OTA").count() == 0
             assert page.get_by_role("button", name="Регистрация", exact=True).count() == 0
+            assert page.get_by_role("button", name="Ротация сертификата", exact=True).count() == 0
             page.get_by_role("button", name="Прошивка", exact=True).click()
             assert page.get_by_role("form", name="Обновление устройства").count() == 0
             assert not errors, errors
@@ -388,7 +472,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Chromium: Fleet session, role controls, enrollment, revisioned retry, trial gating, OTA and rollout approval passed")
+    print("Chromium: Fleet session, role controls, enrollment, rotation audit, revisioned retry, OTA and rollout approval passed")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import { ConfigEditor } from "../shared/config-editor";
 import { downloadSupportReport, type ConfigSnapshot, type GatewayConfig, type Job } from "../shared/management";
 import { describeError, FleetApi, FleetError, type FleetConfig, type FleetDevice, type FleetJob, type Release, type Session } from "./api";
 import { EnrollmentPanel } from "./enrollment";
+import { RotationPanel } from "./rotation";
 
 export const linkNames: Record<string, string> = {
   online: "В сети", offline: "Вне сети", connecting: "Подключается",
@@ -68,7 +69,7 @@ export function DevicePanel({ id, api, session, onExpired }: DeviceProps) {
   const [selected, setSelected] = useState<FleetJob | null>(null);
   const [closing, setClosing] = useState<{ job: string; trial: string } | null>(null);
   const [editBase, setEditBase] = useState<EditBase | null>(null);
-  const [section, setSection] = useState<"summary" | "config" | "firmware" | "jobs" | "enrollment">("summary");
+  const [section, setSection] = useState<"summary" | "config" | "firmware" | "jobs" | "enrollment" | "rotation">("summary");
   const [problem, setProblem] = useState("");
   const [historyProblem, setHistoryProblem] = useState("");
   const [catalogProblem, setCatalogProblem] = useState("");
@@ -231,9 +232,12 @@ export function DevicePanel({ id, api, session, onExpired }: DeviceProps) {
           key={key} onClick={() => setSection(key)}>{label}</button>)}
         {canEnroll && <button type="button" aria-current={section === "enrollment" ? "page" : undefined}
           onClick={() => setSection("enrollment")}>Регистрация</button>}
+        {canEnroll && <button type="button" aria-current={section === "rotation" ? "page" : undefined}
+          onClick={() => setSection("rotation")}>Ротация сертификата</button>}
       </nav>
       {problem && <p className="warning" role="alert">{problem}</p>}
       {canEnroll && section === "enrollment" && <EnrollmentPanel id={id} api={api} onExpired={onExpired} />}
+      {canEnroll && section === "rotation" && <RotationPanel id={id} api={api} onExpired={onExpired} online={available} />}
       <section hidden={section !== "summary"} aria-labelledby="heading-summary">
         <h2 id="heading-summary">Состояние шлюза</h2>
         <dl className="facts">

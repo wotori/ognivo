@@ -11,6 +11,7 @@ export type Release = FirmwareManifest;
 export type Enrollment = components["schemas"]["EnrollmentStatus"];
 export type EnrollmentCertificate = components["schemas"]["EnrollmentCertificate"];
 export type EnrollmentCode = operations["createDeviceEnrollment"]["responses"][201]["content"]["application/json"];
+export type Rotation = components["schemas"]["RotationStatus"];
 
 type Page<T> = { items: T[]; next_cursor: string | null };
 type Retry = { signature: string; key: string; body: string };
@@ -47,6 +48,17 @@ const errorMessages: Record<string, string> = {
   enrollment_bundle_too_large: "Сертификат и цепочка превышают предел прошивки.",
   enrollment_already_issued: "Для заявки уже опубликован сертификат.",
   unknown_enrollment: "Заявка больше недоступна. Обновите список.",
+  rotation_disabled: "На этом сервере ротация сертификатов отключена.",
+  rotation_session_required: "Дождитесь подключения шлюза и первого отчёта по WSS.",
+  rotation_credential_denied: "Действующий сертификат шлюза должен быть явно допущен в реестре relay.",
+  rotation_in_progress: "У шлюза уже есть незавершённая ротация. Обновите состояние.",
+  invalid_rotation_expiry: "Сервер отклонил срок действия заявки. Проверьте часы компьютера.",
+  rotation_inactive: "Заявка истекла, отменена или уже подтверждена. Обновите состояние.",
+  rotation_csr_required: "Шлюз ещё не передал новый CSR.",
+  rotation_overlap_required: "В реестре relay должны быть одновременно допущены оба отпечатка.",
+  rotation_already_issued: "Для этой заявки уже опубликован другой сертификат.",
+  rotation_already_confirmed: "Шлюз уже подтвердил ротацию. Обновите состояние.",
+  unknown_rotation: "Заявка на ротацию больше недоступна. Обновите состояние.",
   busy: "Устройство уже выполняет работу. Повторите позже.",
 };
 
@@ -64,6 +76,8 @@ const devicePath = (id: string) => `/api/v1/devices/${encodeURIComponent(id)}`;
 const rolloutPath = (id: string) => `/api/v1/rollouts/${encodeURIComponent(id)}`;
 const enrollmentPath = (id: string) => `${devicePath(id)}/enrollments`;
 const claimPath = (id: string, claim: string) => `${enrollmentPath(id)}/${encodeURIComponent(claim)}`;
+const rotationsPath = (id: string) => `${devicePath(id)}/certificate-rotations`;
+const rotationPath = (id: string, rotation: string) => `${rotationsPath(id)}/${encodeURIComponent(rotation)}`;
 
 function pagePath(path: string, cursor?: string) {
   const parameters = new URLSearchParams({ limit: "25" });
@@ -95,6 +109,13 @@ export class FleetApi {
     return (await this.request(path, { signal })).json();
   }
 
+  private async write<T>(path: string, method: "POST" | "PUT", body: object): Promise<T> {
+    const response = await this.request(path, {
+      method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    return response.json();
+  }
+
   sessionInfo(signal?: AbortSignal) {
     return this.read<Session>("/api/v1/console/session", signal);
   }
@@ -120,24 +141,38 @@ export class FleetApi {
     return this.read<Enrollment>(claimPath(id, claim), signal);
   }
 
-  async createEnrollment(id: string, minutes: number): Promise<EnrollmentCode> {
+  createEnrollment(id: string, minutes: number) {
     const expiresAt = new Date(Date.now() + minutes * 60_000).toISOString();
-    const response = await this.request(enrollmentPath(id), {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ expires_at: expiresAt }),
-    });
-    return response.json();
+    return this.write<EnrollmentCode>(enrollmentPath(id), "POST", { expires_at: expiresAt });
   }
 
   async revokeEnrollment(id: string, claim: string) {
     await this.request(claimPath(id, claim), { method: "DELETE" });
   }
 
-  async publishEnrollment(id: string, claim: string, certificate: EnrollmentCertificate): Promise<Enrollment> {
-    const response = await this.request(`${claimPath(id, claim)}/certificate`, {
-      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(certificate),
-    });
-    return response.json();
+  publishEnrollment(id: string, claim: string, certificate: EnrollmentCertificate) {
+    return this.write<Enrollment>(`${claimPath(id, claim)}/certificate`, "PUT", certificate);
+  }
+
+  async rotations(id: string, signal?: AbortSignal) {
+    return (await this.read<{ items: Rotation[] }>(rotationsPath(id), signal)).items;
+  }
+
+  rotation(id: string, rotation: string) {
+    return this.read<Rotation>(rotationPath(id, rotation));
+  }
+
+  startRotation(id: string, hours: number) {
+    const expiresAt = new Date(Date.now() + hours * 3_600_000).toISOString();
+    return this.write<Rotation>(rotationsPath(id), "POST", { expires_at: expiresAt });
+  }
+
+  async cancelRotation(id: string, rotation: string) {
+    await this.request(rotationPath(id, rotation), { method: "DELETE" });
+  }
+
+  publishRotation(id: string, rotation: string, certificate: EnrollmentCertificate) {
+    return this.write<Rotation>(`${rotationPath(id, rotation)}/certificate`, "PUT", certificate);
   }
 
   async config(id: string, signal?: AbortSignal): Promise<FleetConfig | null> {
