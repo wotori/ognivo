@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import struct
 import sys
 from tempfile import TemporaryDirectory
@@ -90,6 +91,18 @@ def exercise(build, recovery_build, folder):
     changed[-1] = 0
     corrupted.write_bytes(changed)
     rejects((*args[:3], corrupted, *args[4:]), "unexpected signature block or signer")
+
+    bad_build = folder / "bad-build"
+    shutil.copytree(build, bad_build)
+    initial_ota = bad_build / "ota-data-initial.bin"
+    original_ota = initial_ota.read_bytes()
+    initial_ota.write_bytes(b"\0" * len(original_ota))
+    rejects((bad_build, *args[1:]), "erased initial OTA data")
+    initial_ota.write_bytes(original_ota)
+    unpadded = bad_build / "app-unsigned.bin"
+    unpadded.write_bytes(unpadded.read_bytes()[:-SECTOR_SIZE])
+    sign(unpadded, corrupted, primary_key)
+    rejects((bad_build, *args[1:3], corrupted, *args[4:]), "required 65536-byte padding")
 
     assert all(path.stat().st_size % SECTOR_SIZE == 0 for path in (bootloader, app, recovery))
     print("Secure Boot V2: primary and recovery keys, layout, image signatures and rejection checks passed")

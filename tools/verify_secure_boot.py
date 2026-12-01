@@ -17,6 +17,7 @@ from bench_probe import describe_image, fingerprint
 
 
 SECTOR_SIZE = 4096
+MMU_PAGE_SIZE = 65536
 SIGNATURE_BLOCK_SIZE = 1216
 PARTITION_TABLE_OFFSET = 0xC000
 
@@ -41,17 +42,15 @@ def public_digest(path):
     return digest.hex()
 
 
-def match_unsigned(signed, original):
-    payload = signed[:-SECTOR_SIZE]
-    if not payload.startswith(original) or any(byte != 0xFF for byte in payload[len(original):]):
-        raise ValueError("signed payload differs from the unsigned candidate")
-
-
-def verify_image(path, unsigned, signers, limit):
+def verify_image(path, unsigned, signers, limit, alignment=SECTOR_SIZE):
+    original = unsigned.read_bytes()
+    if not original or len(original) % alignment:
+        raise ValueError(f"{unsigned.name} lacks the required {alignment}-byte padding")
     signed = path.read_bytes()
-    if not 2 * SECTOR_SIZE <= len(signed) <= limit or len(signed) % SECTOR_SIZE:
+    if len(signed) > limit:
         raise ValueError(f"{path.name} does not fit its Secure Boot region")
-    match_unsigned(signed, unsigned.read_bytes())
+    if len(signed) != len(original) + SECTOR_SIZE or signed[:-SECTOR_SIZE] != original:
+        raise ValueError("signed payload differs from the unsigned candidate")
     info = sdk("-m", "espsecure", "signature_info_v2", path)
     digests = [
         digest.replace(" ", "")
@@ -88,8 +87,11 @@ def ota_slots(table):
         "nvs": ("data", "nvs", 0xFFB000, 0x5000),
         "otadata": ("data", "ota", 0xE000, 0x2000),
         "factory": ("data", "nvs", 0x810000, 0x10000),
+        "runtime": ("data", "nvs", 0x820000, 0x20000),
+        "spool": ("data", "nvs", 0x840000, 0x40000),
+        "storage": ("data", "fat", 0x880000, 0x77B000),
     }
-    if any(partitions.get(name) != layout for name, layout in expected.items()):
+    if partitions != expected:
         raise ValueError("the signed set requires the Ognivo Secure Boot layout")
     return {name: partitions[name][2:] for name in ("ota_0", "ota_1")}
 
@@ -103,18 +105,22 @@ def verify(build, recovery_build, bootloader, app, recovery, primary_key, recove
     if partition != (recovery_build / table.name).read_bytes():
         raise ValueError("recovery and primary builds use different partition tables")
     slots = ota_slots(table)
+    ota_initial = (build / "ota-data-initial.bin").read_bytes()
+    if ota_initial != b"\xff" * (2 * SECTOR_SIZE) or ota_initial != (recovery_build / "ota-data-initial.bin").read_bytes():
+        raise ValueError("both packages must contain erased initial OTA data")
     limit = min(length for _, length in slots.values())
     loader = verify_image(bootloader, build / "bootloader-unsigned.bin",
                           {primary: primary_key, secondary: recovery_key}, PARTITION_TABLE_OFFSET)
-    active = describe_image(verify_image(app, build / "app-unsigned.bin", {primary: primary_key}, limit))
+    active = describe_image(verify_image(app, build / "app-unsigned.bin", {primary: primary_key}, limit, MMU_PAGE_SIZE))
     fallback = describe_image(verify_image(recovery, recovery_build / "app-unsigned.bin",
-                                           {secondary: recovery_key}, limit))
+                                           {secondary: recovery_key}, limit, MMU_PAGE_SIZE))
     if active["build_id"] == fallback["build_id"]:
         raise ValueError("recovery must use a distinct Ognivo application build")
     return {
         "format": 1,
         "partition_table_offset": PARTITION_TABLE_OFFSET,
         "partition_table_sha256": fingerprint(partition),
+        "ota_data_initial_sha256": fingerprint(ota_initial),
         "slots": {name: {"offset": offset, "bytes": length} for name, (offset, length) in slots.items()},
         "bootloader": {"bytes": len(loader), "sha256": fingerprint(loader), "signers": [primary, secondary]},
         "application": active | {"signer": primary},

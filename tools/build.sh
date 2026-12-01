@@ -40,28 +40,13 @@ cargo +esp build --manifest-path firmware/rust/Cargo.toml --locked --release --t
 mkdir -p "$build_dir/rust"
 cp "$CARGO_TARGET_DIR/$target/release/libognivo_device.a" "$build_dir/rust/"
 if "$secure_boot"; then
+    source "$root/tools/secure-boot-build.sh"
     idf.py -C firmware -B "$build_dir" "${sdk_config[@]}" reconfigure
-    out="$root/dist/$(basename "$build_dir")"
-    config="$build_dir/sdkconfig.secure-boot"
-    if ! grep -qx 'CONFIG_SECURE_BOOT_V2_RSA_ENABLED=y' "$config" ||
-        ! grep -qx 'CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y' "$config" ||
-        ! grep -qx 'CONFIG_PARTITION_TABLE_OFFSET=0xc000' "$config" ||
-        ! grep -qx 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions-secure-boot.csv"' "$config" ||
-        grep -Eq '^CONFIG_(SECURE_BOOT_BUILD_SIGNED_BINARIES|SECURE_BOOT_ENABLE_AGGRESSIVE_KEY_REVOKE|BOOTLOADER_APP_ANTI_ROLLBACK|SECURE_FLASH_ENC_ENABLED)=y$' "$config"; then
-        printf '%s\n' 'Unexpected Secure Boot candidate configuration.' >&2
-        exit 1
-    fi
+    check_secure_boot_config "$build_dir/sdkconfig.secure-boot" partitions-secure-boot.csv
 fi
 idf.py -C firmware -B "$build_dir" "${sdk_config[@]}" build
 if "$secure_boot"; then
-    mkdir -p "$out"
-    cp "$build_dir/bootloader/bootloader.bin" "$out/bootloader-unsigned.bin"
-    cp "$build_dir/ognivo-puls-g1.bin" "$out/app-unsigned.bin"
-    cp "$build_dir/partition_table/partition-table.bin" "$out/partition-table.bin"
-    cp "$build_dir/ota_data_initial.bin" "$out/ota-data-initial.bin"
-    (cd "$out" && shasum -a 256 bootloader-unsigned.bin app-unsigned.bin \
-        partition-table.bin ota-data-initial.bin > SHA256SUMS)
-    printf '%s\n' "$out"
+    package_secure_boot "$root/dist/$(basename "$build_dir")" "$build_dir" "$build_dir/ognivo-puls-g1.bin"
     exit 0
 fi
 mkdir -p dist

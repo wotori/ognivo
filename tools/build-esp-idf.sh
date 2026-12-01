@@ -4,20 +4,30 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 build_options=(build --release --locked)
 target_name=esp-idf
 artifact_dir="$root/dist"
+secure_boot=false
 export OGNIVO_WEB_ASSETS="$root/web"
-case "$#:${1:-}" in
-    0:) ;;
-    1:--bench-ota-hold)
+case "$#:${1:-}:${2:-}" in
+    0::) ;;
+    1:--bench-ota-hold:)
         build_options+=(--features bench-ota-hold)
         target_name=esp-idf-bench-ota-hold
         artifact_dir="$root/.local/bench-ota-hold"
         ;;
-    1:--react-ui)
+    1:--react-ui:)
         target_name=esp-idf-react-ui
         OGNIVO_WEB_ASSETS=$("$root/tools/build-web-assets.sh" cargo)
         ;;
+    1:--secure-boot:|2:--secure-boot:--react-ui)
+        secure_boot=true
+        target_name=esp-idf-secure-boot
+        if [[ "$#" == 2 ]]; then
+            target_name+="-react-ui"
+            OGNIVO_WEB_ASSETS=$("$root/tools/build-web-assets.sh" cargo)
+        fi
+        artifact_dir="$root/dist/$target_name"
+        ;;
     *)
-        printf '%s\n' "Usage: $0 [--bench-ota-hold | --react-ui]" >&2
+        printf '%s\n' "Usage: $0 [--bench-ota-hold | [--secure-boot] [--react-ui]]" >&2
         exit 2
         ;;
 esac
@@ -33,25 +43,36 @@ command -v ldproxy >/dev/null || {
 
 export ESP_IDF_TOOLS_INSTALL_DIR=fromenv
 export CARGO_WORKSPACE_DIR="$root/firmware/esp-idf" ESP_IDF_SYS_ROOT_CRATE=ognivo-puls-g1
+if "$secure_boot" && [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR/$target_name"
+fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/$target_name}"
 mkdir -p "$CARGO_TARGET_DIR"
 CARGO_TARGET_DIR=$(cd "$CARGO_TARGET_DIR" && pwd)
 defaults="$CARGO_TARGET_DIR/ognivo-sdkconfig.defaults"
-python - "$root" "$defaults" "$OGNIVO_WEB_ASSETS" <<'PY'
+python - "$root" "$defaults" "$OGNIVO_WEB_ASSETS" "$secure_boot" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
 
-root, defaults, web_assets = map(Path, sys.argv[1:])
-config = (root / "firmware/sdkconfig.defaults").read_text().replace(
-    'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"',
-    f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{root / "firmware/partitions.csv"}"',
-)
+root, defaults, web_assets = map(Path, sys.argv[1:4])
+config = (root / "firmware/sdkconfig.defaults").read_text()
+partition_file = root / "firmware/partitions.csv"
+if sys.argv[4] == "true":
+    overlay = (root / "firmware/sdkconfig.secure-boot").read_text()
+    # Keep one filename assignment, using the absolute path needed by the
+    # generated esp-idf-sys project.
+    config = "\n".join(line for line in config.splitlines()
+                       if not line.startswith("CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="))
+    config += "\n" + overlay
+    partition_file = root / "firmware/partitions-secure-boot.csv"
+config = config.replace(f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_file.name}"',
+                        f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_file}"')
 # esp-idf-sys watches the defaults file and needs to revisit CMake when the
 # shared C adapters or embedded assets change outside its generated project.
 inputs = list((root / "firmware/main").glob("*")) + list((root / "firmware/sdk_bridge").glob("*"))
 inputs.extend(web_assets / name for name in ("index.html", "app.js", "style.css"))
-inputs.append(root / "firmware/partitions.csv")
+inputs.append(partition_file)
 digest = hashlib.sha256()
 for path in sorted(inputs):
     if path.is_file():
@@ -83,6 +104,16 @@ with open(sys.argv[1]) as file:
 PY
 )
 elf="$CARGO_TARGET_DIR/xtensa-esp32s3-espidf/release/ognivo-puls-g1"
+if "$secure_boot"; then
+    source "$root/tools/secure-boot-build.sh"
+    check_secure_boot_config "$sdk_build/../sdkconfig" "$root/firmware/partitions-secure-boot.csv"
+    unsigned_app=$(mktemp)
+    trap 'rm -f "$messages" "$unsigned_app"' EXIT
+    python -m esptool --chip esp32s3 elf2image --flash_mode dio --flash_freq 80m --flash_size 16MB \
+        --secure-pad-v2 -o "$unsigned_app" "$elf"
+    package_secure_boot "$artifact_dir" "$sdk_build" "$unsigned_app"
+    exit 0
+fi
 name="ognivo-puls-g1-$(cat "$root/VERSION")-esp-idf"
 if [[ "$target_name" == esp-idf-bench-ota-hold ]]; then
     name="$name-bench-ota-hold"
