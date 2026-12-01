@@ -215,6 +215,10 @@ impl DeviceSnapshot {
                 "tcp_client_address_positions".into(),
                 serde_json::json!(connections.address_positions),
             );
+            additional.insert(
+                "tcp_client_uplinks".into(),
+                serde_json::json!(connections.uplinks),
+            );
             additional.insert("tcp_wake_supported".into(), serde_json::Value::Bool(true));
         }
         DeviceStatus {

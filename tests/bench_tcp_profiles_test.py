@@ -23,12 +23,13 @@ DEVICE = "ebcecae0-f430-4f07-b08a-06fb294953c8"
 
 
 class SimulatedGateway:
-    def __init__(self, ports, preamble=probe.PREAMBLE, ack=b""):
+    def __init__(self, ports, preamble=probe.PREAMBLE, ack=b"", uplink=None):
         self.ports = ports
         self.ack = ack
         self.position = None
         self.bytes = 0
         self.preamble = preamble
+        self.uplink = uplink
         self.config = {
             "network": {"ethernet": {"mode": "dhcp"}},
             "ports": {"rs232": {"mode": "raw", **probe.SERIAL}},
@@ -45,6 +46,8 @@ class SimulatedGateway:
             self.config["connections"][0]["identification_ack"] = {
                 "expected_hex": ack.hex(), "timeout_ms": 800,
             }
+        if uplink:
+            self.config["connections"][0]["transport"]["network"] = "ethernet_then_lte"
 
     def request(self, method, path, status):
         assert (method, status) == ("GET", 200)
@@ -61,6 +64,7 @@ class SimulatedGateway:
             "ports": {"rs232": {"rx_bytes": self.bytes, "tx_bytes": self.bytes, "overruns": 0}},
             "tcp_connections": ["online" if self.position else "waiting"],
             "tcp_client_address_positions": [self.position],
+            "tcp_client_uplinks": [self.uplink if self.position else None],
         }, headers
 
     def serve(self):
@@ -121,18 +125,24 @@ def free_ports(count):
 
 
 class TcpProfilesTest(unittest.TestCase):
+    def test_online_address_on_another_uplink_does_not_pass(self):
+        gateway = SimulatedGateway([4201, 4202], uplink="ethernet")
+        gateway.position = 1
+        with self.assertRaisesRegex(TimeoutError, "address 1 on lte"):
+            probe.wait_online(gateway, {"revision": 1}, 1, 1, monotonic() + 0.01, "lte")
+
     def test_eight_client_destinations_run_the_production_probe(self):
         ports = free_ports(8)
-        gateway = SimulatedGateway(ports, ack=b"OK")
+        gateway = SimulatedGateway(ports, ack=b"OK", uplink="lte")
         report = {"addresses": []}
         with ThreadPoolExecutor(max_workers=1) as pool:
             simulated_gateway = pool.submit(gateway.serve)
-            probe.run(gateway, IMAGE, LOOPBACK, LOOPBACK, ports, 1, 4, report)
+            probe.run(gateway, IMAGE, LOOPBACK, LOOPBACK, ports, 1, 4, report, uplink="lte")
             simulated_gateway.result()
         self.assertEqual(report["outcome"], "passed")
         self.assertEqual(report["device"], probe.fingerprint(bytes.fromhex(DEVICE.replace("-", ""))))
         self.assertEqual([item["address_position"] for item in report["addresses"]], list(range(1, 9)))
-        self.assertTrue(all(item["reported_online"] and item["preamble_verified"]
+        self.assertTrue(all(item["uplink"] == "lte" and item["reported_online"] and item["preamble_verified"]
                             and item["acknowledgement_bytes"] == 2 for item in report["addresses"]))
         self.assertEqual(report["framing"]["split_delimiter"]["bytes"], 3)
         self.assertEqual(report["framing"]["max_age"]["bytes"], 9)
@@ -153,7 +163,7 @@ class TcpProfilesTest(unittest.TestCase):
         self.assertNotIn("preamble_verified", report["addresses"][0])
 
     def test_cli_keeps_partial_failure_evidence_without_overwriting(self):
-        def fail(_gateway, _image, _address, _peer, _ports, _profile, _timeout, report):
+        def fail(_gateway, _image, _address, _peer, _ports, _profile, _timeout, report, *, uplink=None):
             report["addresses"].append({"address_position": 1, "preamble_verified": True})
             raise TimeoutError("gateway did not report online")
 

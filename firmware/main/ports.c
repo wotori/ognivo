@@ -317,11 +317,6 @@ int ports_tcp_connect_on(const char *host, uint16_t port, uint8_t uplink)
     return connected;
 }
 
-int ports_tcp_connect(const char *host, uint16_t port)
-{
-    return ports_tcp_connect_on(host, port, BOARD_UPLINK_ETHERNET);
-}
-
 int ports_tcp_accept(int fd, uint32_t *address)
 {
     struct sockaddr_in peer;

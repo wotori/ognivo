@@ -1324,6 +1324,11 @@ components:
           maxItems: 8
           description: Номер адреса TCP-клиента при подключении или в активной сессии. Позиции относятся к профилям действующей конфигурации. Null для серверных и неактивных профилей.
           items: { type: [integer, 'null'], minimum: 1, maximum: 8 }
+        tcp_client_uplinks:
+          type: array
+          maxItems: 8
+          description: Интерфейс исходящего TCP при подключении или обмене. Null для серверных и неактивных профилей.
+          items: { enum: [ethernet, lte, null] }
         tcp_identification_failures:
           type: array
           maxItems: 8
@@ -1513,6 +1518,11 @@ components:
               required: [mode, addresses]
               properties:
                 mode: { const: client }
+                network:
+                  type: string
+                  enum: [ethernet, lte, ethernet_then_lte, lte_then_ethernet]
+                  default: ethernet
+                  description: Список адресов перебирается на предпочтительном интерфейсе перед переходом на резервный.
                 addresses:
                   type: array
                   minItems: 1

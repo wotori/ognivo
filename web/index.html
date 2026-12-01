@@ -43,6 +43,7 @@
 <label>Протокол<select name="protocol"><option value="raw">Прозрачный режим</option><option value="raw_monitor">Копия приёма UART</option><option value="modbus_tcp">Modbus TCP → RTU</option></select></label>
 <label>Интерфейс<select name="port"><option value="rs232">RS-232</option><option value="rs485">RS-485</option></select></label>
 <div data-client>
+<label>Сеть TCP-клиента<select name="network"><option value="ethernet">Только Ethernet</option><option value="lte">Только LTE</option><option value="ethernet_then_lte">Ethernet, резерв LTE</option><option value="lte_then_ethernet">LTE, резерв Ethernet</option></select></label>
 <label>Основной и резервные адреса<textarea name="addresses" rows="3" placeholder="meter.example:4002, по одному на строку" spellcheck="false"></textarea></label>
 </div>
 <div data-server hidden>

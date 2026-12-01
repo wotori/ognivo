@@ -75,11 +75,29 @@ pub enum Protocol {
 pub enum Transport {
     Client {
         addresses: Vec<Address>,
+        #[serde(default, skip_serializing_if = "ClientNetwork::is_default")]
+        network: ClientNetwork,
     },
     Server {
         tcp_port: u16,
         allowed_sources: Vec<Ipv4Addr>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientNetwork {
+    #[default]
+    Ethernet,
+    Lte,
+    EthernetThenLte,
+    LteThenEthernet,
+}
+
+impl ClientNetwork {
+    fn is_default(&self) -> bool {
+        *self == Self::Ethernet
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,7 +360,7 @@ impl Connection {
             return false;
         }
         match &self.transport {
-            Transport::Client { addresses } => {
+            Transport::Client { addresses, .. } => {
                 (1..=MAX_ADDRESSES).contains(&addresses.len())
                     && addresses.iter().enumerate().all(|(i, a)| {
                         valid_host(&a.host)
@@ -537,6 +555,24 @@ mod tests {
             "identification_hex": "0002bD00"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn client_network_defaults_to_ethernet_and_is_rejected_on_servers() {
+        let old = raw();
+        let mut payload = to_value(&old).unwrap();
+        assert!(payload["transport"].get("network").is_none());
+        for network in ["lte", "ethernet_then_lte", "lte_then_ethernet"] {
+            payload["transport"]["network"] = json!(network);
+            let parsed: Connection = from_value(payload.clone()).unwrap();
+            assert!(parsed.valid());
+            assert_eq!(to_value(parsed).unwrap(), payload);
+        }
+        payload["transport"]["network"] = json!("ethernet");
+        assert_eq!(from_value::<Connection>(payload.clone()).unwrap(), old);
+        payload["transport"] = json!({"mode":"server", "tcp_port":4201,
+            "allowed_sources":["192.0.2.1"], "network":"lte"});
+        assert!(from_value::<Connection>(payload).is_err());
     }
 
     #[test]
@@ -772,6 +808,7 @@ mod tests {
             .map(|index| {
                 let mut profile = profile.clone();
                 profile.transport = Transport::Client {
+                    network: ClientNetwork::Ethernet,
                     addresses: (0..MAX_ADDRESSES)
                         .map(|backup| Address {
                             host: alloc::format!("meter-{index}-replica-{backup}.bench.example"),

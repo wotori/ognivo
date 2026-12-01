@@ -1,6 +1,9 @@
-//! Independent Ethernet data connections. The management relay owns its own session.
+//! Independent data connections. The management relay owns its own session.
 pub(crate) mod mirror;
-use crate::{identity, port_access, serial_io, settings, tcp};
+use crate::{
+    identity, port_access, serial_io, settings, tcp,
+    uplink::{Path, Paths, Uplink},
+};
 use alloc::{ffi::CString, vec::Vec};
 use core::{
     cell::UnsafeCell,
@@ -30,10 +33,12 @@ static WAKE: WakeState = WakeState(UnsafeCell::new((0, Wakes::new())));
 
 enum State {
     Waiting,
-    Connecting(u8),
+    Connecting(u8, Uplink),
     Listening,
-    Online(Option<u8>),
+    Online(Option<(u8, Uplink)>),
 }
+
+const CELLULAR_STATE: u8 = 1 << 6;
 
 #[derive(Default)]
 struct ProfileSignal {
@@ -54,12 +59,22 @@ impl Drop for ProfileActivity<'_> {
 
 impl ProfileActivity<'_> {
     fn set(&self, state: State) {
-        // The state and its one-based address position are sampled together.
+        // Sample the state, one-based address position and client uplink together.
+        let client = |position, uplink| {
+            (position << 2)
+                | if uplink == Uplink::Cellular {
+                    CELLULAR_STATE
+                } else {
+                    0
+                }
+        };
         let value = match state {
             State::Waiting => 0,
-            State::Connecting(position) => (position << 2) | 1,
+            State::Connecting(position, uplink) => client(position, uplink) | 1,
             State::Listening => 2,
-            State::Online(position) => (position.unwrap_or(0) << 2) | 3,
+            State::Online(route) => {
+                route.map_or(0, |(position, uplink)| client(position, uplink)) | 3
+            }
         };
         self.0.state.store(value, Ordering::Release);
     }
@@ -77,25 +92,35 @@ impl ProfileStates {
         ProfileActivity(&self.0[index])
     }
 
-    fn report(&self, profiles: &[Connection]) -> (Vec<&'static str>, Vec<Option<u8>>) {
-        profiles
-            .iter()
-            .zip(&self.0)
-            .map(|(profile, state)| {
-                if !profile.enabled {
-                    return ("disabled", None);
-                }
-                let value = state.state.load(Ordering::Acquire);
+    fn report(&self, profiles: &[Connection]) -> Status {
+        let mut report = Status::default();
+        for (profile, signal) in profiles.iter().zip(&self.0) {
+            let value = signal.state.load(Ordering::Acquire);
+            let (state, position) = if profile.enabled {
                 let name = match value & 3 {
                     1 => "connecting",
                     2 => "listening",
                     3 => "online",
                     _ => "waiting",
                 };
-                let position = value >> 2;
-                (name, (position != 0).then_some(position))
-            })
-            .unzip()
+                (name, (value & !CELLULAR_STATE) >> 2)
+            } else {
+                ("disabled", 0)
+            };
+            report.states.push(state);
+            report
+                .address_positions
+                .push((position != 0).then_some(position));
+            report
+                .uplinks
+                .push((position != 0).then_some(if value & CELLULAR_STATE == 0 {
+                    Uplink::Ethernet.label()
+                } else {
+                    Uplink::Cellular.label()
+                }));
+        }
+        report.identification_failures = self.identification_failures(profiles.len());
+        report
     }
 
     fn identification_failures(&self, count: usize) -> Vec<Option<TcpIdentificationFailure>> {
@@ -124,28 +149,18 @@ impl ProfileStates {
 pub struct Status {
     pub states: Vec<&'static str>,
     pub address_positions: Vec<Option<u8>>,
+    pub uplinks: Vec<Option<&'static str>>,
     pub identification_failures: Vec<Option<TcpIdentificationFailure>>,
 }
 
 pub fn status() -> Status {
     settings::network_snapshot()
-        .map(|snapshot| {
-            let profiles = &snapshot.links.profiles;
-            let (states, address_positions) = snapshot.profile_states.report(profiles);
-            Status {
-                states,
-                address_positions,
-                identification_failures: snapshot
-                    .profile_states
-                    .identification_failures(profiles.len()),
-            }
-        })
+        .map(|snapshot| snapshot.profile_states.report(&snapshot.links.profiles))
         .unwrap_or_default()
 }
 
 extern "C" {
     fn ports_launch_profile(index: usize) -> bool;
-    fn relay_ethernet_ready() -> bool;
     fn ports_wake_lock();
     fn ports_wake_unlock();
 }
@@ -200,11 +215,20 @@ pub fn tick(time: i64) {
     let Some(settings::NetworkSnapshot { links, epoch, .. }) = settings::network_snapshot() else {
         return;
     };
+    let paths = Paths::read();
     for (index, _) in links
         .profiles
         .iter()
         .enumerate()
-        .filter(|(index, profile)| scheduled(*index, profile, epoch))
+        .filter(|(index, profile)| {
+            scheduled(*index, profile, epoch)
+                && match profile.transport {
+                    Transport::Client { network, .. } => {
+                        paths.client(network).iter().any(Option::is_some)
+                    }
+                    Transport::Server { .. } => paths.ethernet.is_some(),
+                }
+        })
     {
         let bit = 1 << index;
         if WORKERS.fetch_or(bit, Ordering::AcqRel) & bit == 0
@@ -217,10 +241,7 @@ pub fn tick(time: i64) {
 }
 
 fn scheduled(index: usize, profile: &Connection, epoch: u32) -> bool {
-    if !profile.enabled
-        || settings::settings_epoch() != epoch
-        || port_access::maintenance_pending()
-        || !unsafe { relay_ethernet_ready() }
+    if !profile.enabled || settings::settings_epoch() != epoch || port_access::maintenance_pending()
     {
         return false;
     }
@@ -265,13 +286,23 @@ fn run_profile(index: usize) {
         Port::Rs485 => 1,
     }];
     match &profile.transport {
-        Transport::Client { addresses } => client(&activity, profile, addresses, feed, active),
+        Transport::Client { addresses, network } => client(
+            &activity,
+            profile,
+            addresses,
+            feed,
+            active,
+            || Paths::read().client(*network),
+            Path::is_current,
+        ),
         Transport::Server {
             tcp_port,
             allowed_sources,
         } => {
-            if active() {
-                server(&activity, profile, *tcp_port, allowed_sources, feed, active);
+            if let Some(path) = Path::read(Uplink::Ethernet).filter(|_| active()) {
+                server(&activity, profile, *tcp_port, allowed_sources, feed, || {
+                    active() && path.is_current()
+                });
             }
         }
     }
@@ -283,29 +314,45 @@ fn client(
     addresses: &[Address],
     feed: &mirror::Feed,
     active: impl Fn() -> bool,
+    paths: impl Fn() -> [Option<Path>; 2],
+    current: impl Fn(Path) -> bool,
 ) {
-    let mut cursor = 0;
     while active() {
-        let position = (cursor + 1) as u8;
-        activity.set(State::Connecting(position));
-        let address = &addresses[cursor];
-        if let Ok(host) = CString::new(address.host.as_str()) {
-            if let Some(socket) = tcp::Socket::connect(&host, address.port) {
-                if active() && socket.wired() {
+        let available = paths();
+        if available.iter().all(Option::is_none) {
+            return;
+        }
+        for path in available.into_iter().flatten() {
+            let is_active = || active() && current(path);
+            let mut connected = false;
+            for (index, address) in addresses.iter().enumerate() {
+                if !is_active() {
+                    break;
+                }
+                let position = (index + 1) as u8;
+                activity.set(State::Connecting(position, path.uplink));
+                if let Some(socket) = CString::new(address.host.as_str())
+                    .ok()
+                    .and_then(|host| tcp::Socket::connect_on(&host, address.port, path.uplink))
+                    .filter(|_| is_active())
+                {
                     serve(
                         profile,
                         &socket,
                         feed,
-                        || active() && socket.wired(),
+                        is_active,
                         activity,
-                        Some(position),
+                        Some((position, path.uplink)),
                     );
+                    connected |= activity.0.state.load(Ordering::Acquire) & 3 == 3;
                 }
             }
+            if connected && current(path) {
+                break;
+            }
         }
-        cursor = (cursor + 1) % addresses.len();
-        if cursor == 0 {
-            activity.set(State::Waiting);
+        activity.set(State::Waiting);
+        if active() {
             serial_io::delay(1_000);
         }
     }
@@ -352,8 +399,9 @@ fn serve(
     feed: &mirror::Feed,
     active: impl Fn() -> bool,
     activity: &ProfileActivity<'_>,
-    position: Option<u8>,
+    route: Option<(u8, Uplink)>,
 ) {
+    let position = route.map(|(position, _)| position);
     if let Some(ack) = &profile.identification_ack {
         let Some(prefix) = decode_hex(&ack.expected_hex) else {
             return;
@@ -372,7 +420,7 @@ fn serve(
         }
     }
 
-    let online = || activity.set(State::Online(position));
+    let online = || activity.set(State::Online(route));
     match profile.protocol {
         Protocol::Raw => raw(profile, socket, feed, active, online),
         Protocol::RawMonitor => raw_monitor(profile, socket, feed, active, online),
@@ -501,8 +549,8 @@ fn raw_monitor(
 #[cfg(test)]
 mod tests {
     use super::{
-        client, mirror::Feed, raw_monitor, raw_stream, Connection, Packetizer, ProfileStates,
-        RawFrame, State, Transport,
+        client, mirror::Feed, raw_monitor, raw_stream, Connection, Packetizer, Path, Paths,
+        ProfileStates, RawFrame, State, Transport, Uplink,
     };
     use crate::serial_io::tests::{events, input, Event, Input};
     use alloc::{vec, vec::Vec};
@@ -587,11 +635,11 @@ mod tests {
     }
 
     #[test]
-    fn retries_unreachable_and_rejected_servers_before_reporting_online() {
+    fn retries_all_ethernet_addresses_before_reporting_a_confirmed_lte_connection() {
         let profile: Connection = serde_json::from_str(
             r#"{
             "enabled":true,"port":"rs232","protocol":"raw_monitor",
-            "transport":{"mode":"client","addresses":[
+            "transport":{"mode":"client","network":"ethernet_then_lte","addresses":[
                 {"host":"primary.test","port":4301},
                 {"host":"reserve.test","port":4302},
                 {"host":"final.test","port":4303}
@@ -601,31 +649,50 @@ mod tests {
         }"#,
         )
         .unwrap();
-        let Transport::Client { addresses } = &profile.transport else {
+        let Transport::Client { addresses, network } = &profile.transport else {
             unreachable!()
         };
         let profiles = core::slice::from_ref(&profile);
         let states = ProfileStates::default();
         let activity = states.activity(0);
         let observations = RefCell::new(vec![]);
-        let remaining_checks = Cell::new(24_u8);
+        let remaining_checks = Cell::new(48_u8);
         let attempts = [
-            (4301, None),
-            (4302, Some(b"\xa0x".as_slice())),
-            (4303, Some(b"\xa0\xb1\xc2".as_slice())),
+            (Uplink::Ethernet, 4301, None),
+            (Uplink::Ethernet, 4302, Some(b"\xa0x".as_slice())),
+            (Uplink::Ethernet, 4303, None),
+            (Uplink::Cellular, 4301, Some(b"\xa0\xb1\xc2".as_slice())),
         ];
         let outgoing = crate::tcp::tests::expect_connections(&attempts, || {
-            client(&activity, &profile, addresses, &Feed::default(), || {
-                let (name, position) = states.report(profiles);
-                let next = (name[0], position[0]);
-                let mut observations = observations.borrow_mut();
-                if observations.last() != Some(&next) {
-                    observations.push(next);
-                }
-                let remaining = remaining_checks.get().saturating_sub(1);
-                remaining_checks.set(remaining);
-                observations.len() < 6 && remaining > 0
-            });
+            client(
+                &activity,
+                &profile,
+                addresses,
+                &Feed::default(),
+                || {
+                    let status = states.report(profiles);
+                    let next = (
+                        status.states[0],
+                        status.address_positions[0],
+                        status.uplinks[0],
+                    );
+                    let mut observations = observations.borrow_mut();
+                    if observations.last() != Some(&next) {
+                        observations.push(next);
+                    }
+                    let remaining = remaining_checks.get().saturating_sub(1);
+                    remaining_checks.set(remaining);
+                    observations.len() < 6 && remaining > 0
+                },
+                || {
+                    Paths {
+                        ethernet: Some(Path::test_ethernet(1)),
+                        cellular: Some(Path::test(Uplink::Cellular, 2)),
+                    }
+                    .client(*network)
+                },
+                |_| true,
+            );
         });
         assert_eq!(outgoing, b"\x00\xa2\x00\xa2");
         let failure = states.identification_failures(profiles.len());
@@ -643,23 +710,22 @@ mod tests {
         assert_eq!(
             observations.into_inner(),
             [
-                ("waiting", None),
-                ("connecting", Some(1)),
-                ("connecting", Some(2)),
-                ("connecting", Some(3)),
-                ("online", Some(3)),
-                ("waiting", None),
+                ("waiting", None, None),
+                ("connecting", Some(1), Some("ethernet")),
+                ("connecting", Some(2), Some("ethernet")),
+                ("connecting", Some(3), Some("ethernet")),
+                ("connecting", Some(1), Some("lte")),
+                ("online", Some(1), Some("lte")),
+                ("waiting", None, None),
             ],
         );
         let server = states.activity(0);
         server.set(State::Online(None));
-        assert_eq!(states.report(profiles), (vec!["online"], vec![None]));
-        assert_eq!(
-            ProfileStates::default().report(profiles),
-            (vec!["waiting"], vec![None])
-        );
+        assert_eq!(states.report(profiles).states, ["online"]);
+        assert_eq!(states.report(profiles).address_positions, [None]);
+        assert_eq!(states.report(profiles).uplinks, [None]);
         drop(server);
-        assert_eq!(states.report(profiles), (vec!["waiting"], vec![None]));
+        assert_eq!(states.report(profiles).states, ["waiting"]);
     }
 
     #[test]
@@ -682,10 +748,10 @@ mod tests {
         });
         assert_eq!(sent, b"\x00\xa2");
         assert!(events().is_empty());
-        assert_eq!(
-            states.report(core::slice::from_ref(&profile)),
-            (vec!["listening"], vec![None])
-        );
+        let status = states.report(core::slice::from_ref(&profile));
+        assert_eq!(status.states, ["listening"]);
+        assert_eq!(status.address_positions, [None]);
+        assert_eq!(status.uplinks, [None]);
         assert_eq!(
             states.identification_failures(1)[0],
             Some(gateway_protocol::wss::report::TcpIdentificationFailure {
@@ -719,15 +785,15 @@ mod tests {
                     let tick = ticks.get();
                     ticks.set(tick + 1);
                     if tick == 0 {
-                        assert_eq!(
-                            states.report(core::slice::from_ref(&profile)),
-                            (vec!["online"], vec![Some(1)])
-                        );
+                        let status = states.report(core::slice::from_ref(&profile));
+                        assert_eq!(status.states, ["online"]);
+                        assert_eq!(status.address_positions, [Some(1)]);
+                        assert_eq!(status.uplinks, [Some("ethernet")]);
                         source.publish(b"first packet");
                     }
                     tick < 3
                 },
-                || activity.set(State::Online(Some(1))),
+                || activity.set(State::Online(Some((1, Uplink::Ethernet)))),
             );
         });
         assert_eq!(outgoing, b"\xaa\x00first packet");

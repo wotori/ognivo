@@ -1,5 +1,7 @@
 //! Select a management path independently of the network stack's default route.
 
+use gateway_core::connection::ClientNetwork;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Uplink {
@@ -47,8 +49,13 @@ impl Path {
 
     #[cfg(test)]
     pub(crate) fn test_ethernet(generation: u32) -> Self {
+        Self::test(Uplink::Ethernet, generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test(uplink: Uplink, generation: u32) -> Self {
         Self {
-            uplink: Uplink::Ethernet,
+            uplink,
             ipv4: Ipv4Path {
                 generation,
                 ..Ipv4Path::default()
@@ -71,11 +78,47 @@ impl Paths {
         }
     }
 
+    pub(crate) fn client(self, network: ClientNetwork) -> [Option<Path>; 2] {
+        match network {
+            ClientNetwork::Ethernet => [self.ethernet, None],
+            ClientNetwork::Lte => [self.cellular, None],
+            ClientNetwork::EthernetThenLte => [self.ethernet, self.cellular],
+            ClientNetwork::LteThenEthernet => [self.cellular, self.ethernet],
+        }
+    }
+
     pub(crate) fn preferred(self, failed_ethernet: Option<Path>) -> Option<Path> {
         if self.ethernet.is_some() && self.ethernet != failed_ethernet {
             self.ethernet
         } else {
             self.cellular.or(self.ethernet)
         }
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::{ClientNetwork, Path, Paths, Uplink};
+
+    #[test]
+    fn locked_networks_omit_the_other_path_and_preference_orders_both() {
+        let ethernet = Some(Path::test_ethernet(1));
+        let cellular = Some(Path::test(Uplink::Cellular, 2));
+        let paths = Paths { ethernet, cellular };
+        assert_eq!(paths.client(ClientNetwork::Ethernet), [ethernet, None]);
+        assert_eq!(paths.client(ClientNetwork::Lte), [cellular, None]);
+        assert_eq!(
+            paths.client(ClientNetwork::LteThenEthernet),
+            [cellular, ethernet]
+        );
+        let missing = Paths {
+            ethernet: None,
+            cellular,
+        };
+        assert_eq!(missing.client(ClientNetwork::Ethernet), [None, None]);
+        assert_eq!(
+            missing.client(ClientNetwork::EthernetThenLte),
+            [None, cellular]
+        );
     }
 }

@@ -113,6 +113,7 @@ function drawProfile(group,c) {
   f.transport.value=t?.mode||"";
   f.enabled.checked=c?.enabled??true;
   f.protocol.value=c?.protocol||"raw";f.port.value=c?.port||"rs232";
+  f.network.value=t?.network||"ethernet";
   f.addresses.value=(t?.addresses||[]).map(a=>a.host+":"+a.port).join("\n");
   f.tcpPort.value=t?.tcp_port??"";f.sources.value=(t?.allowed_sources||[]).join(", ");
   f.utcHours.value=scheduleText(c);
@@ -145,6 +146,7 @@ function readProfile(group) {
     c.transport.tcp_port=Number(f.tcpPort.value);
     c.transport.allowed_sources=words(f.sources.value);
   } else {
+    if(f.network.value!=="ethernet") c.transport.network=f.network.value;
     c.transport.addresses=words(f.addresses.value).map(value=>{
       const [host,port,extra]=value.split(":");
       return {host,port:extra===undefined?Number(port):0};
@@ -432,7 +434,8 @@ async function refresh(){
     const detail=document.createElement("dd");
     const position=status.tcp_client_address_positions?.[index];
     const address=position===1?" · Основной адрес":position?` · Резервный адрес ${position}`:"";
-    detail.textContent=(profileStates[state]||state)+address;
+    const uplink=status.tcp_client_uplinks?.[index];
+    detail.textContent=(profileStates[state]||state)+address+(uplink==="lte"?" · LTE":uplink==="ethernet"?" · Ethernet":"");
     if(status.tcp_wake_supported && currentSession?.role==="admin" && state!=="disabled") {
       const button=document.createElement("button");
       button.type="button";

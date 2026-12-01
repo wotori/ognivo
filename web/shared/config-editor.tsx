@@ -2,6 +2,7 @@ import { useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } fr
 import { downloadJson, type ConfigSnapshot, type Ethernet, type GatewayConfig, type PortName, type SerialPort, type TcpConnection } from "./management";
 
 type SerialFormat = NonNullable<TcpConnection["serial"]>["rx"];
+type ClientNetwork = Extract<TcpConnection["transport"], { mode: "client" }>["network"];
 const defaultLine: SerialFormat = { baud_rate: 9600, data_bits: 8, parity: "none", stop_bits: 1 };
 const ports = ["rs232", "rs485"] as const;
 const maxProfiles = 8;
@@ -91,6 +92,7 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
     if (!transportMode) return null;
     const original = base.connections?.[index];
     const protocol = get(key("protocol")) as TcpConnection["protocol"];
+    const network = (get(key("network")) || "ethernet") as ClientNetwork;
     const profile: TcpConnection = {
       ...original,
       enabled: formData.has(key("enabled")),
@@ -106,6 +108,7 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
         ? {
             ...(original?.transport.mode === "client" ? original.transport : undefined),
             mode: "client",
+            network: network === "ethernet" ? undefined : network,
             addresses: words(get(key("addresses"))).map((address) => {
               const parts = address.split(":");
               const [host, port] = parts;
@@ -270,12 +273,20 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
             </select>
           </label>
         </div>
-        {mode === "client" ? (
+        {mode === "client" ? (<>
+          <label>Сеть TCP-клиента
+            <select name={name("network")} defaultValue={client?.network ?? "ethernet"}>
+              <option value="ethernet">Только Ethernet</option>
+              <option value="lte">Только LTE</option>
+              <option value="ethernet_then_lte">Ethernet, резерв LTE</option>
+              <option value="lte_then_ethernet">LTE, резерв Ethernet</option>
+            </select>
+          </label>
           <label>Адреса в порядке подключения
             <textarea name={name("addresses")} rows={3} defaultValue={client?.addresses.map(({ host, port }) => `${host}:${port}`).join("\n")}
               placeholder="meter.example:4002, по одному адресу на строку" spellCheck={false} required />
           </label>
-        ) : (
+        </>) : (
           <div className="field-grid">
             <label>Порт TCP <input name={name("tcp_port")} type="number" min={1} max={65535} defaultValue={server?.tcp_port} required /></label>
             <label>Разрешённые IPv4 через запятую <input name={name("sources")} defaultValue={server?.allowed_sources.join(", ")} required /></label>

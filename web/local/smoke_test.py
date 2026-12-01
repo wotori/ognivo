@@ -41,6 +41,7 @@ STATUS = {
     "tcp_connections": ["online", "listening", "connecting"],
     "uplink": "ethernet",
     "tcp_client_address_positions": [2, None, 1], "tcp_wake_supported": True,
+    "tcp_client_uplinks": ["lte", None, "ethernet"],
     "tcp_identification_failures": [{"reason": "mismatch", "address_position": 1}, {"reason": "timeout"}, None],
 }
 
@@ -130,7 +131,8 @@ def main():
             assert state["candidate"]["relay"]["endpoints"][-1] == "wss://backup.test/device/v1/connect"
             assert state["candidate"]["connections"][0] == {
                 "enabled": True, "port": "rs232", "protocol": "raw",
-                "transport": {"mode": "client", "addresses": [{"host": "meter.test", "port": 4002}]},
+                "transport": {"mode": "client", "network": "ethernet_then_lte",
+                              "addresses": [{"host": "meter.test", "port": 4002}]},
                 "frame": {"idle_ms": 150, "max_bytes": 256, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
                 "utc_windows": [{"start_minute": 555, "end_minute": 630}],
                 "identification_hex": "aa52", "serial": LINE_OVERRIDE,
@@ -252,6 +254,7 @@ def main():
             page.locator('[name="tcp0.ack_timeout_ms"]').fill("800")
             page.locator('[name="tcp0.max_wait_ms"]').fill("1500")
             page.locator('[name="tcp0.delimiter_hex"]').fill("0d0a")
+            page.locator('[name="tcp0.network"]').select_option("ethernet_then_lte")
             page.locator('[name="tcp0.serial"]').check()
             page.locator('[name="tcp0.tx.baud_rate"]').fill("19200")
             page.locator('[name="tcp0.tx.data_bits"]').select_option("7")
@@ -310,6 +313,7 @@ def main():
             assert page.locator('[name="tcp0.max_wait_ms"]').input_value() == "1500"
             assert page.locator('[name="tcp0.hours"]').input_value() == "09:15–10:30"
             assert page.locator('[name="tcp0.delimiter_hex"]').input_value() == "0d0a"
+            assert page.locator('[name="tcp0.network"]').input_value() == "ethernet_then_lte"
             assert page.locator('[name="tcp0.ack_hex"]').input_value() == "a0b1c2"
             assert page.locator('[name="tcp0.ack_timeout_ms"]').input_value() == "800"
             assert page.locator('[name="tcp0.tx.baud_rate"]').input_value() == "19200"

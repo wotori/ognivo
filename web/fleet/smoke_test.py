@@ -68,6 +68,7 @@ def main():
             "tcp_connections": ["online", "listening", "connecting"],
             "uplink": "lte",
             "tcp_client_address_positions": [2, None, 1], "tcp_wake_supported": True,
+            "tcp_client_uplinks": ["lte", None, "ethernet"],
             "tcp_identification_failures": [{"reason": "mismatch", "address_position": 1}, {"reason": "timeout"}, None],
         }
 
@@ -251,6 +252,7 @@ def main():
             body = request.post_data_json
             assert body["base_revision"] == 2
             assert body["config"]["ports"]["rs232"]["baud_rate"] == 19200
+            assert body["config"]["connections"][0]["transport"]["network"] == "lte_then_ethernet"
             assert body["config"]["connections"][0]["utc_windows"] == [
                 {"start_minute": 495, "end_minute": 525}, {"start_minute": 1410, "end_minute": 60},
             ]
@@ -443,6 +445,7 @@ def main():
             page.get_by_text("Профили TCP для приборов").click()
             page.locator('[name="tcp0.mode"]').select_option("client")
             page.locator('[name="tcp0.addresses"]').fill("meter.test:4201")
+            page.locator('[name="tcp0.network"]').select_option("lte_then_ethernet")
             page.locator('[name="tcp0.hours"]').fill("08:15-08:45, 23:30–01:00")
             page.locator('[name="tcp0.max_wait_ms"]').fill("1500")
             page.locator('[name="tcp0.delimiter_hex"]').fill("0d0a")
@@ -487,8 +490,8 @@ def main():
             confirm.click()
             page.get_by_text("Завершено · кандидат 3").wait_for()
             page.get_by_role("button", name="Состояние", exact=True).click()
-            page.get_by_text("В сети · Резервный адрес 2", exact=False).wait_for()
-            page.get_by_text("Подключается · Основной адрес", exact=False).wait_for()
+            page.get_by_text("В сети · Резервный адрес 2 · LTE", exact=False).wait_for()
+            page.get_by_text("Подключается · Основной адрес · Ethernet", exact=False).wait_for()
             page.get_by_text("Последний отказ · Адрес 1 · Неверное подтверждение").wait_for()
             page.get_by_text("Последний отказ · Тайм-аут подтверждения").wait_for()
             page.get_by_role("region", name="Состояние шлюза").get_by_text("LTE", exact=True).wait_for()

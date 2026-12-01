@@ -1031,6 +1031,8 @@ export interface components {
             tcp_connections?: ("disabled" | "waiting" | "connecting" | "listening" | "online")[];
             /** @description Номер адреса TCP-клиента при подключении или в активной сессии. Позиции относятся к профилям действующей конфигурации. Null для серверных и неактивных профилей. */
             tcp_client_address_positions?: (number | null)[];
+            /** @description Интерфейс исходящего TCP при подключении или обмене. Null для серверных и неактивных профилей. */
+            tcp_client_uplinks?: ("ethernet" | "lte" | null)[];
             /** @description Последние отказы подтверждения преамбулы по порядку профилей действующей конфигурации. Null для профилей без зафиксированного отказа. */
             tcp_identification_failures?: (components["schemas"]["TcpIdentificationFailure"] | null)[];
             active_config_revision?: number;
@@ -1168,6 +1170,12 @@ export interface components {
             transport: {
                 /** @constant */
                 mode: "client";
+                /**
+                 * @description Список адресов перебирается на предпочтительном интерфейсе перед переходом на резервный.
+                 * @default ethernet
+                 * @enum {string}
+                 */
+                network?: "ethernet" | "lte" | "ethernet_then_lte" | "lte_then_ethernet";
                 addresses: {
                     host: string;
                     port: number;

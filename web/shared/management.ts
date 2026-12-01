@@ -30,6 +30,10 @@ export function tcpAddressLabel(position?: number | null): string {
   return position ? ` · Резервный адрес ${position}` : "";
 }
 
+export function tcpUplinkLabel(uplink?: "ethernet" | "lte" | null): string {
+  return uplink ? ` · ${uplinkNames[uplink]}` : "";
+}
+
 const identificationReasons = {
   timeout: "Тайм-аут подтверждения",
   mismatch: "Неверное подтверждение",

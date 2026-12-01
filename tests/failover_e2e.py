@@ -95,12 +95,13 @@ async def scenario(root, binary):
             "tx": {"baud_rate": 19200, "data_bits": 7, "parity": "even", "stop_bits": 2},
         },
     }
+    connections[0]["transport"]["network"] = "ethernet_then_lte"
     connections[-1] |= {"port": "rs232", "protocol": "raw_monitor", "identification_hex": "01a2"}
     config["connections"] = [connections[0]]
     candidate = config | {"sht30_interval_seconds": 42, "connections": connections}
     status = {"device_id": device, "serial": serial, "hw_revision": "bench-1", "fw_version": "0.1.13",
               "link": "online", "time_quality": "trusted", "uplink": "ethernet",
-              "tcp_connections": ["online"], "tcp_client_address_positions": [2],
+              "tcp_connections": ["online"], "tcp_client_address_positions": [2], "tcp_client_uplinks": ["lte"],
               "ports": {
                   port: {"state": "idle", "rx_bytes": 0, "tx_bytes": 0, "timeouts": 0}
                   for port in ("rs232", "rs485")
@@ -229,6 +230,7 @@ async def scenario(root, binary):
             await heartbeat(old_ws, old_sid, initial)
             assert reported_status["tcp_connections"] == ["online"]
             assert reported_status["tcp_client_address_positions"] == [2]
+            assert reported_status["tcp_client_uplinks"] == ["lte"]
             assert http(backup, "GET", f"{operator}/config")[1]["desired_revision"] == 0
             rotation_path = f"{operator}/certificate-rotations"
             code, rotation = http(backup, "POST", rotation_path, {"expires_at": expiry})

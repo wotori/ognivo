@@ -26,7 +26,6 @@ extern "C" {
     fn ports_launch_tcp(raw: Task, modbus: Task);
     fn ports_launch_sensor(poll: Task, uncommissioned: bool);
     fn ports_tcp_listen_wired(port: u16) -> c_int;
-    fn ports_tcp_connect(host: *const c_char, port: u16) -> c_int;
     fn ports_tcp_connect_on(host: *const c_char, port: u16, uplink: Uplink) -> c_int;
     fn ports_tcp_poll(fd: c_int, timeout_ms: u32) -> c_int;
     fn ports_tcp_accept(fd: c_int, peer: &mut u32) -> c_int;
@@ -93,10 +92,6 @@ impl Socket {
 
     pub(crate) fn listen_wired(port: u16) -> Option<Self> {
         Self::from_fd(unsafe { ports_tcp_listen_wired(port) })
-    }
-
-    pub(crate) fn connect(host: &CStr, port: u16) -> Option<Self> {
-        Self::from_fd(unsafe { ports_tcp_connect(host.as_ptr(), port) })
     }
 
     pub(crate) fn connect_on(host: &CStr, port: u16, uplink: Uplink) -> Option<Self> {
@@ -309,7 +304,7 @@ fn serve_raw(socket: &Socket) {
 pub(crate) mod tests {
     use super::{
         receive_exact, receive_prefix, serve_modbus_frames, serve_raw, PrefixError, Socket,
-        TcpIdentificationFailureReason,
+        TcpIdentificationFailureReason, Uplink,
     };
     use std::{cell::RefCell, collections::VecDeque};
 
@@ -319,7 +314,7 @@ pub(crate) mod tests {
         outgoing: Vec<u8>,
         idle_reads: usize,
         read_limit: Option<usize>,
-        connections: VecDeque<(u16, Option<&'static [u8]>)>,
+        connections: VecDeque<(Uplink, u16, Option<&'static [u8]>)>,
     }
 
     thread_local! {
@@ -327,14 +322,20 @@ pub(crate) mod tests {
     }
 
     #[no_mangle]
-    extern "C" fn ports_tcp_connect(_: *const core::ffi::c_char, port: u16) -> i32 {
+    extern "C" fn ports_tcp_connect_on(
+        _: *const core::ffi::c_char,
+        port: u16,
+        uplink: Uplink,
+    ) -> i32 {
         SOCKET.with_borrow_mut(|socket| {
-            let Some((expected_port, Some(incoming))) = socket.connections.pop_front() else {
+            let Some((expected_uplink, expected_port, incoming)) = socket.connections.pop_front()
+            else {
                 return -1;
             };
-            if port != expected_port {
+            assert_eq!((uplink, port), (expected_uplink, expected_port));
+            let Some(incoming) = incoming else {
                 return -1;
-            }
+            };
             socket.incoming = VecDeque::from(incoming.to_vec());
             1
         })
@@ -348,7 +349,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn expect_connections(
-        attempts: &[(u16, Option<&'static [u8]>)],
+        attempts: &[(Uplink, u16, Option<&'static [u8]>)],
         test: impl FnOnce(),
     ) -> Vec<u8> {
         SOCKET.with_borrow_mut(|socket| socket.connections.extend(attempts));
