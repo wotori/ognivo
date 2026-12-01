@@ -74,7 +74,8 @@ def mocked(route):
                  "frame": {"idle_ms": 150, "max_bytes": 768, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
                  "serial": LINE_OVERRIDE,
                  "eldis_serial_hex": {"serial_number": 305419896,
-                     "custom_id_hex": "00000000000000000000000000000002"}},
+                     "custom_id_hex": "00000000000000000000000000000002"},
+                 "identification_ack": {"expected_hex": "a0b1c2", "timeout_ms": 800}},
                 {"enabled": True, "port": "rs485", "protocol": "modbus_tcp",
                  "transport": {"mode": "server", "tcp_port": 4502, "allowed_sources": ["192.0.2.9"]}}
             ] + RESERVE_PROFILES,
@@ -152,6 +153,8 @@ def main():
             first.locator('[name=identityMode]').select_option("eldis")
             first.locator('[name=eldisSerial]').fill("305419896")
             first.locator('[name=eldisCustomId]').fill("00000000000000000000000000000002")
+            first.locator('[name=ackHex]').fill("a0b1c2")
+            first.locator('[name=ackTimeout]').fill("800")
             second = page.locator("#connection2")
             second.locator('[name=transport]').select_option("server")
             second.locator('[name=protocol]').select_option("modbus_tcp")
@@ -219,6 +222,9 @@ def main():
             assert page.locator("#sht30interval").input_value() == "0"
             assert first.locator('[name=identityMode]').input_value() == "eldis"
             assert first.locator('[name=eldisSerial]').input_value() == "305419896"
+            assert first.locator('[name=ackHex]').input_value() == "a0b1c2"
+            assert first.locator('[name=ackTimeout]').input_value() == "800"
+            assert second.locator('[name=ackHex]').is_hidden()
             assert first.locator('[name=maxWaitMs]').input_value() == "1500"
             assert first.locator('[name=delimiterHex]').input_value() == "0d0a"
             assert first.locator('[name=txBaud]').input_value() == "19200"

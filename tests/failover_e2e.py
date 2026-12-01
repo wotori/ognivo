@@ -88,6 +88,8 @@ async def scenario(root, binary):
     connections[0] |= {
         "port": "rs232", "protocol": "raw",
         "frame": {"idle_ms": 150, "max_bytes": 256, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
+        "identification_hex": "01a2",
+        "identification_ack": {"expected_hex": "a0b1c2", "timeout_ms": 800},
         "serial": {
             "rx": {"baud_rate": 9600, "data_bits": 8, "parity": "none", "stop_bits": 1},
             "tx": {"baud_rate": 19200, "data_bits": 7, "parity": "even", "stop_bits": 2},

@@ -1165,7 +1165,12 @@ export interface components {
                 serial_number: number;
                 custom_id_hex: string;
             };
-        } & (unknown & unknown);
+            /** @description Ожидаемый ответ на преамбулу. До совпадения шлюз не передаёт байты в UART. */
+            identification_ack?: {
+                expected_hex: string;
+                timeout_ms: number;
+            };
+        } & (unknown & unknown & unknown);
         SerialFormat: {
             baud_rate: number;
             /** @enum {unknown} */

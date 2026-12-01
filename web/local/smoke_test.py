@@ -130,6 +130,7 @@ def main():
                 "frame": {"idle_ms": 150, "max_bytes": 256, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
                 "utc_hours": [9, 10],
                 "identification_hex": "aa52", "serial": LINE_OVERRIDE,
+                "identification_ack": {"expected_hex": "a0b1c2", "timeout_ms": 800},
             }
             assert state["candidate"]["connections"][1:] == RESERVE_PROFILES
             state["trial"] = {
@@ -236,6 +237,8 @@ def main():
             page.locator('[name="tcp0.hours"]').fill("9, 10")
             page.locator('[name="tcp0.identity"]').select_option("hex")
             page.locator('[name="tcp0.identification_hex"]').fill("aa52")
+            page.locator('[name="tcp0.ack_hex"]').fill("a0b1c2")
+            page.locator('[name="tcp0.ack_timeout_ms"]').fill("800")
             page.locator('[name="tcp0.max_wait_ms"]').fill("1500")
             page.locator('[name="tcp0.delimiter_hex"]').fill("0d0a")
             page.locator('[name="tcp0.serial"]').check()
@@ -295,6 +298,8 @@ def main():
             assert page.locator('[name="sht30_interval_seconds"]').input_value() == "30"
             assert page.locator('[name="tcp0.max_wait_ms"]').input_value() == "1500"
             assert page.locator('[name="tcp0.delimiter_hex"]').input_value() == "0d0a"
+            assert page.locator('[name="tcp0.ack_hex"]').input_value() == "a0b1c2"
+            assert page.locator('[name="tcp0.ack_timeout_ms"]').input_value() == "800"
             assert page.locator('[name="tcp0.tx.baud_rate"]').input_value() == "19200"
             assert page.locator('[name="tcp0.tx.parity"]').input_value() == "even"
             assert page.locator('[name="tcp7.addresses"]').input_value() == "reserve-8.test:4201"

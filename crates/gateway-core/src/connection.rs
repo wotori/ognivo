@@ -12,6 +12,7 @@ pub const MAX_ADDRESSES: usize = 8;
 pub const MAX_RAW_FRAME: usize = 1024;
 const MAX_RAW_DELIMITER_BYTES: usize = 16;
 pub const MAX_PREAMBLE_BYTES: usize = 192;
+pub const MAX_IDENTIFICATION_ACK_BYTES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +31,8 @@ pub struct Connection {
     pub identification_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eldis_serial_hex: Option<EldisSerialHex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification_ack: Option<IdentificationAck>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +125,20 @@ impl EldisSerialHex {
         bytes[..4].copy_from_slice(&self.serial_number.to_le_bytes());
         bytes[4..20].copy_from_slice(&custom_id);
         Some(bytes)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentificationAck {
+    pub expected_hex: String,
+    pub timeout_ms: u16,
+}
+
+impl IdentificationAck {
+    fn valid(&self) -> bool {
+        valid_hex(&self.expected_hex, MAX_IDENTIFICATION_ACK_BYTES)
+            && (50..=5000).contains(&self.timeout_ms)
     }
 }
 
@@ -250,6 +267,7 @@ impl Connection {
                 || self.serial.is_some()
                 || self.identification_hex.is_some()
                 || self.eldis_serial_hex.is_some()
+                || self.identification_ack.is_some()
             {
                 return false;
             }
@@ -265,6 +283,10 @@ impl Connection {
                 .eldis_serial_hex
                 .as_ref()
                 .is_some_and(|id| self.identification_hex.is_some() || id.encode().is_none())
+            || self.identification_ack.as_ref().is_some_and(|ack| {
+                !ack.valid()
+                    || (self.identification_hex.is_none() && self.eldis_serial_hex.is_none())
+            })
         {
             return false;
         }
@@ -574,6 +596,57 @@ mod tests {
             profile.frame = Some(frame.clone());
             assert!(!profile.valid(), "{ms}");
         }
+    }
+
+    #[test]
+    fn checks_that_acknowledgement_has_a_preamble_and_bounded_bytes_and_time() {
+        let mut profile = raw();
+        assert!(to_value(&profile)
+            .unwrap()
+            .get("identification_ack")
+            .is_none());
+        let mut ack = IdentificationAck {
+            expected_hex: "00aF".into(),
+            timeout_ms: 5000,
+        };
+        profile.identification_ack = Some(ack.clone());
+        assert!(profile.valid());
+        assert_eq!(
+            from_value::<Connection>(to_value(&profile).unwrap()).unwrap(),
+            profile
+        );
+        profile.identification_hex = None;
+        assert!(!profile.valid());
+        profile.eldis_serial_hex = Some(EldisSerialHex {
+            serial_number: 1,
+            custom_id_hex: "00".repeat(16),
+        });
+        profile.protocol = Protocol::RawMonitor;
+        profile.frame = None;
+        assert!(profile.valid());
+        for hex in [
+            "".into(),
+            "a".into(),
+            "xx".into(),
+            "00".repeat(MAX_IDENTIFICATION_ACK_BYTES + 1),
+        ] {
+            ack.expected_hex = hex;
+            profile.identification_ack = Some(ack.clone());
+            assert!(!profile.valid());
+        }
+        ack.expected_hex = "ab".repeat(MAX_IDENTIFICATION_ACK_BYTES);
+        for timeout in [49, 5001] {
+            ack.timeout_ms = timeout;
+            profile.identification_ack = Some(ack.clone());
+            assert!(!profile.valid());
+        }
+        ack.timeout_ms = 50;
+        profile.identification_ack = Some(ack);
+        assert!(profile.valid());
+        profile.protocol = Protocol::ModbusTcp;
+        profile.port = Port::Rs485;
+        profile.eldis_serial_hex = None;
+        assert!(!profile.valid());
     }
 
     #[test]

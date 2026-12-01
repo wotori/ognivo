@@ -79,7 +79,8 @@ function showProfile(group,f) {
       server:active&&f.transport.value==="server",raw:active&&!modbus,modbus:active&&modbus,
       "raw-source":active&&source,monitor:active&&f.protocol.value==="raw_monitor",
       serial:active&&source&&f.serial.checked,
-      hex:active&&!modbus&&f.identityMode.value==="hex",eldis:active&&!modbus&&f.identityMode.value==="eldis"})) {
+      hex:active&&!modbus&&f.identityMode.value==="hex",eldis:active&&!modbus&&f.identityMode.value==="eldis",
+      ack:active&&!modbus&&!!f.identityMode.value})) {
     const pane=group.querySelector("[data-"+name+"]");
     pane.hidden=!show;
     if(name!=="options") pane.querySelectorAll("input, textarea, select").forEach(field=>field.disabled=!show);
@@ -108,6 +109,8 @@ function drawProfile(group,c) {
   f.identification.value=c?.identification_hex||"";
   f.eldisSerial.value=c?.eldis_serial_hex?.serial_number??"";
   f.eldisCustomId.value=c?.eldis_serial_hex?.custom_id_hex||"";
+  f.ackHex.value=c?.identification_ack?.expected_hex??"";
+  f.ackTimeout.value=c?.identification_ack?.timeout_ms??1000;
   showProfile(group,f);
 }
 function readProfile(group) {
@@ -141,6 +144,9 @@ function readProfile(group) {
     if(f.identityMode.value==="hex") c.identification_hex=f.identification.value.trim();
     if(f.identityMode.value==="eldis") c.eldis_serial_hex={
       serial_number:Number(f.eldisSerial.value),custom_id_hex:f.eldisCustomId.value.trim()
+    };
+    if(f.identityMode.value&&f.ackHex.value) c.identification_ack={
+      expected_hex:f.ackHex.value,timeout_ms:Number(f.ackTimeout.value)
     };
   }
   return c;

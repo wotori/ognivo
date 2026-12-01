@@ -59,6 +59,8 @@ def validate_profile(gateway, baseline, number, address, ports):
         raise ValueError("RS-232 must be in transparent mode at 9600 8N1")
     if "serial" in profile and profile["serial"] != {"rx": SERIAL, "tx": SERIAL}:
         raise ValueError("both directions must use 9600 8N1")
+    ack = profile.get("identification_ack")
+    return bytes.fromhex(ack["expected_hex"]) if ack else b""
 
 
 def accept_peer(listener, peer, deadline):
@@ -168,7 +170,7 @@ def run(gateway, image, address, peer, ports, profile, timeout, report):
     fields = ("device", "hw_revision", "slot", "revision", "config")
     report.update({key: before[key] for key in fields})
     report["image"] = image
-    validate_profile(gateway, before, profile, address, ports)
+    ack = validate_profile(gateway, before, profile, address, ports)
     report["outcome"] = "connecting"
     with ExitStack() as stack:
         # Reserve all ports before taking the primary, then enable each reserve in order.
@@ -189,6 +191,9 @@ def run(gateway, image, address, peer, ports, profile, timeout, report):
                 if read_exact(connection, len(PREAMBLE)) != PREAMBLE:
                     raise ValueError(f"address {number} received a different identification preamble")
                 sample["preamble_verified"] = True
+                if ack:
+                    connection.sendall(ack)
+                    sample["acknowledgement_bytes"] = len(ack)
                 wait_online(gateway, before, profile, number, monotonic() + 4)
                 sample["reported_online"] = True
                 sample["loopback"] = exchange(connection, [(0, b"\x01\x00\xff\r\n")])

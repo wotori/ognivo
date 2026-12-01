@@ -78,6 +78,7 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
       serial: undefined,
       identification_hex: undefined,
       eldis_serial_hex: undefined,
+      identification_ack: undefined,
       transport: transportMode === "client"
         ? {
             ...(original?.transport.mode === "client" ? original.transport : undefined),
@@ -123,6 +124,10 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
           serial_number: integer(key("serial_number"), 1, 4294967295),
           custom_id_hex: get(key("custom_id_hex")),
         };
+      }
+      const ack = get(key("ack_hex"));
+      if (get(key("identity")) && ack) {
+        profile.identification_ack = { expected_hex: ack, timeout_ms: integer(key("ack_timeout_ms"), 50, 5000) };
       }
     }
     return profile;
@@ -294,6 +299,16 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
             </label>
             <label>Идентификатор (32 HEX-символа)
               <input name={name("custom_id_hex")} defaultValue={initial?.eldis_serial_hex?.custom_id_hex} pattern="[0-9a-fA-F]{32}" maxLength={32} spellCheck={false} required />
+            </label>
+          </div>}
+          {identity && <div className="field-grid">
+            <label>Ожидаемый ответ на преамбулу, HEX
+              <input name={name("ack_hex")} defaultValue={initial?.identification_ack?.expected_hex}
+                pattern="([0-9a-fA-F]{2}){1,64}" maxLength={128} placeholder="Без подтверждения" spellCheck={false} />
+            </label>
+            <label>Тайм-аут подтверждения, мс
+              <input name={name("ack_timeout_ms")} type="number" min={50} max={5000}
+                defaultValue={initial?.identification_ack?.timeout_ms ?? 1000} />
             </label>
           </div>}
         </>}

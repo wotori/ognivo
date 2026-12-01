@@ -115,6 +115,17 @@ impl Socket {
         receive_exact(buffer, now, |buffer, wait| self.receive(buffer, wait))
     }
 
+    pub(crate) fn expect_prefix(
+        &self,
+        prefix: &[u8],
+        timeout_ms: u16,
+        active: impl FnMut() -> bool,
+    ) -> bool {
+        receive_prefix(prefix, timeout_ms, active, now, |buffer, wait| {
+            self.receive(buffer, wait)
+        })
+    }
+
     pub(crate) fn send_all(&self, mut buffer: &[u8]) -> bool {
         while !buffer.is_empty() {
             let count = unsafe { ports_tcp_send(self.0, buffer.as_ptr(), buffer.len()) };
@@ -155,6 +166,42 @@ fn receive_exact(
         buffer = &mut buffer[count as usize..];
     }
     true
+}
+
+fn receive_prefix(
+    mut prefix: &[u8],
+    timeout_ms: u16,
+    mut active: impl FnMut() -> bool,
+    mut now: impl FnMut() -> i64,
+    mut receive: impl FnMut(&mut [u8], u32) -> c_int,
+) -> bool {
+    let mut bytes = [0; gateway_core::connection::MAX_IDENTIFICATION_ACK_BYTES];
+    if prefix.is_empty() || prefix.len() > bytes.len() {
+        return false;
+    }
+    let deadline = now().saturating_add(i64::from(timeout_ms) * 1000);
+    while active() {
+        let remaining = deadline.saturating_sub(now());
+        if remaining <= 0 {
+            return false;
+        }
+        // Recheck the configuration, link and schedule between short waits.
+        let wait_ms = ((remaining + 999) / 1000).min(100) as u32;
+        match receive(&mut bytes[..prefix.len()], wait_ms) {
+            -2 => continue,
+            n if n > 0 && (n as usize) <= prefix.len() => {
+                let Some(rest) = prefix.strip_prefix(&bytes[..n as usize]) else {
+                    return false;
+                };
+                if rest.is_empty() {
+                    return now() < deadline && active();
+                }
+                prefix = rest;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn listener(port: u16, serve: fn(&Socket)) -> ! {
@@ -239,7 +286,7 @@ fn serve_raw(socket: &Socket) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{receive_exact, serve_modbus_frames, serve_raw, Socket};
+    use super::{receive_exact, receive_prefix, serve_modbus_frames, serve_raw, Socket};
     use std::{cell::RefCell, collections::VecDeque};
 
     #[derive(Default)]
@@ -247,7 +294,7 @@ pub(crate) mod tests {
         incoming: VecDeque<u8>,
         outgoing: Vec<u8>,
         idle_reads: usize,
-        connections: VecDeque<(u16, i32)>,
+        connections: VecDeque<(u16, Option<&'static [u8]>)>,
     }
 
     thread_local! {
@@ -257,13 +304,14 @@ pub(crate) mod tests {
     #[no_mangle]
     extern "C" fn ports_tcp_connect(_: *const core::ffi::c_char, port: u16) -> i32 {
         SOCKET.with_borrow_mut(|socket| {
-            let Some((expected_port, result)) = socket.connections.pop_front() else {
+            let Some((expected_port, Some(incoming))) = socket.connections.pop_front() else {
                 return -1;
             };
             if port != expected_port {
                 return -1;
             }
-            result
+            socket.incoming = VecDeque::from(incoming.to_vec());
+            1
         })
     }
 
@@ -274,7 +322,10 @@ pub(crate) mod tests {
         true
     }
 
-    pub(crate) fn expect_connections(attempts: &[(u16, i32)], test: impl FnOnce()) -> Vec<u8> {
+    pub(crate) fn expect_connections(
+        attempts: &[(u16, Option<&'static [u8]>)],
+        test: impl FnOnce(),
+    ) -> Vec<u8> {
         SOCKET.with_borrow_mut(|socket| socket.connections.extend(attempts));
         test();
         SOCKET.with_borrow_mut(|socket| {
@@ -340,6 +391,72 @@ pub(crate) mod tests {
             [0xa1, 0x25, 0, 0, 0, 3, 1, 0x86, 0x0a, 0xa1, 0x26, 0, 0, 0, 3, 1, 0x86, 0x0a]
         );
         assert!(crate::serial_io::tests::events().is_empty());
+    }
+
+    #[test]
+    fn segmented_ack_leaves_the_next_tcp_bytes_unread() {
+        let remaining = std::cell::RefCell::new(VecDeque::from(*b"ack UART"));
+        assert!(receive_prefix(
+            b"ack",
+            1000,
+            || true,
+            || 0,
+            |dst, wait| {
+                assert_eq!(wait, 100);
+                let mut remaining = remaining.borrow_mut();
+                let count = dst.len().min(2);
+                for byte in &mut dst[..count] {
+                    *byte = remaining.pop_front().unwrap();
+                }
+                count as i32
+            }
+        ));
+        assert_eq!(remaining.into_inner(), VecDeque::from(*b" UART"));
+    }
+
+    #[test]
+    fn ack_rejects_mismatch_eof_and_timeout_and_honours_cancellation() {
+        assert!(!receive_prefix(
+            b"ack",
+            1000,
+            || true,
+            || 0,
+            |dst, _| {
+                dst[0] = b'X';
+                1
+            }
+        ));
+        assert!(!receive_prefix(b"ack", 1000, || true, || 0, |_, _| 0));
+        let clock = std::cell::Cell::new(0);
+        let mut waits = Vec::new();
+        assert!(!receive_prefix(
+            b"ack",
+            250,
+            || true,
+            || clock.get(),
+            |dst, wait| {
+                waits.push(wait);
+                clock.set(clock.get() + i64::from(wait) * 1000);
+                if waits.len() == 1 {
+                    dst[0] = b'a';
+                    1
+                } else {
+                    -2
+                }
+            }
+        ));
+        assert_eq!(waits, [100, 100, 50]);
+        let checks = std::cell::Cell::new(0);
+        assert!(!receive_prefix(
+            b"ack",
+            50,
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() == 1
+            },
+            || 0,
+            |_, _| -2,
+        ));
     }
 
     #[test]

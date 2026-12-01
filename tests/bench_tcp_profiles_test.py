@@ -23,8 +23,9 @@ DEVICE = "ebcecae0-f430-4f07-b08a-06fb294953c8"
 
 
 class SimulatedGateway:
-    def __init__(self, ports, preamble=probe.PREAMBLE):
+    def __init__(self, ports, preamble=probe.PREAMBLE, ack=b""):
         self.ports = ports
+        self.ack = ack
         self.position = None
         self.bytes = 0
         self.preamble = preamble
@@ -40,6 +41,10 @@ class SimulatedGateway:
                 "identification_hex": "00A2", "frame": probe.FRAME | {"delimiter_hex": "0D0A"},
             }],
         }
+        if ack:
+            self.config["connections"][0]["identification_ack"] = {
+                "expected_hex": ack.hex(), "timeout_ms": 800,
+            }
 
     def request(self, method, path, status):
         assert (method, status) == ("GET", 200)
@@ -72,9 +77,11 @@ class SimulatedGateway:
             with connection:
                 connection.settimeout(2)
                 connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                self.position = index
                 connection.sendall(self.preamble[:1])
                 connection.sendall(self.preamble[1:])
+                if self.ack and probe.read_exact(connection, len(self.ack)) != self.ack:
+                    raise ValueError("the bench did not acknowledge the preamble")
+                self.position = index
                 self.echo(connection)
             self.position = None
 
@@ -116,7 +123,7 @@ def free_ports(count):
 class TcpProfilesTest(unittest.TestCase):
     def test_eight_client_destinations_run_the_production_probe(self):
         ports = free_ports(8)
-        gateway = SimulatedGateway(ports)
+        gateway = SimulatedGateway(ports, ack=b"OK")
         report = {"addresses": []}
         with ThreadPoolExecutor(max_workers=1) as pool:
             simulated_gateway = pool.submit(gateway.serve)
@@ -126,7 +133,7 @@ class TcpProfilesTest(unittest.TestCase):
         self.assertEqual(report["device"], probe.fingerprint(bytes.fromhex(DEVICE.replace("-", ""))))
         self.assertEqual([item["address_position"] for item in report["addresses"]], list(range(1, 9)))
         self.assertTrue(all(item["reported_online"] and item["preamble_verified"]
-                            for item in report["addresses"]))
+                            and item["acknowledgement_bytes"] == 2 for item in report["addresses"]))
         self.assertEqual(report["framing"]["split_delimiter"]["bytes"], 3)
         self.assertEqual(report["framing"]["max_age"]["bytes"], 9)
         transferred = 255 + 256 + 3 + 6 + 9 + 8 * 5

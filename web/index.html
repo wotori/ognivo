@@ -82,6 +82,10 @@
 <label>Серийный номер<input name="eldisSerial" type="number" min="1" max="4294967295"></label>
 <label>Идентификатор (32 HEX-символа)<input name="eldisCustomId" maxlength="32" spellcheck="false"></label>
 </div>
+<div data-ack hidden>
+<label>Ожидаемый ответ на преамбулу, HEX<input name="ackHex" maxlength="128" pattern="([0-9a-fA-F]{2}){1,64}" placeholder="Без подтверждения" spellcheck="false"></label>
+<label>Тайм-аут подтверждения, мс<input name="ackTimeout" type="number" min="50" max="5000" value="1000"></label>
+</div>
 </div>
 <p data-modbus hidden>RS-485 · до 256 байт RTU и 260 байт TCP</p>
 </div>

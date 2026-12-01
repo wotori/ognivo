@@ -9,7 +9,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
 use gateway_core::connection::{
-    Address, Connection, Protocol, RawFrame, SocketBudget, Transport, WakeError, Wakes,
+    decode_hex, Address, Connection, Protocol, RawFrame, SocketBudget, Transport, WakeError, Wakes,
     MAX_CONNECTIONS, MAX_RAW_FRAME,
 };
 use gateway_core::packetizer::Packetizer;
@@ -314,6 +314,10 @@ fn raw(
     active: impl Fn() -> bool,
     online: impl FnOnce(),
 ) {
+    let waits_for_ack = profile.identification_ack.is_some();
+    if waits_for_ack && !identify(profile, socket, &active) {
+        return;
+    }
     let uart = match profile.port {
         Port::Rs232 => 1,
         Port::Rs485 => 2,
@@ -334,7 +338,7 @@ fn raw(
     if !serial_io::flush(uart) {
         return;
     }
-    if !send_preamble(profile, socket) {
+    if !waits_for_ack && !identify(profile, socket, &active) {
         return;
     }
 
@@ -381,8 +385,14 @@ fn raw(
     }
 }
 
-fn send_preamble(profile: &Connection, socket: &tcp::Socket) -> bool {
-    profile.preamble().is_none_or(|id| socket.send_all(&id))
+fn identify(profile: &Connection, socket: &tcp::Socket, active: impl Fn() -> bool) -> bool {
+    if !profile.preamble().is_none_or(|id| socket.send_all(&id)) {
+        return false;
+    }
+    profile.identification_ack.as_ref().is_none_or(|ack| {
+        decode_hex(&ack.expected_hex)
+            .is_some_and(|prefix| socket.expect_prefix(&prefix, ack.timeout_ms, active))
+    })
 }
 
 fn raw_monitor(
@@ -392,10 +402,14 @@ fn raw_monitor(
     active: impl Fn() -> bool,
     online: impl FnOnce(),
 ) {
+    let waits_for_ack = profile.identification_ack.is_some();
+    if waits_for_ack && !identify(profile, socket, &active) {
+        return;
+    }
     let Some(mut tap) = feed.subscribe() else {
         return;
     };
-    if !send_preamble(profile, socket) {
+    if !waits_for_ack && !identify(profile, socket, &active) {
         return;
     }
     online();
@@ -420,14 +434,17 @@ mod tests {
     use core::cell::{Cell, RefCell};
 
     #[test]
-    fn reports_the_reserve_address_until_the_client_disconnects() {
+    fn retries_unreachable_and_rejected_servers_before_reporting_online() {
         let profile: Connection = serde_json::from_str(
             r#"{
             "enabled":true,"port":"rs232","protocol":"raw_monitor",
             "transport":{"mode":"client","addresses":[
-                {"host":"primary.test","port":4301},{"host":"reserve.test","port":4302}
+                {"host":"primary.test","port":4301},
+                {"host":"reserve.test","port":4302},
+                {"host":"final.test","port":4303}
             ]},
-            "identification_hex":"00a2"
+            "identification_hex":"00a2",
+            "identification_ack":{"expected_hex":"a0b1c2","timeout_ms":1000}
         }"#,
         )
         .unwrap();
@@ -438,8 +455,13 @@ mod tests {
         let states = ProfileStates::default();
         let activity = states.activity(0);
         let observations = RefCell::new(vec![]);
-        let remaining_checks = Cell::new(12_u8);
-        let outgoing = crate::tcp::tests::expect_connections(&[(4301, -1), (4302, 1)], || {
+        let remaining_checks = Cell::new(24_u8);
+        let attempts = [
+            (4301, None),
+            (4302, Some(b"\xa0x".as_slice())),
+            (4303, Some(b"\xa0\xb1\xc2".as_slice())),
+        ];
+        let outgoing = crate::tcp::tests::expect_connections(&attempts, || {
             client(&activity, &profile, addresses, &Feed::default(), || {
                 let (name, position) = states.report(profiles);
                 let next = (name[0], position[0]);
@@ -449,17 +471,18 @@ mod tests {
                 }
                 let remaining = remaining_checks.get().saturating_sub(1);
                 remaining_checks.set(remaining);
-                observations.len() < 5 && remaining > 0
+                observations.len() < 6 && remaining > 0
             });
         });
-        assert_eq!(outgoing, b"\x00\xa2");
+        assert_eq!(outgoing, b"\x00\xa2\x00\xa2");
         assert_eq!(
             observations.into_inner(),
             [
                 ("waiting", None),
                 ("connecting", Some(1)),
                 ("connecting", Some(2)),
-                ("online", Some(2)),
+                ("connecting", Some(3)),
+                ("online", Some(3)),
                 ("waiting", None),
             ],
         );

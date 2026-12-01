@@ -253,6 +253,7 @@ def main():
                 "enabled": True, "port": "rs232", "protocol": "raw_monitor",
                 "transport": {"mode": "client", "addresses": [{"host": "observer.test", "port": 4202}]},
                 "identification_hex": "01a2",
+                "identification_ack": {"expected_hex": "a0b1c2", "timeout_ms": 800},
             }
             writes.append((key, request.post_data))
             if len(writes) == 1:
@@ -431,6 +432,8 @@ def main():
             page.locator('[name="tcp1.addresses"]').fill("observer.test:4202")
             page.locator('[name="tcp1.identity"]').select_option("hex")
             page.locator('[name="tcp1.identification_hex"]').fill("01a2")
+            page.locator('[name="tcp1.ack_hex"]').fill("a0b1c2")
+            page.locator('[name="tcp1.ack_timeout_ms"]').fill("800")
             assert page.locator('[name="tcp1.max_bytes"]').is_hidden()
             assert page.locator('[name="tcp1.delimiter_hex"]').count() == 0
             with page.expect_download() as download:
