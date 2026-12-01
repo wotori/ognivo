@@ -25,9 +25,9 @@ bool spool_open(unsigned capacity, size_t sample_size)
     return true;
 }
 
-void spool_spawn(TaskFunction_t writer)
+void spool_spawn(TaskFunction_t writer, bool use_card)
 {
-    ESP_ERROR_CHECK(xTaskCreate(writer, "telemetry", 4096, NULL, 3, NULL) == pdPASS
+    ESP_ERROR_CHECK(xTaskCreate(writer, "telemetry", 8192, (void *)(uintptr_t)use_card, 3, NULL) == pdPASS
         ? ESP_OK : ESP_ERR_NO_MEM);
 }
 

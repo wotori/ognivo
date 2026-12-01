@@ -66,7 +66,7 @@ pub extern "C" fn app_main() {
 pub unsafe fn start_services() {
     unsafe {
         let provisioned = identity::start();
-        telemetry::start();
+        telemetry::start(provisioned);
         ports_init();
         // Настройки применяются до запуска опроса, который может занять UART.
         let management_ready = provisioned && settings_init();

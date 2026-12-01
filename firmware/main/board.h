@@ -7,6 +7,10 @@
 #define ETH_CS 14
 #define ETH_RST 9
 #define ETH_IRQ 10
+#define SD_CS 4
+#define SD_MISO 5
+#define SD_MOSI 6
+#define SD_CLK 7
 #define RS232_TX 1
 #define RS232_RX 2
 #define RS485_TX 15

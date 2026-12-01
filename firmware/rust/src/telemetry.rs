@@ -1,3 +1,6 @@
+mod card;
+mod card_journal;
+
 use crate::identity;
 use core::{
     cell::UnsafeCell,
@@ -22,7 +25,7 @@ const RETRY_SLOTS_PER_INTERVAL: usize = 4;
 extern "C" {
     fn esp_timer_get_time() -> i64;
     fn spool_open(capacity: u32, sample_size: usize) -> bool;
-    fn spool_spawn(writer: extern "C" fn(*mut c_void));
+    fn spool_spawn(writer: extern "C" fn(*mut c_void), use_card: bool);
     fn spool_push_sample(sample: &[u8; SAMPLE_BYTES]) -> bool;
     fn spool_wait_sample(sample: &mut [u8; SAMPLE_BYTES], wait_ms: u32) -> bool;
     fn spool_lock(wait_ms: u32) -> bool;
@@ -145,9 +148,13 @@ pub fn queue_usage() -> (u16, Option<u16>) {
     if !STORAGE_OPEN.load(Ordering::Acquire) {
         return (0, None);
     }
-    Access::take(0).map_or((SLOTS as u16, None), |mut access| {
+    let (card_capacity, card_waiting) = card::usage();
+    Access::take(0).map_or((SLOTS as u16 + card_capacity, None), |mut access| {
         let queue = access.queue();
-        (queue.capacity() as u16, Some(queue.occupied() as u16))
+        (
+            queue.capacity() as u16 + card_capacity,
+            Some(queue.occupied() as u16 + card_waiting),
+        )
     })
 }
 
@@ -156,7 +163,7 @@ extern "C" fn spool_dropped() -> u32 {
     DROPPED.load(Ordering::Relaxed)
 }
 
-pub fn start() {
+pub fn start(use_card: bool) {
     if !unsafe { spool_open(8, SAMPLE_BYTES) } {
         return;
     }
@@ -169,7 +176,7 @@ pub fn start() {
     }
     drop(access);
     STORAGE_OPEN.store(true, Ordering::Release);
-    unsafe { spool_spawn(writer) };
+    unsafe { spool_spawn(writer, use_card) };
 }
 
 fn load_slot(slot: usize) -> Slot<Record> {
@@ -206,22 +213,84 @@ fn recover(queue: &mut SpoolQueue, cursor: &mut usize) {
     }
 }
 
-extern "C" fn writer(_: *mut c_void) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Staged {
+    Stored,
+    Pending,
+    Full,
+}
+
+fn stage(queue: &mut SpoolQueue, record: Record, find_existing: bool) -> Staged {
+    if find_existing {
+        for slot in 0..SLOTS {
+            match queue.slot(slot) {
+                Slot::Ready(previous) if previous.id == record.id => return Staged::Stored,
+                Slot::Pending(previous) if previous.id == record.id => return Staged::Pending,
+                _ => (),
+            }
+        }
+    }
+    let reserved = if record.sample.quality == 0 {
+        RESERVED_ERRORS
+    } else {
+        0
+    };
+    let Some(slot) = queue.slot_for(reserved) else {
+        return Staged::Full;
+    };
+    queue.set(slot, Slot::Pending(record));
+    write_pending(queue, slot, record);
+    if matches!(queue.slot(slot), Slot::Ready(_)) {
+        Staged::Stored
+    } else {
+        Staged::Pending
+    }
+}
+
+fn stage_record(record: Record, find_existing: bool) -> Staged {
+    Access::take(u32::MAX).map_or(Staged::Full, |mut access| {
+        stage(access.queue(), record, find_existing)
+    })
+}
+
+fn service_card(card: &mut card::Card, now: i64) {
+    // Card transfers can block during removal; keep the NVS queue available.
+    card.poll(now);
+    if let Some(record) = card.deferred() {
+        if stage_record(record, true) == Staged::Full {
+            card.retry_deferred();
+        } else {
+            card.clear_deferred();
+        }
+    }
+    match card.front() {
+        card::Front::Sample(record) => {
+            if stage_record(record, true) == Staged::Stored {
+                card.pop();
+            }
+        }
+        card::Front::Damaged => {
+            if card.pop() {
+                lose();
+            }
+        }
+        card::Front::Empty => (),
+    }
+}
+
+extern "C" fn writer(use_card: *mut c_void) {
     let mut bytes = [0; SAMPLE_BYTES];
+    let mut card = card::Card::new(!use_card.is_null());
     let mut cursor = 0;
     let mut retry_at = 0;
     loop {
         let received = unsafe { spool_wait_sample(&mut bytes, RETRY_INTERVAL_MS) };
-        let Some(mut access) = Access::take(u32::MAX) else {
-            if received {
-                lose();
-            }
-            continue;
-        };
-        let queue = access.queue();
         let now = unsafe { esp_timer_get_time() };
         if now >= retry_at {
-            recover(queue, &mut cursor);
+            if let Some(mut access) = Access::take(u32::MAX) {
+                recover(access.queue(), &mut cursor);
+            }
+            service_card(&mut card, now);
             retry_at = now.saturating_add(i64::from(RETRY_INTERVAL_MS) * 1_000);
         }
         if !received {
@@ -231,22 +300,14 @@ extern "C" fn writer(_: *mut c_void) {
             lose();
             continue;
         };
-        let reserved = if sample.quality == 0 {
-            RESERVED_ERRORS
-        } else {
-            0
-        };
-        let Some(slot) = queue.slot_for(reserved) else {
-            lose();
-            continue;
-        };
         let record = Record {
             id: identity::uuid(),
             boot: identity::boot_id(),
             sample,
         };
-        queue.set(slot, Slot::Pending(record));
-        write_pending(queue, slot, record);
+        if stage_record(record, false) == Staged::Full && !card.enqueue(record) {
+            lose();
+        }
     }
 }
 
@@ -464,6 +525,36 @@ mod tests {
             assert_eq!(flash.writes, [(2, payload.encode()), (2, payload.encode())]);
         });
         assert_eq!(load_slot(2), Slot::Ready(payload));
+    }
+
+    #[test]
+    fn promotion_waits_for_nvs_commit_and_reuses_an_already_staged_record() {
+        let record = fixture(*b"a670f2c1-c027-4433-a6f3-05cbe2af55b4\0");
+        let mut queue = SpoolQueue::new();
+        FLASH.with_borrow_mut(|flash| flash.write_error = true);
+
+        assert_eq!(
+            super::stage(&mut queue, record, true),
+            super::Staged::Pending
+        );
+        assert_eq!(
+            super::stage(&mut queue, record, true),
+            super::Staged::Pending
+        );
+        assert!(queue.offer().iter().all(Option::is_none));
+        FLASH.with_borrow_mut(|flash| {
+            assert_eq!(flash.writes.len(), 1);
+            flash.write_error = false;
+        });
+        let mut cursor = 0;
+        recover(&mut queue, &mut cursor);
+        assert_eq!(
+            super::stage(&mut queue, record, true),
+            super::Staged::Stored
+        );
+        assert_eq!(queue.occupied(), 1);
+        assert_eq!(queue.offer(), [Some(record), None, None, None]);
+        FLASH.with_borrow(|flash| assert_eq!(flash.writes.len(), 2));
     }
 
     #[test]
