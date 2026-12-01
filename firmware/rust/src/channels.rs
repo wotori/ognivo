@@ -1,6 +1,6 @@
 use alloc::{string::String, vec::Vec};
 use core::ffi::c_int;
-use gateway_core::serial::{Arbiter, Error, EXCHANGE_INTERBYTE_MS, RTU_FIRST_BYTE_MS};
+use gateway_core::serial::{Arbiter, Error};
 use gateway_protocol::wss::{
     self,
     serial::{self, Channel, Command, Data, ErrorBody, Mode, Open, ResultBody, ResultState},
@@ -134,6 +134,12 @@ impl Channels {
     }
 
     pub fn expire(&mut self) {
+        if port_access::maintenance_pending() {
+            for index in 0..self.ports.len() {
+                self.close(index);
+            }
+            return;
+        }
         let now = now();
         for (index, lease) in self.ports.iter_mut().enumerate() {
             if lease.expire(now) {
@@ -256,22 +262,13 @@ impl Channels {
                 }
             }
             (0, Some("rs232.idle")) => {
-                let mut count = 0;
-                if write(index, bytes) {
-                    count = read(index, &mut response[..1], RTU_FIRST_BYTE_MS);
-                    while count > 0 && count < response.len() {
-                        let received = read(
-                            index,
-                            &mut response[count..count + 1],
-                            EXCHANGE_INTERBYTE_MS,
-                        );
-                        if received == 0 {
-                            break;
-                        }
-                        count += received;
+                match serial_io::exchange_idle(port(index), bytes, &mut response) {
+                    Some(count) => count,
+                    None => {
+                        self.close(index);
+                        0
                     }
                 }
-                count
             }
             _ => return Err("profile_denied"),
         };

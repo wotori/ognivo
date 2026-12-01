@@ -613,6 +613,19 @@ pub fn settings_permit(unit: u8, function: u8, first: u16, last: u16) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn with_bench_config(test: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            publish(None);
+        }
+    }
+    publish(Some(Plan::new(&Config::bench("relay.test", 443), 0)));
+    let _reset = Reset;
+    test();
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         Access, Config, ConfigTrialOutcomeState, ConfigTrialState, Runtime, Schedule, Snapshot,

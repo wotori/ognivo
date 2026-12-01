@@ -1,5 +1,5 @@
 use core::ffi::c_int;
-use gateway_core::serial::{LineTiming, RTU_FIRST_BYTE_MS};
+use gateway_core::serial::{LineTiming, EXCHANGE_INTERBYTE_MS, RTU_FIRST_BYTE_MS};
 
 const RTU_BUS_WAIT_MS: u32 = 500;
 const RTU_LATE_REPLY_MS: u32 = 500;
@@ -99,7 +99,7 @@ fn wait_for_quiet(port: c_int, gap: u32) -> bool {
     false
 }
 
-fn receive_rtu(port: c_int, reply: &mut [u8], gap: u32) -> Option<usize> {
+fn receive_frame(port: c_int, reply: &mut [u8], gap: u32) -> Option<usize> {
     let (first, rest) = reply.split_first_mut()?;
     if read(port, core::slice::from_mut(first), RTU_FIRST_BYTE_MS)? == 0 {
         unsafe { port_timeout(port) };
@@ -114,6 +114,14 @@ fn receive_rtu(port: c_int, reply: &mut [u8], gap: u32) -> Option<usize> {
     }
     // A full buffer is a complete frame only if the bus goes quiet next.
     (read(port, &mut [0], gap) == Some(0)).then_some(received)
+}
+
+// The caller holds the RS-232 lease until the response or an ambiguous result.
+pub fn exchange_idle(port: c_int, request: &[u8], reply: &mut [u8]) -> Option<usize> {
+    if !write(port, request) {
+        return None;
+    }
+    receive_frame(port, reply, EXCHANGE_INTERBYTE_MS)
 }
 
 // Call while holding the port mutex. The worker keeps each buffer until the
@@ -131,7 +139,7 @@ pub fn rtu(
         return Err(RtuError::Unavailable);
     }
     if write(port, request) {
-        if let Some(received) = receive_rtu(port, reply, gap) {
+        if let Some(received) = receive_frame(port, reply, gap) {
             if validate(&reply[..received]) {
                 return Ok(received);
             }

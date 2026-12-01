@@ -219,7 +219,7 @@ fn serve_raw(socket: &Socket) {
     }
     let mut buffer = [0; 256];
     let end = now().saturating_add(RAW_LEASE_MS as i64 * 1_000);
-    while now() < end {
+    while now() < end && !crate::port_access::maintenance_pending() {
         match socket.receive(&mut buffer, 0) {
             -2 => (), // The socket is idle. UART may still have bytes to forward.
             n if n > 0 && n as usize <= buffer.len() => {
@@ -239,7 +239,7 @@ fn serve_raw(socket: &Socket) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{receive_exact, serve_modbus_frames, Socket};
+    use super::{receive_exact, serve_modbus_frames, serve_raw, Socket};
     use std::{cell::RefCell, collections::VecDeque};
 
     #[derive(Default)]
@@ -277,6 +277,11 @@ pub(crate) mod tests {
 
     #[no_mangle]
     extern "C" fn ports_tcp_close(_: i32) {}
+
+    pub(crate) fn assert_busy_raw_leaves_the_uart_untouched() {
+        serve_raw(&Socket(1));
+        assert!(crate::serial_io::tests::events().is_empty());
+    }
 
     pub(crate) fn assert_busy_modbus_keeps_the_tcp_connection_open() {
         const FRAME: [u8; 12] = [0xa1, 0x25, 0, 0, 0, 6, 1, 6, 0, 20, 0, 42];
