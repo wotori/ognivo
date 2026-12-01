@@ -16,6 +16,7 @@ typedef struct {
 } diagnostic_certificate_t;
 
 static diagnostic_certificate_t certificates[2];
+static portMUX_TYPE certificates_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static void copy_date(int32_t out[6], const mbedtls_x509_time *time)
 {
@@ -42,9 +43,20 @@ void diagnostic_certificates_init(void)
     read_certificate(unit.client_cert, &certificates[1]);
 }
 
+void diagnostic_client_certificate_changed(const char *pem)
+{
+    diagnostic_certificate_t updated = {0};
+    read_certificate(pem, &updated);
+    portENTER_CRITICAL(&certificates_lock);
+    certificates[1] = updated;
+    portEXIT_CRITICAL(&certificates_lock);
+}
+
 void diagnostic_certificates(diagnostic_certificate_t out[2])
 {
+    portENTER_CRITICAL(&certificates_lock);
     memcpy(out, certificates, sizeof(certificates));
+    portEXIT_CRITICAL(&certificates_lock);
 }
 
 typedef struct {

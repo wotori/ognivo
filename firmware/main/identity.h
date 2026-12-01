@@ -7,6 +7,7 @@ typedef struct {
     char admin_salt[33], admin_hash[65];
     char local_cert[2048], local_key[2048], client_cert[6144], client_key[2048], ca[2048], release_pub[512];
     char enroll_port[6];
+    char renew_port[6];
 } device_identity_t;
 extern device_identity_t unit;
 extern char boot_id[37];

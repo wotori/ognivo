@@ -12,6 +12,8 @@ typedef struct {
     esp_transport_handle_t tls, websocket;
 } relay_handles_t;
 
+extern void enrollment_credentials(const void *candidate, const char **certificate, const char **key);
+
 bool relay_ethernet_ready(void)
 {
     esp_netif_ip_info_t ip;
@@ -43,15 +45,17 @@ void relay_close(relay_handles_t *connection)
 }
 
 bool relay_connect(const char *host, uint16_t port, const char *path, const char *protocol,
-                   unsigned wait_ms, relay_handles_t *out)
+                   unsigned wait_ms, const void *candidate, relay_handles_t *out)
 {
     out->tls = esp_transport_ssl_init();
     if (!out->tls) return false;
     out->websocket = esp_transport_ws_init(out->tls);
     if (out->websocket) {
         esp_transport_ssl_set_cert_data(out->tls, unit.ca, strlen(unit.ca));
-        esp_transport_ssl_set_client_cert_data(out->tls, unit.client_cert, strlen(unit.client_cert));
-        esp_transport_ssl_set_client_key_data(out->tls, unit.client_key, strlen(unit.client_key));
+        const char *certificate, *key;
+        enrollment_credentials(candidate, &certificate, &key);
+        esp_transport_ssl_set_client_cert_data(out->tls, certificate, strlen(certificate));
+        esp_transport_ssl_set_client_key_data(out->tls, key, strlen(key));
         esp_transport_ws_set_path(out->websocket, path);
         if (esp_transport_ws_set_subprotocol(out->websocket, protocol) == ESP_OK &&
             esp_transport_connect(out->websocket, host, port, wait_ms) == 0) return true;

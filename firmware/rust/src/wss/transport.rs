@@ -25,6 +25,7 @@ extern "C" {
         path: *const c_char,
         protocol: *const c_char,
         wait: u32,
+        credential: *const c_void,
         out: &mut Transport,
     ) -> bool;
     fn relay_close(connection: &mut Transport);
@@ -37,7 +38,7 @@ extern "C" {
 }
 
 impl Transport {
-    pub fn connect(host: &CStr, port: u16) -> Option<Self> {
+    pub fn connect(host: &CStr, port: u16, credential: *const c_void) -> Option<Self> {
         let protocol = CString::new(SUBPROTOCOL).ok()?;
         let mut connection = Self {
             tls: ptr::null_mut(),
@@ -50,6 +51,7 @@ impl Transport {
                 c"/device/v1/connect".as_ptr(),
                 protocol.as_ptr(),
                 CONNECT_WAIT_MS,
+                credential,
                 &mut connection,
             )
         };

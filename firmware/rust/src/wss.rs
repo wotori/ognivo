@@ -3,14 +3,15 @@ mod transport;
 use alloc::{ffi::CString, vec::Vec};
 use core::{
     ffi::{c_void, CStr},
+    ptr,
     sync::atomic::{AtomicU8, Ordering},
 };
 use gateway_core::config::{endpoint, Relay};
 use gateway_protocol::wss::{self, report::Heartbeat, Frame, Welcome, MAX_MESSAGE_BYTES};
 
 use crate::{
-    channels::Channels, commands, identity, ota, reports::DeviceSnapshot, serial_io, settings,
-    telemetry,
+    channels::Channels, commands, identity, ota, reports::DeviceSnapshot, rotation, serial_io,
+    settings, telemetry,
 };
 use transport::Transport;
 
@@ -91,7 +92,7 @@ impl Heartbeats {
         self.next_at = now.saturating_add(self.interval_us);
     }
 
-    fn acknowledge(&mut self, reply_to: &str, now: i64) {
+    fn acknowledge(&mut self, reply_to: &str, now: i64) -> bool {
         if let Some(slot) = self
             .pending
             .iter_mut()
@@ -99,7 +100,9 @@ impl Heartbeats {
         {
             self.last_ack = now;
             *slot = None;
+            return true;
         }
+        false
     }
 }
 
@@ -107,13 +110,20 @@ fn now() -> i64 {
     unsafe { esp_timer_get_time() }
 }
 
+struct Endpoint<'a> {
+    host: &'a CStr,
+    port: u16,
+    position: u8,
+}
+
 fn session(
     transport: Transport,
     buffer: &mut Buffer,
-    relay_host: &CStr,
+    endpoint: Endpoint<'_>,
     configuration_epoch: u32,
     relay: &Relay,
-    relay_position: u8,
+    rotation: &mut rotation::Scheduler,
+    trial: Option<&mut rotation::Trial>,
 ) -> bool {
     let request = PacketId::new();
     let snapshot = DeviceSnapshot::read();
@@ -146,7 +156,7 @@ fn session(
     if let Some(max) = relay.serial_chunk_bytes {
         config.max_data_chunk_bytes = config.max_data_chunk_bytes.min(usize::from(max));
     }
-    let _online = Online::start(relay_position);
+    let _online = Online::start(endpoint.position);
     let channels = Channels::new(config.max_open_channels, config.max_data_chunk_bytes);
     let interval = config.heartbeat_interval_s;
     ActiveSession {
@@ -158,7 +168,10 @@ fn session(
         channels,
         heartbeats: Heartbeats::new(now(), interval),
         batch_in_flight: None,
-        relay_host,
+        endpoint,
+        trial_deadline: trial.is_some().then(|| now().saturating_add(10_000_000)),
+        rotation,
+        trial,
     }
     .run(buffer);
     true
@@ -173,7 +186,10 @@ struct ActiveSession<'a> {
     channels: Channels,
     heartbeats: Heartbeats,
     batch_in_flight: Option<PacketId>,
-    relay_host: &'a CStr,
+    endpoint: Endpoint<'a>,
+    rotation: &'a mut rotation::Scheduler,
+    trial: Option<&'a mut rotation::Trial>,
+    trial_deadline: Option<i64>,
 }
 
 impl ActiveSession<'_> {
@@ -220,7 +236,8 @@ impl ActiveSession<'_> {
         while settings::settings_epoch() == self.configuration_epoch {
             let time = now();
             self.channels.expire();
-            if self.heartbeats.expired(time)
+            if self.trial_deadline.is_some_and(|deadline| time >= deadline)
+                || self.heartbeats.expired(time)
                 || time >= self.heartbeats.next_at && !self.heartbeat(time)
             {
                 break;
@@ -269,8 +286,17 @@ impl ActiveSession<'_> {
                 let Some(reply_to) = frame.reply_to else {
                     return false;
                 };
-                self.heartbeats.acknowledge(reply_to, now());
-                true
+                let time = now();
+                if !self.heartbeats.acknowledge(reply_to, time) {
+                    return true;
+                }
+                if let Some(trial) = &mut self.trial {
+                    trial.confirm();
+                    return false;
+                }
+                !self
+                    .rotation
+                    .poll(self.endpoint.host, self.endpoint.port, time)
             }
             "serial.open" | "serial.close" | "serial.data" | "serial.exchange" => {
                 let Ok(command) = frame.serial_command(self.config.max_data_chunk_bytes) else {
@@ -288,7 +314,7 @@ impl ActiveSession<'_> {
                 let Ok(job) = frame.remote_job() else {
                     return false;
                 };
-                let result = commands::run(frame, job, self.relay_host);
+                let result = commands::run(frame, job, self.endpoint.host);
                 self.transport.send(wss::encode(
                     "job.result",
                     PacketId::new().as_str(),
@@ -347,6 +373,7 @@ extern "C" fn task(_: *mut c_void) {
     buffer.resize(MAX_MESSAGE_BYTES, 0);
     let buffer: &mut Buffer = buffer.as_mut_slice().try_into().expect("relay buffer size");
     let mut retry = Retry::new();
+    let mut rotation = rotation::Scheduler::new();
     let mut previous_epoch = None;
     loop {
         let config = settings::links().filter(|_| {
@@ -363,18 +390,55 @@ extern "C" fn task(_: *mut c_void) {
             retry = Retry::new();
         }
         let relay = &links.relay;
+        if rotation.enabled() {
+            // Confirmation must use the same node for its HTTPS request and
+            // WSS heartbeat. The factory endpoint identifies that node.
+            let primary = relay.endpoints.iter().enumerate().find_map(|(index, url)| {
+                let (host, port) = endpoint(url)?;
+                let host = CString::new(host).ok()?;
+                rotation::factory_endpoint(&host, port).then_some((index, host, port))
+            });
+            if let Some((index, host, port)) = primary {
+                if let Some(mut trial) = rotation.take_trial(now()) {
+                    if let Some(transport) = Transport::connect(&host, port, trial.credentials()) {
+                        session(
+                            transport,
+                            buffer,
+                            Endpoint {
+                                host: &host,
+                                port,
+                                position: (index + 1) as u8,
+                            },
+                            epoch,
+                            relay,
+                            &mut rotation,
+                            Some(&mut trial),
+                        );
+                    }
+                    // A failed trial reconnects with the active pair, using the
+                    // regular relay failover list if the factory endpoint is down.
+                    retry = Retry::new();
+                    continue;
+                }
+            }
+        }
         let slot = retry.endpoint(relay.endpoints.len());
         let connected = endpoint(&relay.endpoints[slot])
             .and_then(|(host, port)| {
                 let host = CString::new(host).ok()?;
-                let transport = Transport::connect(&host, port)?;
+                let transport = Transport::connect(&host, port, ptr::null())?;
                 Some(session(
                     transport,
                     buffer,
-                    &host,
+                    Endpoint {
+                        host: &host,
+                        port,
+                        position: (slot + 1) as u8,
+                    },
                     epoch,
                     relay,
-                    (slot + 1) as u8,
+                    &mut rotation,
+                    None,
                 ))
             })
             .unwrap_or(false);

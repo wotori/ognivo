@@ -31,6 +31,10 @@ bool identity_load(void)
     if (nvs_get_str(h, "enroll_port", unit.enroll_port, &port_size) != ESP_OK) {
         unit.enroll_port[0] = 0;
     }
+    port_size = sizeof(unit.renew_port);
+    if (nvs_get_str(h, "renew_port", unit.renew_port, &port_size) != ESP_OK) {
+        unit.renew_port[0] = 0;
+    }
     LOAD(ca,"ca"); LOAD(release_pub,"release_pub");
     nvs_close(h);
     return ok;

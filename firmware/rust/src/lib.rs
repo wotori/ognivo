@@ -14,6 +14,7 @@ mod modbus;
 mod ota;
 mod port_access;
 mod reports;
+mod rotation;
 mod serial_io;
 mod service;
 mod settings;

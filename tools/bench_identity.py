@@ -40,11 +40,13 @@ def issue(name, ca=None, usage=None, names=()):
 def key_bytes(key):
     return key.private_bytes(PEM,serialization.PrivateFormat.TraditionalOpenSSL,serialization.NoEncryption())
 
-def build(directory, relay_host, relay_port, bench_peer=None, *, enroll_port=None):
+def build(directory, relay_host, relay_port, bench_peer=None, *, enroll_port=None, renew_port=None):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,126}",relay_host) or not 1<=relay_port<=65535:
         raise ValueError("invalid relay host or port")
     if enroll_port is not None and not 1 <= enroll_port <= 65535:
         raise ValueError("invalid enrollment port")
+    if renew_port is not None and not 1 <= renew_port <= 65535:
+        raise ValueError("invalid renewal port")
     if bench_peer:
         ipaddress.IPv4Address(bench_peer)
     directory.mkdir(mode=0o700)
@@ -73,6 +75,8 @@ def build(directory, relay_host, relay_port, bench_peer=None, *, enroll_port=Non
         settings["enroll_port"]=str(enroll_port)
     if bench_peer:
         settings["bench_peer"]=bench_peer
+    if renew_port is not None:
+        settings["renew_port"] = str(renew_port)
     files={"ca.pem":ca[1].public_bytes(PEM),"relay.pem":relay[1].public_bytes(PEM),"relay.key":key_bytes(relay[0]),
            "release.key":key_bytes(release),
            "registry.json":json.dumps([{"device_id":device_id,"serial":serial,
@@ -80,7 +84,7 @@ def build(directory, relay_host, relay_port, bench_peer=None, *, enroll_port=Non
            "installer.json":json.dumps({"host":host,"password":admin,"ssid":serial,"wifi_password":settings["ap_pass"]},indent=2).encode()}
     if device is not None:
         files.update({"device.pem": device[1].public_bytes(PEM), "device.key": key_bytes(device[0])})
-    else:
+    if device is None or renew_port is not None:
         files["issuer.key"] = key_bytes(ca[0])
     for path, data in files.items():
         (directory/path).write_bytes(data)
@@ -99,12 +103,14 @@ def main():
     p.add_argument("--relay-host",required=True)
     p.add_argument("--relay-port",type=int,default=8443)
     p.add_argument("--enroll-port", type=int, help="Fleet HTTPS port for on-device key enrollment")
+    p.add_argument("--renew-port", type=int, help="dedicated relay mTLS port for credential rotation")
     p.add_argument("--bench-peer",help="enable direct TCP listeners for one trusted IPv4 host")
     args=p.parse_args()
     os.umask(0o077)
     idf=Path(os.environ["IDF_PATH"])
     generator=idf/"components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py"
-    build(args.directory,args.relay_host,args.relay_port,args.bench_peer,enroll_port=args.enroll_port)
+    build(args.directory,args.relay_host,args.relay_port,args.bench_peer,
+          enroll_port=args.enroll_port, renew_port=args.renew_port)
     subprocess.run([sys.executable,str(generator),"generate",str(args.directory/"factory.csv"),str(args.directory/"factory.bin"),"0x10000"],check=True)
     print("Private bench material created in",args.directory)
 
