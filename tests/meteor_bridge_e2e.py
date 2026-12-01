@@ -11,6 +11,8 @@ import ssl
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from cryptography.hazmat.primitives import serialization
@@ -19,6 +21,7 @@ from websockets.asyncio.client import connect
 
 from fleet_e2e import build, jwt
 from meteor_exchange import ExchangeError, RelayConnection, _request, crc16
+from meteor_terminal import RelayRoutes
 
 
 async def scenario(root, binary, terminal):
@@ -30,6 +33,9 @@ async def scenario(root, binary, terminal):
     from common.register.register import Register
     from common.register.register_group import RegisterGroup
     from common.request_sender.sender import RequestSender
+    from ipc.ext import get_register_from_schema
+    from ipc.rabbit_mq.router_slave import rmq_message_decoder
+    from services.survey_service import survey_service as survey
 
     class RawFixture(IRequest):
         @staticmethod
@@ -71,7 +77,8 @@ async def scenario(root, binary, terminal):
     telegram = bytes.fromhex("09040400eb0218")
     expected = {
         "rs232": deque([(RawFixture().get_request(), b"bench-value\r"), (RawFixture().get_request(), None)]),
-        "rs485": deque([(modbus.get_request(), telegram + crc16(telegram))] + [(modbus.get_request(), None)] * 3),
+        "rs485": deque([(modbus.get_request(), telegram + crc16(telegram))] * 2
+                       + [(modbus.get_request(), None)] * 3),
     }
 
     async def receive(ws):
@@ -124,10 +131,43 @@ async def scenario(root, binary, terminal):
         tls = ssl.create_default_context(cafile=bench / "ca.pem")
         read = jwt(issuer, "bench", "gateway.meteor.modbus.read")
         raw = jwt(issuer, "bench", "gateway.meteor.serial.exchange")
+        for filename, token in (("modbus.token", read), ("raw.token", raw)):
+            descriptor = os.open(root / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w") as handle:
+                handle.write(token)
+        terminal_routes = root / "terminal-routes.json"
+        terminal_routes.write_text(json.dumps({
+            "origin": origin, "ca_file": "board/ca.pem",
+            "routes": [
+                {"device_imei": imei, "gateway_id": device, "port": "rs485", "unit_id": 9,
+                 "token_file": "modbus.token"},
+                {"device_imei": imei, "gateway_id": device, "custom_id": rs232_id, "port": "rs232",
+                 "token_file": "raw.token"},
+            ],
+        }))
+        routes = RelayRoutes.load(terminal_routes)
+        telemetry = {
+            "device_imei": imei, "slave_id": 9, "protocol": "modbus rtu",
+            "contour_sid": str(uuid4()), "firmware_sid": str(uuid4()),
+            "registers": [
+                {"register_sid": str(uuid4()), "address": str(index), "value_type": "UNSIGNED_SHORT",
+                 "command": 4, "multiplier": 0.1, "is_swap": False}
+                for index in range(2)
+            ],
+        }
+        job = await rmq_message_decoder(SimpleNamespace(
+            body=json.dumps(telemetry).encode(), message_id=str(uuid4()),
+        ))
 
-        def denied(path, token, expected_code, payload=None):
+        async def fallback(_):
+            raise AssertionError("привязанный маршрут не должен использовать резервный транспорт")
+
+        async def resolve(request):
+            return await routes.resolve(request, fallback)
+
+        def denied(path, token, expected_code, payload=None, **options):
             try:
-                _request(origin, path, token, tls, payload)
+                _request(origin, path, token, tls, payload, **options)
             except ExchangeError as error:
                 assert str(error) == expected_code
             else:
@@ -141,6 +181,10 @@ async def scenario(root, binary, terminal):
         denied(line485 + "/exchange", read, "unit_not_permitted", ReadInputRegistersRequest(1, 0, 2).get_request())
         write_like = bytes.fromhex("090600000001")
         denied(line485 + "/exchange", read, "invalid_read_request", write_like + crc16(write_like))
+        for changes in ({"gateway_id": str(uuid4())}, {"port": "rs232"}, {"unit_id": 1}):
+            pinned = {"gateway_id": device, "port": "rs485", "unit_id": 9} | changes
+            denied(line485 + "/exchange", read, "meteor_line_changed", modbus.get_request(),
+                   expected_line=pinned)
 
         async with connect(f"wss://{relay[1]}/device/v1/connect", ssl=client,
                            subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=4) as ws:
@@ -156,7 +200,7 @@ async def scenario(root, binary, terminal):
             try:
                 modbus_line, transparent_line = await asyncio.gather(
                     RelayConnection.connect(origin, imei, None, read, tls),
-                    RelayConnection.connect(origin, imei, rs232_id, raw, tls),
+                    resolve(SimpleNamespace(device_imei=imei, custom_id=rs232_id, is_server_mode=False)),
                 )
                 assert modbus_line.key == f"{imei}-{rs485_id}"
                 assert modbus_line.gateway["unit_id"] == 9 and modbus_line.gateway["gateway_link"] == "online"
@@ -170,6 +214,11 @@ async def scenario(root, binary, terminal):
                 )
                 assert code is SurveyStatus.SUCCESS and [value.value for value in values] == [23.5, 53.6], (values, code)
                 assert response == b"bench-value\r"
+                with patch.object(survey, "get_connection", resolve):
+                    values, code = await survey.survey_service.controller_survey(
+                        job, (get_register_from_schema(register, request=job) for register in job.registers),
+                    )
+                assert code is SurveyStatus.SUCCESS and [value.value for value in values] == [23.5, 53.6]
                 try:
                     await sender.send(RawFixture())
                 except ExchangeError as error:
@@ -194,6 +243,7 @@ async def scenario(root, binary, terminal):
                 break
             await asyncio.sleep(0.05)
         assert not modbus_line.is_alive()
+        assert await resolve(job) is None
         assert await driver.read(modbus_line, 9, [registers]) == ([], SurveyStatus.MODEM_NOT_ONLINE)
         assert not any(expected.values())
     finally:
@@ -208,4 +258,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         asyncio.run(scenario(Path(folder), args.relay.resolve(), args.terminal_root.resolve()))
-    print("METEOR terminal: RTU registers, RS-232 send/recv, route policies and distinct gateway status passed")
+    print("METEOR terminal: decoded polling task, RTU registers, RS-232, route policies and offline checks passed")

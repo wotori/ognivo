@@ -1,4 +1,4 @@
-"""Стендовый транспорт для send/recv METEOR terminal через HTTPS relay."""
+"""Транспорт для send/recv METEOR terminal через HTTPS relay."""
 import asyncio
 import base64
 import json
@@ -43,16 +43,35 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _request(base_url, path, token, context, data=None):
+def validate_origin(base_url, context):
     parts = urllib.parse.urlsplit(base_url)
-    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.port == 0
             or parts.path not in {"", "/"} or parts.query or parts.fragment
             or not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED):
         raise ValueError("relay requires an HTTPS origin and verified TLS")
+
+
+DEFAULT_CUSTOM_ID = "00000000000000000"
+
+
+def registered_route(device_imei, custom_id):
+    line = DEFAULT_CUSTOM_ID if custom_id is None else custom_id
+    for value, maximum in ((device_imei, 32), (line, 64)):
+        if (not isinstance(value, str) or value in {".", ".."}
+                or not re.fullmatch(rf"[A-Za-z0-9_.-]{{1,{maximum}}}", value)):
+            raise ValueError("invalid registered METEOR route")
+    return device_imei, line
+
+
+def _request(base_url, path, token, context, data=None, *, expected_line=None):
+    validate_origin(base_url, context)
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
-        data = json.dumps({"data_b64": base64.b64encode(data).decode("ascii")}).encode()
+        body = {"data_b64": base64.b64encode(data).decode("ascii")}
+        if expected_line is not None:
+            body["expected_line"] = expected_line
+        data = json.dumps(body).encode()
     request = urllib.request.Request(base_url.rstrip("/") + path, data=data, headers=headers)
     opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=context))
     try:
@@ -82,14 +101,11 @@ def _request(base_url, path, token, context, data=None):
 
 
 class RelayConnection:
-    """Подключение с контрактом IConnection для локального прогона terminal."""
+    """Подключение с контрактом IConnection для одного задания terminal."""
 
-    def __init__(self, base_url, device_imei, custom_id, token, ssl_context, *, is_server_mode=False):
-        line = "00000000000000000" if custom_id is None else custom_id
-        for value, maximum in ((device_imei, 32), (line, 64)):
-            if not isinstance(value, str) or value in {".", ".."} or not re.fullmatch(rf"[A-Za-z0-9_.-]{{1,{maximum}}}", value):
-                raise ValueError("invalid registered METEOR route")
-        self.imei, self.custom_id = device_imei, line
+    def __init__(self, base_url, device_imei, custom_id, token, ssl_context, *,
+                 is_server_mode=False, expected_line=None):
+        self.imei, self.custom_id = registered_route(device_imei, custom_id)
         self.key = f"{self.imei}-{self.custom_id}"
         self.signal_strength = None
         self.modem_status_fields = {}
@@ -99,6 +115,7 @@ class RelayConnection:
         self._base_url = base_url
         self._token = token
         self._context = ssl_context
+        self._expected_line = dict(expected_line) if expected_line is not None else None
         self._pending = None
         self._data = b""
         self._closed = False
@@ -112,10 +129,16 @@ class RelayConnection:
         return connection
 
     async def status(self):
-        self.gateway = await asyncio.to_thread(
+        line = await asyncio.to_thread(
             _request, self._base_url, self._path + self._query, self._token, self._context,
         )
-        return self.gateway
+        if self._expected_line is not None and any(
+            key not in line or line[key] != value for key, value in self._expected_line.items()
+        ):
+            await self.close()
+            raise ExchangeError("meteor_line_changed")
+        self.gateway = line
+        return line
 
     def is_alive(self):
         return not self._closed and self.gateway is not None and self.gateway.get("gateway_link") == "online"
@@ -130,7 +153,7 @@ class RelayConnection:
         self.last_outcome = None
         self._pending = asyncio.create_task(asyncio.to_thread(
             _request, self._base_url, self._path + "/exchange" + self._query,
-            self._token, self._context, bytes(data),
+            self._token, self._context, bytes(data), expected_line=self._expected_line,
         ))
 
     async def recv(self, buffsize):

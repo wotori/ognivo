@@ -106,6 +106,21 @@ struct Mode {
     is_server_mode: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedLine {
+    gateway_id: Uuid,
+    port: Port,
+    unit_id: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Exchange {
+    data_b64: String,
+    expected_line: Option<ExpectedLine>,
+}
+
 fn authorize<'a>(
     fleet: &'a Fleet,
     headers: &HeaderMap,
@@ -154,9 +169,15 @@ async fn exchange(
     Path(route): Path<(String, String)>,
     Query(mode): Query<Mode>,
     headers: HeaderMap,
-    Json(input): Json<meter::Exchange>,
+    Json(input): Json<Exchange>,
 ) -> Reply {
     let line = authorize(&f, &headers, route, mode)?;
+    if input.expected_line.is_some_and(|expected| {
+        (expected.gateway_id, expected.port, expected.unit_id)
+            != (line.device, line.port, line.unit)
+    }) {
+        return Err(Denied(412, "meteor_line_changed"));
+    }
     let wire = meter::decode(&input.data_b64)?;
     let request = match (line.port, line.unit) {
         (Port::Rs485, Some(unit)) => {

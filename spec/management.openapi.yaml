@@ -963,19 +963,24 @@ paths:
     post:
       tags: [Fleet]
       operationId: exchangeMeteorLine
-      description: Прозрачный обмен RS232 требует gateway.meteor.serial.exchange. RS485 принимает кадр Modbus RTU с CRC для чтения зарегистрированного Unit ID и требует gateway.meteor.modbus.read.
+      description: Прозрачный обмен RS232 требует gateway.meteor.serial.exchange. RS485 принимает кадр Modbus RTU с CRC для чтения зарегистрированного Unit ID и требует gateway.meteor.modbus.read. Если указан expected_line, relay сверяет его с текущей привязкой перед обращением к UART.
       security: *fleetAccess
       requestBody:
         required: true
         content:
           application/json:
-            schema: *exchangeData
+            schema: { $ref: '#/components/schemas/MeteorExchangeRequest' }
       responses:
         '200':
           description: Ответ прибора или неподтверждённый исход последовательного обмена.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/MeteorExchangeResult' }
+        '412':
+          description: Шлюз, порт или Unit ID линии изменились. Запрос прибору не отправлен.
+          content:
+            application/problem+json:
+              schema: { type: object, properties: { code: { const: meteor_line_changed } } }
         default: { $ref: '#/components/responses/Error' }
   /api/v1/devices/{deviceId}/ports/{port}/stream:
     servers: *fleet
@@ -1115,6 +1120,20 @@ components:
         port: { enum: [rs232, rs485] }
         port_state: { enum: [idle, leased, disabled, exchanging, fault, null] }
         unit_id: { type: [integer, 'null'], minimum: 1, maximum: 247 }
+    MeteorExchangeRequest:
+      type: object
+      additionalProperties: false
+      required: [data_b64]
+      properties:
+        data_b64: { type: string, contentEncoding: base64, minLength: 4, maxLength: 344 }
+        expected_line:
+          type: object
+          additionalProperties: false
+          required: [gateway_id, port, unit_id]
+          properties:
+            gateway_id: { type: string, format: uuid }
+            port: { enum: [rs232, rs485] }
+            unit_id: { type: [integer, 'null'], minimum: 1, maximum: 247 }
     MeteorExchangeResult:
       type: object
       required: [outcome, data_b64]

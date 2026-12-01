@@ -815,7 +815,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Прозрачный обмен RS232 требует gateway.meteor.serial.exchange. RS485 принимает кадр Modbus RTU с CRC для чтения зарегистрированного Unit ID и требует gateway.meteor.modbus.read. */
+        /** @description Прозрачный обмен RS232 требует gateway.meteor.serial.exchange. RS485 принимает кадр Modbus RTU с CRC для чтения зарегистрированного Unit ID и требует gateway.meteor.modbus.read. Если указан expected_line, relay сверяет его с текущей привязкой перед обращением к UART. */
         post: operations["exchangeMeteorLine"];
         delete?: never;
         options?: never;
@@ -862,6 +862,16 @@ export interface components {
             /** @enum {unknown} */
             port_state: "idle" | "leased" | "disabled" | "exchanging" | "fault" | null;
             unit_id: number | null;
+        };
+        MeteorExchangeRequest: {
+            data_b64: string;
+            expected_line?: {
+                /** Format: uuid */
+                gateway_id: string;
+                /** @enum {unknown} */
+                port: "rs232" | "rs485";
+                unit_id: number | null;
+            };
         };
         MeteorExchangeResult: {
             /** @constant */
@@ -2689,9 +2699,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": {
-                    data_b64: string;
-                };
+                "application/json": components["schemas"]["MeteorExchangeRequest"];
             };
         };
         responses: {
@@ -2702,6 +2710,18 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MeteorExchangeResult"];
+                };
+            };
+            /** @description Шлюз, порт или Unit ID линии изменились. Запрос прибору не отправлен. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": {
+                        /** @constant */
+                        code?: "meteor_line_changed";
+                    };
                 };
             };
             default: components["responses"]["Error"];
