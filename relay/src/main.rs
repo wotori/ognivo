@@ -1,5 +1,7 @@
+mod console;
 mod fleet;
 mod meter;
+mod web_session;
 use futures_util::{SinkExt, StreamExt};
 use gateway_protocol::wss::{self, MAX_MESSAGE_BYTES as MAX, SUBPROTOCOL};
 use serde::Deserialize;

@@ -145,3 +145,27 @@ bash tools/build-esp-idf.sh --react-ui
 
 
 Для 0.1.13 собраны оба базовых и оба React-образа. Приложения с React занимают 1 674 992 байта в сборке ESP-IDF и 1 798 256 байт в Cargo-сборке. Содержимое трёх веб-ресурсов сверено с обоими образами. Проверены SHA-256, версия, разметка Flash и начальные данные OTA. Chromium проверил работу при блокировке внешних запросов. Время первого открытия и запас внутренней RAM предстоит измерить на плате.
+
+
+## Локальный запуск Fleet Console
+
+Соберите панель на хосте через `npm --prefix web ci` и `npm --prefix web run build:fleet`. В конфигурации тестового relay задайте блок `console`. Адрес `origin` должен совпадать с HTTPS-адресом панели, поля `issuer`, `audience` и `issuer_public_pem` продолжают определять проверку Fleet access token.
+
+```json
+{
+  "console": {
+    "origin": "https://fleet.example.invalid",
+    "client_id": "ognivo-console",
+    "client_secret_file": "/run/secrets/ognivo-console-client",
+    "issuer_ca_file": "/etc/ognivo/idp-ca.pem",
+    "scopes": ["gateway.read", "gateway.configure", "gateway.update", "gateway.diagnose"],
+    "assets": "/srv/ognivo/web/dist-fleet"
+  }
+}
+```
+
+В IdP зарегистрируйте HTTPS callback `/console/auth/callback` на адресе панели. Провайдер должен объявлять Authorization Code, PKCE S256 и поддерживать `client_secret_basic`. Access token содержит `sub`, `organization` и строку `scope` для аудитории Fleet. Сервер принимает токен после проверки подписи, issuer и audience. Поле `issuer_ca_file` нужно для частного удостоверяющего центра. Для публичного IdP оно может отсутствовать.
+
+Панель открывается по `/console/`. Пока IdP недоступен, устройства и API-клиенты с явным JWT продолжают работать. Веб-сеанс хранится в памяти relay до 15 минут и завершается при перезапуске процесса. После смены ключей подписи IdP обновите файл доверенного ключа Fleet и перезапустите relay, чтобы он получил актуальный JWKS. Первый запуск делается на тестовом контуре. [Архитектура управления](web-management.md)
+
+Для сквозного теста с локальным HTTPS IdP соберите Fleet UI, затем выполните `python tests/fleet_console_e2e.py target/debug/ognivo-relay`. Тест выпускает собственные одноразовые сертификаты и подписывает тестовые токены.

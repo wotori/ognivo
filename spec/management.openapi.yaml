@@ -267,6 +267,31 @@ paths:
                 maxItems: 200
                 items: { $ref: '#/components/schemas/DiagnosticEvent' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/console/session:
+    get:
+      tags: [Fleet]
+      operationId: getFleetConsoleSession
+      summary: Получить данные браузерного сеанса оператора Fleet
+      security:
+        - fleetBrowserSession: []
+      responses:
+        '200':
+          description: Данные оператора и CSRF-токен.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConsoleSession' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/console/logout:
+    post:
+      tags: [Fleet]
+      operationId: closeFleetConsoleSession
+      security:
+        - fleetBrowserSession: []
+          csrf: []
+      responses:
+        '204':
+          description: Сеанс завершён, cookie отозвана.
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/devices:
     servers: &fleet
       - url: https://fleet.example.invalid
@@ -506,6 +531,7 @@ paths:
 components:
   securitySchemes:
     localSession: { type: apiKey, in: cookie, name: gateway_session }
+    fleetBrowserSession: { type: apiKey, in: cookie, name: __Host-ognivo_fleet_session }
     csrf: { type: apiKey, in: header, name: X-CSRF-Token }
     fleetOidc:
       type: openIdConnect
@@ -586,6 +612,16 @@ components:
         csrf_token: { type: string }
         expires_at: { type: string, format: date-time }
         password_change_required: { type: boolean }
+    ConsoleSession:
+      type: object
+      required: [display_name, organization, scopes, csrf_token]
+      properties:
+        display_name: { type: string }
+        organization: { type: string }
+        scopes:
+          type: array
+          items: { type: string }
+        csrf_token: { type: string }
     DeviceStatus:
       type: object
       required: [device_id, serial, fw_version, hw_revision, link, observed_at, time_quality, ports]

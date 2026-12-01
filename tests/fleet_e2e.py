@@ -245,6 +245,13 @@ async def exercise(tmp):
             update_body={"release_id":release_id,"expires_at":body["expires_at"]}
             assert http("POST","/"+device+"/updates",update_body,extra=up)[0]==403
             assert http("POST","/"+device+"/updates",update_body,jwt(issuer,"bench","gateway.update"),up)[0]==202
+            update_token = jwt(issuer, "bench", "gateway.update")
+            assert http("POST", f"/{device}/updates", update_body, update_token, up)[1]["job_id"] == update
+            conflict, problem = http(
+                "POST", f"/{device}/updates", update_body, update_token,
+                {"Idempotency-Key": str(uuid.uuid4())},
+            )
+            assert conflict == 409 and problem["code"] == "update_in_progress"
             await ws.send(json.dumps(env("heartbeat",{"status":reported})|{"session_id":sid}))
             assert json.loads(await ws.recv())["type"]=="status"
             job=json.loads(await ws.recv());assert job["type"]=="ota.start" and job["id"]==update

@@ -16,3 +16,4 @@ export type DiagnosticEvent = Schemas["DiagnosticEvent"];
 export type FirmwareManifest = Schemas["FirmwareManifest"];
 export type Job = Schemas["Job"];
 export type LocalSession = Schemas["Session"];
+export type ConsoleSession = Schemas["ConsoleSession"];

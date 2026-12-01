@@ -21,3 +21,6 @@ jsonwebtoken = "9.3"
 rusqlite = { version = "0.37", features=["bundled"] }
 time = { version = "0.3", features = ["parsing","formatting"] }
 base64 = "0.22"
+openidconnect = { version = "=4.1.0", default-features = false, features = ["reqwest", "rustls-tls"] }
+ring = "0.17"
+subtle = "2.6"

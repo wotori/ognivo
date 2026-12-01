@@ -86,6 +86,7 @@ pub struct Options {
     audience: String,
     issuer_public_pem: String,
     release_public_pem: Option<String>,
+    console: Option<crate::console::Options>,
     #[serde(default)]
     releases: HashMap<String, ArtifactPath>,
 }
@@ -162,6 +163,25 @@ impl Fleet {
         }
         Ok(c)
     }
+    pub(crate) fn browser_operator(
+        &self,
+        bearer: &axum::http::HeaderValue,
+    ) -> Option<crate::web_session::FleetOperator> {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, bearer.clone());
+        let claims = self.claims(&headers, "gateway.read").ok()?;
+        Some(crate::web_session::FleetOperator {
+            subject: claims.sub,
+            organization: claims.organization,
+            scopes: claims
+                .scope
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            expires_at: claims.exp,
+        })
+    }
+
     pub(crate) fn authorize(&self, h: &HeaderMap, id: Uuid, scope: &str) -> Result<Claims, Denied> {
         let c = self.claims(h, scope)?;
         if self
@@ -546,7 +566,8 @@ fn enqueue(
         )
             .into_response());
     }
-    if !gateway_protocol::deadline::is_live(ttl, now()) {
+    let received_at = now();
+    if !gateway_protocol::deadline::is_live(ttl, received_at) {
         return Err(Denied(422, "invalid_deadline"));
     }
     let mut cmd = body.clone();
@@ -555,6 +576,16 @@ fn enqueue(
             .artifacts
             .get(body["release_id"].as_str().unwrap_or(""))
             .ok_or(Denied(422, "unknown_release"))?;
+        let unresolved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE device=?1 AND wire='ota.start'
+             AND (state IN ('applying','awaiting_image','receiving','staged','rebooting','unknown_outcome')
+                  OR (state='queued' AND expires>?2)))",
+            params![id.to_string(), received_at],
+            |row| row.get(0),
+        )?;
+        if unresolved {
+            return Err(Denied(409, "update_in_progress"));
+        }
         cmd["manifest_jws"] = json!(artifact.manifest);
         cmd["https_port"] = json!(f.https_port);
         cmd["download_token"] = json!(Uuid::new_v4());
@@ -834,7 +865,7 @@ pub async fn start(
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
     validation.set_audience(&[opts.audience]);
-    validation.set_issuer(&[opts.issuer]);
+    validation.set_issuer(std::slice::from_ref(&opts.issuer));
     validation.validate_nbf = true;
     validation.leeway = 5;
     let listener = std::net::TcpListener::bind(opts.listen)?;
@@ -880,26 +911,40 @@ pub async fn start(
         validation,
         key: DecodingKey::from_rsa_pem(&fs::read(opts.issuer_public_pem)?)?,
     });
-    let routes = Router::new()
+    let fleet_api = Router::new()
         .route("/api/v1/devices", get(list))
-        .route(
-            "/api/v1/devices/{id}/ports/{port}/stream",
-            get(crate::meter::stream),
-        )
-        .route("/api/v1/devices/{id}/updates", post(schedule))
-        .route("/api/v1/devices/{id}/releases", get(list_releases))
-        .route("/device/v1/releases/{release}/image", get(download))
-        .route(
-            "/api/v1/devices/{id}/ports/{port}/exchange",
-            post(crate::meter::exchange),
-        )
         .route("/api/v1/devices/{id}", get(device))
         .route("/api/v1/devices/{id}/config", get(config).put(put_config))
         .route("/api/v1/devices/{id}/commands", post(command))
+        .route("/api/v1/devices/{id}/updates", post(schedule))
+        .route("/api/v1/devices/{id}/releases", get(list_releases))
         .route("/api/v1/devices/{id}/jobs", get(list_jobs))
         .route("/api/v1/devices/{id}/jobs/{job}", get(lookup))
         .layer(DefaultBodyLimit::max(16384))
         .with_state(f.clone());
+    let fleet_api = match opts.console {
+        Some(options) => match crate::console::Console::start(f.clone(), opts.issuer, options) {
+            Ok(console) => console.mount(fleet_api),
+            Err(error) => {
+                eprintln!("Fleet console unavailable: {error}");
+                fleet_api
+            }
+        },
+        None => fleet_api,
+    };
+    let device_api = Router::new()
+        .route(
+            "/api/v1/devices/{id}/ports/{port}/stream",
+            get(crate::meter::stream),
+        )
+        .route(
+            "/api/v1/devices/{id}/ports/{port}/exchange",
+            post(crate::meter::exchange),
+        )
+        .route("/device/v1/releases/{release}/image", get(download))
+        .layer(DefaultBodyLimit::max(16384))
+        .with_state(f.clone());
+    let routes = fleet_api.merge(device_api);
     let tls = RustlsConfig::from_pem_file(cert, key).await?;
 
     eprintln!("fleet {}", listener.local_addr()?);

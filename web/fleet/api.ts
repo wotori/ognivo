@@ -1,39 +1,12 @@
-import type { ConfigSnapshot, ConfigTrial, DeviceStatus, DiagnosticEvent, GatewayConfig, Job } from "../shared/management";
+import type {
+  ConfigTrial, ConsoleSession, DeviceStatus, FirmwareManifest, FleetConfigSnapshot, GatewayConfig, Job,
+} from "../shared/management";
 
-export type Session = {
-  display_name: string;
-  organization: string;
-  scopes: string[];
-  csrf_token: string;
-};
-
-export type FleetDevice = DeviceStatus & {
-  device_id: string;
-  hw_revision: string;
-  observed_at: string | null;
-};
-
-export type FleetConfig = {
-  desired_revision: number;
-  desired_config: GatewayConfig;
-  reported: ConfigSnapshot | null;
-  etag: string | null;
-};
-
-export type FleetJob = Job & {
-  updated_at?: string | null;
-  config_revision?: number;
-  events?: DiagnosticEvent[];
-};
-
-export type Release = {
-  release_id: string;
-  version: string;
-  model: string;
-  hw_revisions: string[];
-  channel: "development" | "pilot" | "stable";
-  image_size: number;
-};
+export type Session = ConsoleSession;
+export type FleetDevice = DeviceStatus;
+export type FleetConfig = FleetConfigSnapshot & { etag: string | null };
+export type FleetJob = Job;
+export type Release = FirmwareManifest;
 
 type Page<T> = { items: T[]; next_cursor: string | null };
 type Retry = { signature: string; key: string; body: string };
@@ -52,6 +25,7 @@ const errorMessages: Record<string, string> = {
   forbidden: "Для этой операции не хватает прав.",
   invalid_config: "Проверьте настройки и режимы портов. Сервер отклонил конфигурацию.",
   invalid_window: "Укажите действующее окно обновления.",
+  update_in_progress: "У шлюза уже есть незавершённое обновление.",
   busy: "Устройство уже выполняет работу. Повторите позже.",
 };
 

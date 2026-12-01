@@ -251,6 +251,39 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/console/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Получить данные браузерного сеанса оператора Fleet */
+        get: operations["getFleetConsoleSession"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/console/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["closeFleetConsoleSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/devices": {
         parameters: {
             query?: never;
@@ -464,6 +497,12 @@ export interface components {
             /** Format: date-time */
             expires_at: string;
             password_change_required: boolean;
+        };
+        ConsoleSession: {
+            display_name: string;
+            organization: string;
+            scopes: string[];
+            csrf_token: string;
         };
         DeviceStatus: {
             /** Format: uuid */
@@ -1072,6 +1111,46 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["DiagnosticEvent"][];
                 };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getFleetConsoleSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Данные оператора и CSRF-токен. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConsoleSession"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    closeFleetConsoleSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Сеанс завершён, cookie отозвана. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             default: components["responses"]["Error"];
         };
