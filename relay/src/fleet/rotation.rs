@@ -2,7 +2,7 @@
 //! to a second, independently authenticated WSS connection.
 use super::{
     enrollment::{check_bundle, csr, digest, expires_text, Issued},
-    now, ownership, private_json, utc, Denied, Reply, Shared,
+    hex, now, ownership, private_json, utc, Denied, Reply, Shared,
 };
 use crate::{
     registry::{self, Fingerprint},
@@ -211,15 +211,6 @@ impl Rotation {
     fn short(&self, state: &str) -> Value {
         json!({"rotation_id": self.id, "state": state, "expires_at": expires_text(self.expires)})
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut result, "{byte:02x}");
-    }
-    result
 }
 
 fn record(db: &Connection, device: Uuid, org: &str, id: Uuid) -> Result<Rotation, Denied> {

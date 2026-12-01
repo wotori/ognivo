@@ -933,6 +933,8 @@ export interface components {
         };
         CreateFirmwareRollout: {
             release_id: string;
+            /** @description SHA-256 релиза, который оператор выбрал в каталоге. При расхождении Fleet отклоняет создание кампании с HTTP 409. */
+            expected_sha256?: string;
             /**
              * Format: date-time
              * @description Общий дедлайн доставки первой волны.
@@ -1237,6 +1239,8 @@ export interface components {
         } & (unknown & unknown);
         UpdateRequest: {
             release_id: string;
+            /** @description SHA-256 релиза, который оператор выбрал в проверенном каталоге. При расхождении Fleet отклоняет новую работу с HTTP 409. */
+            expected_sha256?: string;
             /** Format: date-time */
             not_before?: string;
             /** Format: date-time */

@@ -29,7 +29,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tokio_rustls::rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use uuid::Uuid;
 
 mod enrollment;
@@ -42,7 +41,17 @@ mod rotation;
 struct Artifact {
     manifest: String,
     image: axum::body::Bytes,
+    sha256: String,
     metadata: Option<ReleaseMetadata>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut result, "{byte:02x}");
+    }
+    result
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -58,7 +67,13 @@ struct ReleaseMetadata {
 }
 
 impl ReleaseMetadata {
-    fn verified(id: &str, jws: &str, image: &[u8], key: &DecodingKey) -> Option<Self> {
+    fn verified(
+        id: &str,
+        jws: &str,
+        size: usize,
+        digest: &[u8],
+        key: &DecodingKey,
+    ) -> Option<Self> {
         let signed = manifest::verify(jws, Some(id), |message, signature| {
             jsonwebtoken::crypto::verify(
                 &URL_SAFE_NO_PAD.encode(signature),
@@ -68,9 +83,7 @@ impl ReleaseMetadata {
             )
             .unwrap_or(false)
         })?;
-        // Reuse the SHA-256 implementation already linked for the relay TLS stack.
-        let sha256 = TLS13_AES_128_GCM_SHA256.tls13()?.common.hash_provider;
-        if signed.size as usize != image.len() || sha256.hash(image).as_ref() != signed.sha {
+        if signed.size as usize != size || digest != signed.sha {
             return None;
         }
 
@@ -82,6 +95,20 @@ impl ReleaseMetadata {
         let (claims, _) = claims_and_signature.split_once('.')?;
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()
     }
+}
+
+fn require_release_digest(artifact: &Artifact, expected: &str) -> Result<(), Denied> {
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Denied(422, "invalid_release_digest"));
+    }
+    let release = artifact
+        .metadata
+        .as_ref()
+        .ok_or(Denied(422, "unverified_release"))?;
+    if !expected.eq_ignore_ascii_case(&release.sha256) {
+        return Err(Denied(409, "release_digest_mismatch"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -782,13 +809,23 @@ fn enqueue(
         return Err(Denied(422, "invalid_deadline"));
     }
     let mut cmd = body.clone();
+    let mut artifact_sha256 = None;
     if wire == "ota.start" {
         let artifact = f
             .artifacts
             .get(body["release_id"].as_str().unwrap_or(""))
             .ok_or(Denied(422, "unknown_release"))?;
+        if let Some(expected) = body.get("expected_sha256") {
+            require_release_digest(
+                artifact,
+                expected
+                    .as_str()
+                    .ok_or(Denied(422, "invalid_release_digest"))?,
+            )?;
+        }
         ensure_update_available(&tx, id, received_at)?;
         cmd = ota_request(&body, artifact);
+        artifact_sha256 = Some(artifact.sha256.as_str());
     }
     if let Some(tag) = base {
         let rev: u32 = tx.query_row(
@@ -808,8 +845,8 @@ fn enqueue(
         )?;
         cmd["desired_revision"] = json!(next);
     }
-    tx.execute("INSERT INTO jobs(device,id,wire,kind,actor,original,request,state,expires) VALUES(?,?,?,?,?,?,?,'queued',?)",
-        params![id.to_string(),key,wire,kind,actor,original,cmd.to_string(),ttl])?;
+    tx.execute("INSERT INTO jobs(device,id,wire,kind,actor,original,request,state,expires,artifact_sha256) VALUES(?,?,?,?,?,?,?,'queued',?,?)",
+        params![id.to_string(),key,wire,kind,actor,original,cmd.to_string(),ttl,artifact_sha256])?;
     tx.commit()?;
     Ok((
         StatusCode::ACCEPTED,
@@ -896,7 +933,7 @@ async fn download(
         .and_then(|s| s.strip_prefix("Bearer "))
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or(Denied(401, "release_token_required"))?;
-    let (stopped, expires, device, generation) = {
+    let (stopped, expires, pinned_manifest, pinned_digest, device, generation) = {
         let owners = f.sessions.lock().unwrap();
         let (device, session, grant) = owners
             .iter()
@@ -912,14 +949,17 @@ async fn download(
         if !ownership::current(&db, *device, session.generation)? {
             return Err(Denied(403, "release_denied"));
         }
-        let expires: i64 = db.query_row(
-            "SELECT expires FROM jobs WHERE device=? AND id=? AND wire='ota.start'
+        let (expires, pinned_manifest, pinned_digest): (i64, Option<String>, Option<String>) = db.query_row(
+            "SELECT expires,json_extract(request,'$.manifest_jws'),artifact_sha256 FROM jobs
+             WHERE device=? AND id=? AND wire='ota.start'
              AND expires>? AND state IN ('applying','awaiting_image','receiving','unknown_outcome')",
-            params![device.to_string(), grant.job, now()], |r| r.get(0),
+            params![device.to_string(), grant.job, now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?.ok_or(Denied(403, "release_denied"))?;
         (
             session.stop.subscribe(),
             expires,
+            pinned_manifest,
+            pinned_digest,
             *device,
             session.generation,
         )
@@ -928,6 +968,15 @@ async fn download(
         .artifacts
         .get(&release)
         .ok_or(Denied(404, "unknown_release"))?;
+    if pinned_manifest.as_deref() != Some(art.manifest.as_str()) {
+        return Err(Denied(409, "release_artifact_changed"));
+    }
+    // Older jobs may only have the signed manifest. Use its digest when available.
+    let digest = pinned_digest
+        .or_else(|| ReleaseMetadata::claims(&art.manifest).map(|release| release.sha256));
+    if digest.is_some_and(|sha256| !sha256.eq_ignore_ascii_case(&art.sha256)) {
+        return Err(Denied(409, "release_artifact_changed"));
+    }
     Ok((
         [
             ("content-type", "application/octet-stream".to_owned()),
@@ -1189,7 +1238,7 @@ pub async fn start(
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
        CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,status TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,desired TEXT,report TEXT);
        CREATE TABLE IF NOT EXISTS measurements(device TEXT,record TEXT,payload TEXT NOT NULL,PRIMARY KEY(device,record));
-       CREATE TABLE IF NOT EXISTS jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,result TEXT,durable_dispatch INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(device,id));
+       CREATE TABLE IF NOT EXISTS jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,result TEXT,durable_dispatch INTEGER NOT NULL DEFAULT 0,artifact_sha256 TEXT,PRIMARY KEY(device,id));
        CREATE INDEX IF NOT EXISTS job_history_device ON jobs(device);")?;
     ownership::setup(&mut db, &node)?;
     rollout::init(&db)?;
@@ -1200,16 +1249,24 @@ pub async fn start(
         rotation::init(&db)?;
     }
     let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let has_durable_dispatch: bool = migration.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='durable_dispatch')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_durable_dispatch {
-        migration.execute(
+    for (column, alter) in [
+        (
+            "durable_dispatch",
             "ALTER TABLE jobs ADD COLUMN durable_dispatch INTEGER NOT NULL DEFAULT 0",
-            [],
+        ),
+        (
+            "artifact_sha256",
+            "ALTER TABLE jobs ADD COLUMN artifact_sha256 TEXT",
+        ),
+    ] {
+        let present: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name=?)",
+            [column],
+            |row| row.get(0),
         )?;
+        if !present {
+            migration.execute(alter, [])?;
+        }
     }
     migration.commit()?;
     let mut devices = HashMap::new();
@@ -1250,9 +1307,10 @@ pub async fn start(
         {
             return Err("invalid release".into());
         }
-        let metadata = release_key
-            .as_ref()
-            .and_then(|key| ReleaseMetadata::verified(&id, jws.trim(), &image, key));
+        let digest = ring::digest::digest(&ring::digest::SHA256, &image);
+        let metadata = release_key.as_ref().and_then(|key| {
+            ReleaseMetadata::verified(&id, jws.trim(), image.len(), digest.as_ref(), key)
+        });
         if release_key.is_some() && metadata.is_none() {
             eprintln!("release {id} excluded from catalogue: invalid signed manifest or image");
         }
@@ -1261,6 +1319,7 @@ pub async fn start(
             Artifact {
                 image: image.into(),
                 manifest: jws.trim().into(),
+                sha256: hex(digest.as_ref()),
                 metadata,
             },
         );

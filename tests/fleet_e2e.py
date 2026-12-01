@@ -258,10 +258,22 @@ async def exercise(tmp):
             assert http("GET", release_path, token=update_token) == (200, {"items": []})
             update=str(uuid.uuid4());up={"Idempotency-Key":update}
             update_body={"release_id":release_id,"expires_at":body["expires_at"]}
+            guarded_update = update_body | {"expected_sha256": metadata["sha256"].upper()}
+            for changes, expected in [
+                ({"expected_sha256": "0" * 64}, (409, "release_digest_mismatch")),
+                ({"expected_sha256": "short"}, (422, "invalid_release_digest")),
+                ({"release_id": "bad-digest"}, (422, "unverified_release")),
+            ]:
+                rejected = str(uuid.uuid4())
+                status, problem = http("POST", f"/{device}/updates", guarded_update | changes,
+                                       update_token, {"Idempotency-Key": rejected})
+                assert (status, problem["code"]) == expected
+                assert http("GET", f"/{device}/jobs/{rejected}")[0] == 404
             assert http("POST","/"+device+"/updates",update_body,extra=up)[0]==403
-            assert http("POST","/"+device+"/updates",update_body,jwt(issuer,"bench","gateway.update"),up)[0]==202
+            assert http("POST","/"+device+"/updates",guarded_update,jwt(issuer,"bench","gateway.update"),up)[0]==202
             update_token = jwt(issuer, "bench", "gateway.update")
-            assert http("POST", f"/{device}/updates", update_body, update_token, up)[1]["job_id"] == update
+            assert http("POST", f"/{device}/updates", guarded_update, update_token, up)[1]["job_id"] == update
+            assert http("POST", f"/{device}/updates", update_body, update_token, up)[1]["code"] == "idempotency_conflict"
             conflict, problem = http(
                 "POST", f"/{device}/updates", update_body, update_token,
                 {"Idempotency-Key": str(uuid.uuid4())},
@@ -270,6 +282,7 @@ async def exercise(tmp):
             await ws.send(json.dumps(env("heartbeat",{"status":reported})|{"session_id":sid}))
             assert json.loads(await ws.recv())["type"]=="status"
             job=json.loads(await ws.recv());assert job["type"]=="ota.start" and job["id"]==update
+            assert "expected_sha256" not in job["body"]
             assert fetch_image(str(uuid.uuid4())) == 403
             legacy_download = job["body"]["download_token"]
             assert fetch_image(legacy_download) == 200

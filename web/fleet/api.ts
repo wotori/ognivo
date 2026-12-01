@@ -33,11 +33,13 @@ const errorMessages: Record<string, string> = {
   config_too_large: "Конфигурация превышает лимит 8 КиБ в компактном JSON.",
   invalid_window: "Укажите действующее окно обновления.",
   update_in_progress: "У шлюза уже есть незавершённое обновление.",
+  release_digest_mismatch: "Релиз изменился после загрузки каталога. Выберите релиз из обновлённого списка.",
+  invalid_release_digest: "У релиза отсутствует действительный SHA-256. Обновите каталог.",
   rollout_not_ready: "Волна ждёт подтверждённых результатов или уже была запущена. Обновите состояние кампании.",
   rollout_already_closed: "Кампания уже завершена или отменена.",
   rollout_release_changed: "Релиз изменился после создания кампании. Выберите проверенный релиз для новой кампании.",
   incompatible_rollout_device: "Для одного из шлюзов отсутствует отчёт о совместимой аппаратной ревизии.",
-  unverified_release: "Для кампании требуется проверенный подписанный релиз.",
+  unverified_release: "Для обновления требуется проверенный подписанный релиз.",
   invalid_rollout_waves: "Добавьте от двух до восьми непустых волн и до 64 разных шлюзов.",
   enrollment_disabled: "На этом сервере регистрация шлюзов отключена.",
   enrollment_in_progress: "У шлюза уже есть незавершённая заявка. Обновите список.",
@@ -249,10 +251,10 @@ export class FleetApi {
     }, Math.max(1, Math.min(90, trial.remaining_seconds)));
   }
 
-  schedule(id: string, release: string, notBefore?: string) {
+  schedule(id: string, release: Release, notBefore?: string) {
     const delay = notBefore ? Math.max(0, (Date.parse(notBefore) - Date.now()) / 1000) : 0;
     return this.submit(`${id}:update`, `${devicePath(id)}/updates`, {
-      release_id: release, not_before: notBefore,
+      release_id: release.release_id, expected_sha256: release.sha256, not_before: notBefore,
     }, delay + 600);
   }
 
@@ -264,8 +266,10 @@ export class FleetApi {
     return this.read<FirmwareRollout>(rolloutPath(id), signal);
   }
 
-  createRollout(release: string, waves: string[][]) {
-    return this.submit<FirmwareRollout>("rollout:create", "/api/v1/rollouts", { release_id: release, waves }, 600);
+  createRollout(release: Release, waves: string[][]) {
+    return this.submit<FirmwareRollout>("rollout:create", "/api/v1/rollouts", {
+      release_id: release.release_id, expected_sha256: release.sha256, waves,
+    }, 600);
   }
 
   advanceRollout(id: string, wave: number) {

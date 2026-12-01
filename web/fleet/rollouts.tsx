@@ -66,7 +66,12 @@ export function RolloutPanel({ id, api, devices, onExpired }: Props) {
     setProblem("");
     void task().catch((error: unknown) => {
       if (error instanceof FleetError && error.status === 401) onExpired();
-      else setProblem(describeError(error));
+      else {
+        if (error instanceof FleetError && error.code === "release_digest_mismatch") {
+          setReload((value) => value + 1);
+        }
+        setProblem(describeError(error));
+      }
     }).finally(() => setBusy(false));
   }
 
@@ -83,7 +88,7 @@ export function RolloutPanel({ id, api, devices, onExpired }: Props) {
         <button type="button" onClick={() => setCreating(!creating)} aria-expanded={creating}>{creating ? "Скрыть форму" : "Новая кампания"}</button>
         <button type="button" className="secondary" disabled={busy} onClick={() => { setProblem(""); setReload((value) => value + 1); }}>Обновить кампании</button>
       </div>
-      {creating && <CreateRollout api={api} devices={devices} busy={busy} onExpired={onExpired}
+      {creating && <CreateRollout api={api} devices={devices} busy={busy} reload={reload} onExpired={onExpired}
         start={(release, waves) => run(async () => {
           const rollout = await api.createRollout(release, waves);
           window.location.hash = `rollouts/${rollout.rollout_id}`;
@@ -109,12 +114,13 @@ export function RolloutPanel({ id, api, devices, onExpired }: Props) {
   </section>;
 }
 
-function CreateRollout({ api, devices, busy, onExpired, start }: {
+function CreateRollout({ api, devices, busy, reload, onExpired, start }: {
   api: FleetApi;
   devices: FleetDevice[];
   busy: boolean;
+  reload: number;
   onExpired: () => void;
-  start: (release: string, waves: string[][]) => void;
+  start: (release: Release, waves: string[][]) => void;
 }) {
   const [waves, setWaves] = useState<string[][]>([[], []]);
   const [releases, setReleases] = useState<Release[] | null>(null);
@@ -139,11 +145,12 @@ function CreateRollout({ api, devices, busy, onExpired, start }: {
       else setProblem(describeError(error));
     });
     return () => controller.abort();
-  }, [api, pilot, onExpired]);
+  }, [api, pilot, reload, onExpired]);
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!busy && release && waves.every((wave) => wave.length > 0)) start(release, waves);
+    const artifact = releases?.find((item) => item.release_id === release);
+    if (!busy && artifact && waves.every((wave) => wave.length > 0)) start(artifact, waves);
   }
 
   return <form aria-label="Новая кампания OTA" onSubmit={submit}>

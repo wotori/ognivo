@@ -1183,6 +1183,10 @@ components:
       required: [release_id, waves, expires_at]
       properties:
         release_id: { type: string }
+        expected_sha256:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+          description: SHA-256 релиза, который оператор выбрал в каталоге. При расхождении Fleet отклоняет создание кампании с HTTP 409.
         expires_at: { type: string, format: date-time, description: Общий дедлайн доставки первой волны. }
         waves:
           type: array
@@ -1658,6 +1662,10 @@ components:
       required: [release_id, expires_at]
       properties:
         release_id: { type: string, maxLength: 128 }
+        expected_sha256:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+          description: SHA-256 релиза, который оператор выбрал в проверенном каталоге. При расхождении Fleet отклоняет новую работу с HTTP 409.
         not_before: { type: string, format: date-time }
         expires_at: { type: string, format: date-time }
     FirmwareManifest:

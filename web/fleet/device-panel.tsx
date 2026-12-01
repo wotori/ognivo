@@ -151,7 +151,13 @@ export function DevicePanel({ id, api, session, onExpired }: DeviceProps) {
     setProblem("");
     void action().catch((error: unknown) => {
       if (error instanceof FleetError && error.status === 401) onExpired();
-      else setProblem(describeError(error));
+      else {
+        if (error instanceof FleetError && error.code === "release_digest_mismatch") {
+          setCatalog(null);
+          setRefresh((value) => value + 1);
+        }
+        setProblem(describeError(error));
+      }
     }).finally(() => setBusy(false));
   }
 
@@ -207,8 +213,8 @@ export function DevicePanel({ id, api, session, onExpired }: DeviceProps) {
       setProblem("Выберите время в течение ближайших 23 часов.");
       return;
     }
-    if (!window.confirm(`Подготовить обновление до ${release.version}? Шлюз перезагрузится после проверки образа.`)) return;
-    run(async () => note(await api.schedule(id, release.release_id, time?.toISOString()), "firmware"));
+    if (!window.confirm(`Подготовить обновление до ${release.version} (${release.release_id}, SHA-256 ${release.sha256.slice(0, 12)})? Шлюз перезагрузится после проверки образа.`)) return;
+    run(async () => note(await api.schedule(id, release, time?.toISOString()), "firmware"));
   }
 
   if (!core) {
@@ -312,12 +318,12 @@ export function DevicePanel({ id, api, session, onExpired }: DeviceProps) {
           ? <p className="warning" role="alert">{catalogProblem}</p>
           : catalog === null ? <p>Загружаем каталог…</p>
             : !catalog.length ? <p>Совместимых релизов нет.</p>
-              : <form className="update-form" aria-label="Обновление устройства" onSubmit={schedule}>
+              : <form key={refresh} className="update-form" aria-label="Обновление устройства" onSubmit={schedule}>
                   <label>Подписанный релиз
                     <select name="release" required defaultValue="">
                       <option value="" disabled>Выбрать релиз</option>
                       {catalog.map((release) => <option key={release.release_id} value={release.release_id}>
-                        {release.version} · {release.channel} · {Math.ceil(release.image_size / 1024)} КиБ
+                        {release.version} · {release.release_id} · {release.channel} · {Math.ceil(release.image_size / 1024)} КиБ
                       </option>)}
                     </select>
                   </label>

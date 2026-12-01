@@ -1,7 +1,7 @@
 //! Operator-approved firmware waves. Child jobs use the ordinary OTA path.
 use super::{
-    ensure_update_available, header, now, ota_request, parse, private_json, utc, Artifact, Denied,
-    Fleet, Page, ReleaseMetadata, Reply, Shared,
+    ensure_update_available, header, now, ota_request, parse, private_json, require_release_digest,
+    utc, Artifact, Denied, Fleet, Page, ReleaseMetadata, Reply, Shared,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -53,6 +53,18 @@ struct Create {
     release_id: String,
     waves: Vec<Vec<Uuid>>,
     expires_at: String,
+    #[serde(
+        default,
+        deserialize_with = "read_expected_digest",
+        skip_serializing_if = "Option::is_none"
+    )]
+    expected_sha256: Option<String>,
+}
+
+fn read_expected_digest<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -386,15 +398,16 @@ impl Stage<'_> {
             ensure_update_available(tx, device, time)?;
             let job = Uuid::new_v4().to_string();
             tx.execute(
-                "INSERT INTO jobs(device,id,wire,kind,actor,original,request,state,expires)
-                 VALUES(?,?,'ota.start','firmware_update',?,?,?,'queued',?)",
+                "INSERT INTO jobs(device,id,wire,kind,actor,original,request,state,expires,artifact_sha256)
+                 VALUES(?,?,'ota.start','firmware_update',?,?,?,'queued',?,?)",
                 params![
                     device.to_string(),
                     job,
                     claims.sub,
                     original,
                     command,
-                    expires
+                    expires,
+                    self.artifact.sha256,
                 ],
             )?;
             let count = tx.execute(
@@ -443,6 +456,9 @@ async fn create(State(f): State<Shared>, headers: HeaderMap, Json(body): Json<Cr
         return Err(Denied(422, "invalid_rollout_waves"));
     }
     let (artifact, metadata) = compatible_release(&f, &body.release_id)?;
+    if let Some(expected) = body.expected_sha256.as_deref() {
+        require_release_digest(artifact, expected)?;
+    }
     for device in unique {
         compatible_device(&f, &tx, org, *device, metadata)?;
     }

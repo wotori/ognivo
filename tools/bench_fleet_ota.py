@@ -82,7 +82,7 @@ def start(fleet, gateway, password, current, candidate, release, outcome, timeou
     append(evidence, "baseline", **record)
     deadline = monotonic() + timeout
     fleet.submit("POST", "/updates", record["job_id"], {
-        "release_id": release, "expires_at": expiry(timeout),
+        "release_id": release, "expected_sha256": candidate["sha256"], "expires_at": expiry(timeout),
     }, evidence)
     verify(fleet, gateway, password, record, deadline, evidence)
 

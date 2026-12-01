@@ -160,8 +160,11 @@ async def exercise(tmp, binary):
     def expiry():
         return (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
 
-    def create(waves, operation):
-        return http("POST", "/rollouts", {"release_id": release_id, "waves": waves, "expires_at": expires}, operation)
+    def create(waves, operation, expected_digest=digest):
+        body = {"release_id": release_id, "waves": waves, "expires_at": expires}
+        if expected_digest is not None:
+            body["expected_sha256"] = expected_digest
+        return http("POST", "/rollouts", body, operation)
 
     expires = expiry()
     server, url, wss = await start()
@@ -177,8 +180,14 @@ async def exercise(tmp, binary):
             assert create([[pilot.id], [pilot.id]], str(uuid.uuid4()))[1]["code"] == "invalid_rollout_waves"
             await held.observe()
 
+            stale_id = str(uuid.uuid4())
+            status, problem = create([[pilot.id], [held.id]], stale_id, expected_digest="0" * 64)
+            assert (status, problem["code"]) == (409, "release_digest_mismatch")
+            assert http("GET", f"/rollouts/{stale_id}")[0] == 404
+            assert http("GET", f"/devices/{pilot.id}/jobs")[1]["items"] == []
+
             rejected_id = str(uuid.uuid4())
-            assert create([[pilot.id], [held.id]], rejected_id)[0] == 202
+            assert create([[pilot.id], [held.id]], rejected_id, expected_digest=None)[0] == 202
             await pilot.heartbeat()
             rejected = await pilot.receive("ota.start")
             await pilot.report(rejected["id"], applied_version="wrong-version", active_slot="ota_1")

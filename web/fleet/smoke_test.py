@@ -50,6 +50,7 @@ def main():
     state = {
         "scopes": None, "active": 2, "desired": 5, "online": True,
         "config": CONFIG, "candidate": CONFIG, "trial": None, "last_trial": None,
+        "release_digest": "ab" * 32, "changed_before_update": False, "changed_before_rollout": False,
     }
     jobs = []
     writes = []
@@ -110,6 +111,11 @@ def main():
             assert "gateway.update" in state["scopes"]
             submitted = request.post_data_json
             assert submitted["release_id"] == "pilot-013" and submitted["waves"] == [[ID], [SECOND_ID]]
+            assert submitted["expected_sha256"] == state["release_digest"]
+            if not state["changed_before_rollout"]:
+                state.update(release_digest="cd" * 32, changed_before_rollout=True)
+                reply({"code": "release_digest_mismatch"}, 409)
+                return
             assert datetime.fromisoformat(submitted["expires_at"]) > datetime.now(timezone.utc)
             key = request.headers["idempotency-key"]
             UUID(key)
@@ -302,12 +308,18 @@ def main():
         elif path == "/releases":
             assert "gateway.update" in state["scopes"]
             reply({"items": [{
-                "release_id": "pilot-013", "version": "0.1.13", "model": "ognivo",
+                "release_id": "pilot-013", "version": "0.1.13", "model": "ognivo-puls-g1",
                 "hw_revisions": ["s3-eth-m"], "channel": "pilot", "image_size": 123456,
+                "sha256": state["release_digest"], "secure_version": 0,
             }]})
         elif path == "/updates":
             assert "gateway.update" in state["scopes"]
             assert request.post_data_json["release_id"] == "pilot-013"
+            assert request.post_data_json["expected_sha256"] == state["release_digest"]
+            if not state["changed_before_update"]:
+                state.update(release_digest="bc" * 32, changed_before_update=True)
+                reply({"code": "release_digest_mismatch"}, 409)
+                return
             UUID(request.headers["idempotency-key"])
             job = {"job_id": request.headers["idempotency-key"], "kind": "firmware_update", "state": "queued"}
             jobs.insert(0, job)
@@ -477,6 +489,9 @@ def main():
             firmware = page.get_by_role("region", name="Прошивка", exact=True)
             page.get_by_label("Подписанный релиз").select_option("pilot-013")
             page.get_by_role("button", name="Поставить обновление в очередь").click()
+            page.get_by_text("Релиз изменился после загрузки каталога.", exact=False).wait_for()
+            page.get_by_label("Подписанный релиз").select_option("pilot-013")
+            page.get_by_role("button", name="Поставить обновление в очередь").click()
             firmware.get_by_text("Прошивка · В очереди").wait_for()
             jobs[0].update(state="receiving", progress_percent=60)
             firmware.get_by_text("Прошивка · Записывает образ").wait_for()
@@ -503,6 +518,9 @@ def main():
             form = page.get_by_role("form", name="Новая кампания OTA")
             form.get_by_role("group", name="Пилотная волна").get_by_label("Добавить шлюз").select_option(ID)
             form.get_by_role("group", name="Волна 2", exact=True).get_by_label("Добавить шлюз").select_option(SECOND_ID)
+            form.get_by_label("Подписанный релиз").select_option("pilot-013")
+            form.get_by_role("button", name="Запустить пилотную волну").click()
+            page.get_by_text("Релиз изменился после загрузки каталога.", exact=False).wait_for()
             form.get_by_label("Подписанный релиз").select_option("pilot-013")
             form.get_by_role("button", name="Запустить пилотную волну").click()
             page.get_by_text("Выполняется · версия 0.1.13").wait_for()

@@ -195,9 +195,9 @@ async def scenario(root, binary):
     journal = Journal()
     modern = ["durable_jobs", "ota_download_rebind"]
 
-    async def start(name, stack):
+    async def start(name, stack, **overrides):
         path = root / f"{name}.json"
-        path.write_text(json.dumps(settings | {"relay_node": name}))
+        path.write_text(json.dumps(settings | overrides | {"relay_node": name}))
         proc = subprocess.Popen(
             [binary, f"{ip}:0", board / "relay.pem", board / "relay.key", board / "ca.pem", board / "registry.json"],
             env=os.environ | {"OGNIVO_FLEET_CONFIG": str(path), "OGNIVO_VPN_INGRESS": str(int(bool(vpn_ip)))},
@@ -303,6 +303,24 @@ async def scenario(root, binary):
                 backup[0].kill()
                 backup[0].wait(timeout=5)
                 await asyncio.wait_for(new_ws.wait_closed(), 4)
+
+        changed_image = root / "changed-image.bin"
+        changed_image.write_bytes(image.read_bytes()[::-1])
+        changed_manifest = root / "changed.jws"
+        changed_manifest.write_text("host.changed.manifest")
+        for name, catalogue_image, catalogue_manifest in (
+            ("changed-image", changed_image, manifest),
+            ("changed-manifest", image, changed_manifest),
+        ):
+            changed = await start(name, stack, releases={
+                "fixture": {"image": str(catalogue_image), "manifest": str(catalogue_manifest)},
+            })
+            async with connect_device(changed, modern) as (ws, sid):
+                await heartbeat(ws, sid, initial)
+                unsuitable = await receive(ws)
+                assert unsuitable["id"] == ota_id
+                code, problem = image_fetch(changed, unsuitable)
+                assert (code, problem["code"]) == (409, "release_artifact_changed")
 
         async with connect_device(primary, modern) as (ws, sid):
             await heartbeat(ws, sid, initial)
