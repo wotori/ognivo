@@ -328,7 +328,7 @@ fn raw(
     if !active() || settings::settings_port_mode(uart) != 1 {
         return;
     }
-    let mut line = match profile.serial {
+    let line = match profile.serial {
         Some(format) => match serial_io::ProfileLine::open(uart, format) {
             Some(line) => Some(line),
             None => return,
@@ -343,8 +343,7 @@ fn raw(
     }
 
     let default_frame = RawFrame::default();
-    let Some(mut packetizer) = Packetizer::new(profile.frame.as_ref().unwrap_or(&default_frame))
-    else {
+    let Some(packetizer) = Packetizer::new(profile.frame.as_ref().unwrap_or(&default_frame)) else {
         return;
     };
     let source = feed.source();
@@ -353,12 +352,24 @@ fn raw(
         socket.send_all(frame)
     };
     online();
-    let mut incoming = [0; 256];
+    raw_stream(uart, socket, line, packetizer, send, active);
+}
+
+fn raw_stream(
+    uart: i32,
+    socket: &tcp::Socket,
+    mut line: Option<serial_io::ProfileLine>,
+    mut packetizer: Packetizer,
+    mut send: impl FnMut(&[u8]) -> bool,
+    active: impl Fn() -> bool,
+) {
+    const TCP_READ_BYTES: usize = 256;
+    let mut buffer = [0; MAX_RAW_FRAME];
     while active() {
-        match socket.receive(&mut incoming, 0) {
+        match socket.receive(&mut buffer[..TCP_READ_BYTES], 0) {
             -2 => (),
-            n if n > 0 && (n as usize) <= incoming.len() => {
-                let bytes = &incoming[..n as usize];
+            n if n > 0 && (n as usize) <= TCP_READ_BYTES => {
+                let bytes = &buffer[..n as usize];
                 let sent = match &mut line {
                     Some(line) => line.write(bytes),
                     None => serial_io::write_stream(uart, bytes),
@@ -369,14 +380,12 @@ fn raw(
             }
             _ => return,
         }
-        if !packetizer.flush_age(tcp::now(), send) {
-            return;
-        }
-        let Some(count) = serial_io::read(uart, packetizer.writable(), 0) else {
+        // Drain UART in batches independent of the configured network frame size.
+        let Some(count) = serial_io::read(uart, &mut buffer, 0) else {
             return;
         };
         let now = tcp::now();
-        if !packetizer.commit(count, now, send) {
+        if !packetizer.push(&buffer[..count], now, &mut send) {
             return;
         }
         if count == 0 {
@@ -429,9 +438,43 @@ fn raw_monitor(
 
 #[cfg(test)]
 mod tests {
-    use super::{client, mirror::Feed, raw_monitor, Connection, ProfileStates, State, Transport};
-    use alloc::vec;
+    use super::{
+        client, mirror::Feed, raw_monitor, raw_stream, Connection, Packetizer, ProfileStates,
+        RawFrame, State, Transport,
+    };
+    use crate::serial_io::tests::{events, input, Event, Input};
+    use alloc::{vec, vec::Vec};
     use core::cell::{Cell, RefCell};
+
+    #[test]
+    fn small_frames_do_not_throttle_the_uart_read_during_a_tcp_burst() {
+        let incoming: Vec<u8> = (0..=255).collect();
+        let reply: Vec<u8> = (0..=255).rev().collect();
+        let packetizer = Packetizer::new(&RawFrame {
+            max_bytes: 4,
+            ..RawFrame::default()
+        })
+        .unwrap();
+
+        input([Input::Chunk(reply.clone())]);
+        let mut frame_sizes = Vec::new();
+        let outgoing = crate::tcp::tests::stream_burst(&incoming, |socket| {
+            raw_stream(
+                1,
+                socket,
+                None,
+                packetizer,
+                |frame| {
+                    frame_sizes.push(frame.len());
+                    socket.send_all(frame)
+                },
+                || true,
+            );
+        });
+        assert_eq!(events(), [Event::Write(incoming), Event::Read(0)]);
+        assert_eq!(outgoing, reply);
+        assert_eq!(frame_sizes, [4; 64]);
+    }
 
     #[test]
     fn retries_unreachable_and_rejected_servers_before_reporting_online() {

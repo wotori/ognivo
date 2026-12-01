@@ -1,10 +1,9 @@
 //! Bounded assembly of transparent UART data for TCP and read-only mirrors.
-use crate::connection::{decode_hex, RawFrame, MAX_RAW_FRAME};
+use crate::connection::{decode_hex, RawFrame};
 use alloc::vec::Vec;
 
 pub struct Packetizer {
-    buffer: [u8; MAX_RAW_FRAME],
-    capacity: usize,
+    buffer: Vec<u8>,
     used: usize,
     idle_ms: u16,
     max_wait_us: Option<i64>,
@@ -22,9 +21,12 @@ impl Packetizer {
             Some(hex) => decode_hex(hex)?,
             None => Vec::new(),
         };
+        let capacity = usize::from(frame.max_bytes);
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(capacity).ok()?;
+        buffer.resize(capacity, 0);
         Some(Self {
-            buffer: [0; MAX_RAW_FRAME],
-            capacity: usize::from(frame.max_bytes),
+            buffer,
             used: 0,
             idle_ms: frame.idle_ms,
             max_wait_us: frame.max_wait_ms.map(|ms| i64::from(ms) * 1000),
@@ -34,45 +36,51 @@ impl Packetizer {
         })
     }
 
-    /// Called before reading into the writable suffix, so old data can be
-    /// emitted while fresh data is still waiting in the UART.
-    pub fn flush_age(&mut self, now_us: i64, mut emit: impl FnMut(&[u8]) -> bool) -> bool {
+    fn flush_age(&mut self, now_us: i64, emit: &mut impl FnMut(&[u8]) -> bool) -> bool {
         if self
             .max_wait_us
             .is_some_and(|limit| now_us.saturating_sub(self.first_byte_us) >= limit)
         {
-            return self.flush(&mut emit);
+            return self.flush(emit);
         }
         true
     }
 
-    pub fn writable(&mut self) -> &mut [u8] {
-        &mut self.buffer[self.used..self.capacity]
-    }
-
-    /// Commits the bytes the UART put into the writable suffix. An empty read
-    /// checks for a quiet line. A rejected emission ends the calling session.
-    pub fn commit(
+    /// Accepts one UART read, possibly spanning multiple transport frames.
+    /// An empty read checks the timers. A rejected frame ends the session.
+    pub fn push(
         &mut self,
-        count: usize,
+        mut input: &[u8],
         now_us: i64,
         mut emit: impl FnMut(&[u8]) -> bool,
     ) -> bool {
-        if count > self.capacity - self.used {
+        if !self.flush_age(now_us, &mut emit) {
             return false;
         }
-        if count == 0 {
-            if now_us.saturating_sub(self.last_byte_us) >= i64::from(self.idle_ms) * 1000 {
-                return self.flush(&mut emit);
-            }
-            return self.flush_age(now_us, emit);
+        if input.is_empty() {
+            return now_us.saturating_sub(self.last_byte_us) < i64::from(self.idle_ms) * 1000
+                || self.flush(&mut emit);
         }
+
+        while !input.is_empty() {
+            let count = input.len().min(self.buffer.len() - self.used);
+            let (chunk, remaining) = input.split_at(count);
+            if !self.append(chunk, now_us, &mut emit) {
+                return false;
+            }
+            input = remaining;
+        }
+        self.idle_ms != 0 || self.flush(&mut emit)
+    }
+
+    fn append(&mut self, chunk: &[u8], now_us: i64, emit: &mut impl FnMut(&[u8]) -> bool) -> bool {
         if self.used == 0 {
             self.first_byte_us = now_us;
         }
         self.last_byte_us = now_us;
 
-        let total = self.used + count;
+        let total = self.used + chunk.len();
+        self.buffer[self.used..total].copy_from_slice(chunk);
         let mut start = 0;
         if !self.delimiter.is_empty() {
             for end in self.used + 1..=total {
@@ -89,10 +97,7 @@ impl Packetizer {
             self.first_byte_us = now_us;
         }
         self.used = total - start;
-        if self.used == self.capacity || self.idle_ms == 0 {
-            return self.flush(&mut emit);
-        }
-        true
+        self.used < self.buffer.len() || self.flush(emit)
     }
 
     pub fn poll_delay_ms(&self, now_us: i64) -> u32 {
@@ -119,13 +124,10 @@ mod tests {
     use alloc::vec;
 
     fn receive(packetizer: &mut Packetizer, bytes: &[u8], now_us: i64, frames: &mut Vec<Vec<u8>>) {
-        let mut emit = |frame: &[u8]| {
+        assert!(packetizer.push(bytes, now_us, |frame| {
             frames.push(frame.to_vec());
             true
-        };
-        assert!(packetizer.flush_age(now_us, &mut emit));
-        packetizer.writable()[..bytes.len()].copy_from_slice(bytes);
-        assert!(packetizer.commit(bytes.len(), now_us, emit));
+        }));
     }
 
     #[test]
@@ -207,15 +209,29 @@ mod tests {
     }
 
     #[test]
+    fn handles_reads_larger_than_one_frame_and_keeps_a_delimiter_across_capacity() {
+        let mut packetizer = Packetizer::new(&RawFrame {
+            max_bytes: 4,
+            idle_ms: 0,
+            delimiter_hex: Some("0d0a".into()),
+            ..RawFrame::default()
+        })
+        .unwrap();
+        let mut frames = Vec::new();
+        // The first internal copy ends in the first byte of the second delimiter.
+        receive(&mut packetizer, b"\r\na\r\nbcdef", 1, &mut frames);
+        assert_eq!(frames, [b"\r\n".as_slice(), b"a\r\n", b"bcde", b"f"]);
+    }
+
+    #[test]
     fn stops_emitting_on_transport_failure() {
         let mut packetizer = Packetizer::new(&RawFrame {
             delimiter_hex: Some("00".into()),
             ..RawFrame::default()
         })
         .unwrap();
-        packetizer.writable()[..4].copy_from_slice(b"a\x00b\x00");
         let mut frames = Vec::new();
-        assert!(!packetizer.commit(4, 0, |frame| {
+        assert!(!packetizer.push(b"a\x00b\x00", 0, |frame| {
             frames.push(frame.to_vec());
             false
         }));

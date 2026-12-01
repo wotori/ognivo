@@ -271,6 +271,7 @@ pub(crate) mod tests {
     pub(crate) enum Input {
         Quiet,
         Byte(u8),
+        Chunk(Vec<u8>),
         Fault,
     }
 
@@ -355,7 +356,7 @@ pub(crate) mod tests {
 
     #[no_mangle]
     unsafe extern "C" fn port_read(_: i32, data: *mut u8, size: usize, ms: u32) -> i32 {
-        if size != 1 {
+        if size == 0 {
             return -1;
         }
         UART.with_borrow_mut(|uart| {
@@ -365,6 +366,15 @@ pub(crate) mod tests {
                     uart.elapsed_us += 1_000;
                     unsafe { *data = byte };
                     1
+                }
+                Input::Chunk(bytes) => {
+                    let count = size.min(bytes.len());
+                    let (read, remaining) = bytes.split_at(count);
+                    unsafe { core::slice::from_raw_parts_mut(data, count) }.copy_from_slice(read);
+                    if !remaining.is_empty() {
+                        uart.reads.push_front(Input::Chunk(remaining.to_vec()));
+                    }
+                    count as i32
                 }
                 Input::Quiet => {
                     uart.elapsed_us += i64::from(ms) * 1_000;

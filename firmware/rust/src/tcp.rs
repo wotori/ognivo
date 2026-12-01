@@ -294,6 +294,7 @@ pub(crate) mod tests {
         incoming: VecDeque<u8>,
         outgoing: Vec<u8>,
         idle_reads: usize,
+        read_limit: Option<usize>,
         connections: VecDeque<(u16, Option<&'static [u8]>)>,
     }
 
@@ -334,6 +335,19 @@ pub(crate) mod tests {
         })
     }
 
+    pub(crate) fn stream_burst(input: &[u8], test: impl FnOnce(&Socket)) -> Vec<u8> {
+        SOCKET.with_borrow_mut(|socket| {
+            socket.incoming.extend(input);
+            socket.read_limit = Some(input.len());
+        });
+        test(&Socket(1));
+        SOCKET.with_borrow_mut(|socket| {
+            socket.read_limit = None;
+            assert!(socket.incoming.is_empty());
+            core::mem::take(&mut socket.outgoing)
+        })
+    }
+
     #[no_mangle]
     extern "C" fn ports_tcp_poll(_: i32, _: u32) -> i32 {
         -1
@@ -346,7 +360,9 @@ pub(crate) mod tests {
                 socket.idle_reads -= 1;
                 return -2;
             }
-            let count = count.min(socket.incoming.len()).min(2);
+            let count = count
+                .min(socket.incoming.len())
+                .min(socket.read_limit.unwrap_or(2));
             for byte in unsafe { core::slice::from_raw_parts_mut(data, count) } {
                 *byte = socket.incoming.pop_front().unwrap();
             }
