@@ -6,6 +6,7 @@ pub const CAP_OTA_DOWNLOAD_REBIND: &str = "ota_download_rebind";
 pub const MAX_MESSAGE_BYTES: usize = 16_384;
 pub const MAX_CHUNK_BYTES: usize = 4096;
 pub const MAX_OPEN_CHANNELS: usize = 2;
+pub const MAX_TELEMETRY_RECORDS: usize = 16;
 pub const SUBPROTOCOL: &str = "meteor.gateway.v1";
 
 pub fn uuid(value: &str) -> bool {
@@ -393,8 +394,13 @@ impl<'a> Frame<'a> {
         let ids: TelemetryIds<'_> =
             serde_json::from_str(self.body.get()).map_err(|_| WireError::Payload)?;
         if self.reply_to.is_none()
-            || ids.record_ids.len() > 4
-            || !ids.record_ids.iter().all(|id| uuid(id))
+            || !(1..=MAX_TELEMETRY_RECORDS).contains(&ids.record_ids.len())
+            || !ids.record_ids.iter().enumerate().all(|(index, id)| {
+                uuid(id)
+                    && !ids.record_ids[..index]
+                        .iter()
+                        .any(|other| id.eq_ignore_ascii_case(other))
+            })
         {
             return Err(WireError::Payload);
         }
@@ -460,12 +466,15 @@ impl<'a> Frame<'a> {
             "heartbeat" | "status" => return self.heartbeat::<serde_json::Value>().map(|_| ()),
             "telemetry.batch" => {
                 let batch: report::TelemetryBatch = body(self.body)?;
-                (1..=16).contains(&batch.records.len())
-                    && batch.records.iter().all(|record| {
+                (1..=MAX_TELEMETRY_RECORDS).contains(&batch.records.len())
+                    && batch.records.iter().enumerate().all(|(index, record)| {
                         uuid(&record.record_id)
                             && uuid(&record.boot_id)
                             && record.unit_id == 1
                             && record.profile_id == "sht30"
+                            && !batch.records[..index].iter().any(|other| {
+                                record.record_id.eq_ignore_ascii_case(&other.record_id)
+                            })
                     })
             }
             "serial.data" => {
@@ -508,6 +517,62 @@ impl<'a> Frame<'a> {
 #[cfg(test)]
 mod message_tests {
     use super::*;
+
+    #[test]
+    fn telemetry_ack_and_batch_use_the_same_limit_and_require_unique_ids() {
+        use alloc::vec::Vec;
+        use serde_json::json;
+
+        let id = "90d6dcd0-45d6-45a8-9d84-2ce106341bda";
+        let session = "42e8aed0-d636-47c5-86a6-497dc8b4f503";
+        let request = "810fc64f-c28c-4a06-97e1-a5eafbe35965";
+        let ids = (0..=MAX_TELEMETRY_RECORDS)
+            .map(|n| alloc::format!("da0b446f-bd4b-4fe8-8ed1-{n:012x}"))
+            .collect::<Vec<_>>();
+        for (records, valid) in [
+            (&ids[..MAX_TELEMETRY_RECORDS], true),
+            (ids.as_slice(), false),
+            (&ids[..0], false),
+            (&[ids[10].clone(), ids[10].to_ascii_uppercase()], false),
+        ] {
+            let payload = json!({"records": records.iter().map(|record_id| json!({
+                "record_id": record_id, "boot_id": session, "profile_id": "sht30",
+                "unit_id": 1, "monotonic_ms": 5, "quality": "read_error",
+            })).collect::<Vec<_>>()});
+            let batch = encode(
+                "telemetry.batch",
+                request,
+                Some(session),
+                None,
+                payload,
+                MAX_MESSAGE_BYTES,
+            )
+            .unwrap();
+            let ack = encode(
+                "telemetry.ack",
+                id,
+                Some(session),
+                Some(request),
+                json!({"record_ids": records}),
+                MAX_MESSAGE_BYTES,
+            )
+            .unwrap();
+            assert_eq!(
+                Frame::decode(&batch, MAX_MESSAGE_BYTES)
+                    .unwrap()
+                    .validate_relay_input(256)
+                    .is_ok(),
+                valid
+            );
+            assert_eq!(
+                Frame::decode(&ack, MAX_MESSAGE_BYTES)
+                    .unwrap()
+                    .telemetry_ack()
+                    .is_ok(),
+                valid
+            );
+        }
+    }
 
     #[test]
     fn session_commands_reject_duplicates_wrong_owners_and_overlong_payloads() {

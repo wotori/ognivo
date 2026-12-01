@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -55,6 +56,11 @@ async def scenario(root, binary):
     tls = ssl.create_default_context(cafile=str(board / "ca.pem"))
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
     boot = str(uuid4())
+    measurement = {
+        "record_id": str(uuid4()), "boot_id": boot, "profile_id": "sht30", "unit_id": 1,
+        "monotonic_ms": 410, "utc_epoch": None, "quality": "good",
+        "temperature_c": 21.9, "humidity_percent": 53,
+    }
     config = {
         "schema_version": 1, "network": {"ethernet": {"mode": "dhcp"}},
         "relay": {"policy": "mtls", "endpoints": ["wss://relay.test/device/v1/connect"]},
@@ -108,6 +114,16 @@ async def scenario(root, binary):
         await ws.send(json.dumps(message))
         ack = await receive(ws)
         assert ack["type"] == "status" and ack["reply_to"] == message["id"]
+
+    def stored_measurements():
+        with sqlite3.connect(database, timeout=1) as db:
+            rows = db.execute("SELECT payload FROM measurements WHERE device=? ORDER BY record", (device,))
+            return [json.loads(payload) for (payload,) in rows]
+
+    async def expect_stored_sample():
+        while not stored_measurements():
+            await asyncio.sleep(0.025)
+        assert stored_measurements() == [measurement]
 
     @asynccontextmanager
     async def connect_device(node, capabilities):
@@ -217,6 +233,10 @@ async def scenario(root, binary):
                 assert update["id"] == ota_id and update["type"] == "ota.start"
                 assert image_fetch(backup, update) == (200, image.read_bytes())
                 assert image_fetch(primary, update)[0] == 403
+                # Let the relay commit telemetry without the gateway handling its ACK.
+                unacknowledged = packet("telemetry.batch", {"records": [measurement]}, new_sid)
+                await new_ws.send(json.dumps(unacknowledged))
+                await asyncio.wait_for(expect_stored_sample(), 4)
                 # Simulate a relay crash after the OTA action and before its result.
                 completed = journal.apply(update, {"job_id": ota_id, "kind": "firmware_update", "state": "succeeded"})
                 backup[0].kill()
@@ -232,6 +252,13 @@ async def scenario(root, binary):
             assert image_fetch(primary, update)[0] == 403
             assert image_fetch(primary, replay) == (200, image.read_bytes())
             assert journal.apply(replay, completed) == completed and journal.executions[ota_id] == 1
+            retried = packet("telemetry.batch", {"records": [measurement]}, sid)
+            assert retried["id"] != unacknowledged["id"]
+            await ws.send(json.dumps(retried))
+            ack = await receive(ws)
+            assert ack["type"] == "telemetry.ack" and ack["reply_to"] == retried["id"]
+            assert ack["body"]["record_ids"] == [measurement["record_id"]]
+            assert stored_measurements() == [measurement]
             await ws.send(json.dumps(packet("job.result", completed, sid, ota_id)))
             await heartbeat(ws, sid, initial)
             assert job(primary, ota_id)["state"] == "succeeded"
@@ -242,8 +269,17 @@ async def scenario(root, binary):
             else:
                 raise AssertionError(f"Completed work was sent again: {unexpected}")
 
+            # Reusing an ID with changed data rolls back all inserts in that batch.
+            conflict = [
+                measurement | {"record_id": str(uuid4())},
+                measurement | {"temperature_c": 90},
+            ]
+            await ws.send(json.dumps(packet("telemetry.batch", {"records": conflict}, sid)))
+            await asyncio.wait_for(ws.wait_closed(), 4)
+            assert stored_measurements() == [measurement]
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temporary:
         asyncio.run(scenario(Path(temporary), sys.argv[1]))
-    print("Two relay processes fenced a superseded session and restored config and OTA jobs with stable IDs")
+    print("Relay failover preserved config and OTA jobs and deduplicated telemetry after a lost ACK")

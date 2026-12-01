@@ -276,8 +276,8 @@ impl ActiveSession<'_> {
                 if self
                     .batch_in_flight
                     .is_some_and(|id| frame.reply_to == Some(id.as_str()))
+                    && telemetry::acknowledge(&ack.record_ids)
                 {
-                    telemetry::acknowledge(&ack.record_ids);
                     self.batch_in_flight = None;
                 }
                 true

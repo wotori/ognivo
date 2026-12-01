@@ -3,9 +3,9 @@ use core::{
     cell::UnsafeCell,
     ffi::{c_int, c_void},
     marker::PhantomData,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
-use gateway_core::telemetry::Queue;
+use gateway_core::telemetry::{Queue, Slot};
 use gateway_protocol::wss::{
     report::{Measurement, MeasurementQuality, TelemetryBatch},
     uuid,
@@ -16,13 +16,15 @@ const BATCH: usize = 4;
 const RESERVED_ERRORS: usize = 8;
 const SAMPLE_BYTES: usize = 21;
 const RECORD_BYTES: usize = 104;
+const RETRY_INTERVAL_MS: u32 = 1_000;
+const RETRY_SLOTS_PER_INTERVAL: usize = 4;
 
 extern "C" {
     fn esp_timer_get_time() -> i64;
     fn spool_open(capacity: u32, sample_size: usize) -> bool;
     fn spool_spawn(writer: extern "C" fn(*mut c_void));
     fn spool_push_sample(sample: &[u8; SAMPLE_BYTES]) -> bool;
-    fn spool_wait_sample(sample: &mut [u8; SAMPLE_BYTES]) -> bool;
+    fn spool_wait_sample(sample: &mut [u8; SAMPLE_BYTES], wait_ms: u32) -> bool;
     fn spool_lock(wait_ms: u32) -> bool;
     fn spool_unlock();
     fn spool_read_slot(slot: u32, record: &mut [u8; RECORD_BYTES], size: usize) -> c_int;
@@ -105,6 +107,7 @@ struct Spool(UnsafeCell<SpoolQueue>);
 // The ESP-IDF mutex protects all queue and flash operations.
 unsafe impl Sync for Spool {}
 static SPOOL: Spool = Spool(UnsafeCell::new(Queue::new()));
+static STORAGE_OPEN: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU32 = AtomicU32::new(0);
 
 struct Access(PhantomData<*mut ()>);
@@ -139,10 +142,13 @@ fn lose() {
 }
 
 pub fn queue_usage() -> (u16, Option<u16>) {
-    (
-        SLOTS as u16,
-        Access::take(0).map(|mut access| access.queue().occupied() as u16),
-    )
+    if !STORAGE_OPEN.load(Ordering::Acquire) {
+        return (0, None);
+    }
+    Access::take(0).map_or((SLOTS as u16, None), |mut access| {
+        let queue = access.queue();
+        (queue.capacity() as u16, Some(queue.occupied() as u16))
+    })
 }
 
 #[no_mangle]
@@ -158,37 +164,73 @@ pub fn start() {
         return;
     };
     let queue = access.queue();
-    let mut bytes = [0; RECORD_BYTES];
     for slot in 0..SLOTS {
-        let result = unsafe { spool_read_slot(slot as u32, &mut bytes, RECORD_BYTES) };
-        match result {
-            0 => (),
-            1 => match Record::decode(&bytes) {
-                Some(record) => queue.store(slot, record),
-                None => lose(),
-            },
-            _ => lose(),
-        }
+        queue.set(slot, load_slot(slot));
     }
     drop(access);
+    STORAGE_OPEN.store(true, Ordering::Release);
     unsafe { spool_spawn(writer) };
+}
+
+fn load_slot(slot: usize) -> Slot<Record> {
+    let mut bytes = [0; RECORD_BYTES];
+    match unsafe { spool_read_slot(slot as u32, &mut bytes, RECORD_BYTES) } {
+        0 => Slot::Empty,
+        1 => Record::decode(&bytes).map_or(Slot::Unrecognized, Slot::Ready),
+        -2 => Slot::Unrecognized,
+        _ => Slot::Unreadable,
+    }
+}
+
+fn write_pending(queue: &mut SpoolQueue, slot: usize, record: Record) {
+    let bytes = record.encode();
+    if unsafe { spool_write_slot(slot as u32, &bytes, bytes.len()) } {
+        queue.set(slot, Slot::Ready(record));
+    }
+}
+
+fn recover(queue: &mut SpoolQueue, cursor: &mut usize) {
+    let mut attempts = 0;
+    for _ in 0..SLOTS {
+        let slot = *cursor;
+        *cursor = (*cursor + 1) % SLOTS;
+        match queue.slot(slot) {
+            Slot::Unreadable => queue.set(slot, load_slot(slot)),
+            Slot::Pending(record) => write_pending(queue, slot, record),
+            _ => continue,
+        }
+        attempts += 1;
+        if attempts == RETRY_SLOTS_PER_INTERVAL {
+            break;
+        }
+    }
 }
 
 extern "C" fn writer(_: *mut c_void) {
     let mut bytes = [0; SAMPLE_BYTES];
+    let mut cursor = 0;
+    let mut retry_at = 0;
     loop {
-        if !unsafe { spool_wait_sample(&mut bytes) } {
+        let received = unsafe { spool_wait_sample(&mut bytes, RETRY_INTERVAL_MS) };
+        let Some(mut access) = Access::take(u32::MAX) else {
+            if received {
+                lose();
+            }
+            continue;
+        };
+        let queue = access.queue();
+        let now = unsafe { esp_timer_get_time() };
+        if now >= retry_at {
+            recover(queue, &mut cursor);
+            retry_at = now.saturating_add(i64::from(RETRY_INTERVAL_MS) * 1_000);
+        }
+        if !received {
             continue;
         }
         let Some(sample) = Sample::decode(&bytes) else {
             lose();
             continue;
         };
-        let Some(mut access) = Access::take(u32::MAX) else {
-            lose();
-            continue;
-        };
-        let queue = access.queue();
         let reserved = if sample.quality == 0 {
             RESERVED_ERRORS
         } else {
@@ -203,12 +245,8 @@ extern "C" fn writer(_: *mut c_void) {
             boot: identity::boot_id(),
             sample,
         };
-        let bytes = record.encode();
-        if unsafe { spool_write_slot(slot as u32, &bytes, bytes.len()) } {
-            queue.store(slot, record);
-        } else {
-            lose();
-        }
+        queue.set(slot, Slot::Pending(record));
+        write_pending(queue, slot, record);
     }
 }
 
@@ -259,27 +297,83 @@ pub fn offer() -> Option<TelemetryBatch> {
     Some(TelemetryBatch { records })
 }
 
-pub fn acknowledge(ids: &[&str]) {
-    for &id in ids {
-        let Some(mut access) = Access::take(100) else {
-            continue;
-        };
-        let queue = access.queue();
-        if let Some(slot) = queue.acknowledged_slot(|record| record_id(&record.id) == Some(id)) {
-            if unsafe { spool_erase_slot(slot as u32) } {
-                queue.erased(slot);
-            }
+pub fn acknowledge(ids: &[&str]) -> bool {
+    if !(1..=BATCH).contains(&ids.len()) {
+        return false;
+    }
+    let Some(mut access) = Access::take(100) else {
+        return false;
+    };
+    let queue = access.queue();
+    let mut slots = [None; BATCH];
+    for (index, &id) in ids.iter().enumerate() {
+        let slot = queue.acknowledged_slot(|record| {
+            record_id(&record.id).is_some_and(|record| record.eq_ignore_ascii_case(id))
+        });
+        if slot.is_none() || slots[..index].contains(&slot) {
+            return false;
+        }
+        slots[index] = slot;
+    }
+    for slot in slots.into_iter().flatten() {
+        if unsafe { spool_erase_slot(slot as u32) } {
+            queue.erased(slot);
         }
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{acknowledge, offer, Access, Record, Sample, RECORD_BYTES};
+    use super::{
+        acknowledge, load_slot, offer, recover, write_pending, Access, Record, Sample, Slot,
+        SpoolQueue, RECORD_BYTES,
+    };
     use core::sync::atomic::{AtomicBool, Ordering};
+    use std::cell::RefCell;
 
     static LOCKED: AtomicBool = AtomicBool::new(false);
     static ERASE_OK: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Default)]
+    struct Flash {
+        records: [Option<[u8; RECORD_BYTES]>; 3],
+        unreadable: bool,
+        write_error: bool,
+        writes: Vec<(u32, [u8; RECORD_BYTES])>,
+    }
+
+    thread_local! {
+        static FLASH: RefCell<Flash> = RefCell::new(Flash::default());
+    }
+
+    #[no_mangle]
+    extern "C" fn spool_read_slot(slot: u32, record: &mut [u8; RECORD_BYTES], size: usize) -> i32 {
+        assert_eq!(size, RECORD_BYTES);
+        FLASH.with_borrow(|flash| {
+            if slot == 0 && flash.unreadable {
+                return -1;
+            }
+            match flash.records[slot as usize] {
+                Some(bytes) => {
+                    *record = bytes;
+                    1
+                }
+                None => 0,
+            }
+        })
+    }
+
+    #[no_mangle]
+    extern "C" fn spool_write_slot(slot: u32, record: &[u8; RECORD_BYTES], size: usize) -> bool {
+        assert_eq!(size, RECORD_BYTES);
+        FLASH.with_borrow_mut(|flash| {
+            flash.writes.push((slot, *record));
+            // The write may already exist despite a failed commit.
+            flash.records[slot as usize] = Some(*record);
+            !flash.write_error
+        })
+    }
 
     #[no_mangle]
     extern "C" fn spool_lock(_: u32) -> bool {
@@ -298,13 +392,9 @@ mod tests {
         ERASE_OK.load(Ordering::Relaxed)
     }
 
-    #[test]
-    fn ack_releases_the_slot_only_after_nv_commit() {
-        let id = "148f6c34-81a3-4763-a57d-f90af42e0da0";
-        let mut record_id = [0; 37];
-        record_id[..36].copy_from_slice(id.as_bytes());
-        let record = Record {
-            id: record_id,
+    fn fixture(id: [u8; 37]) -> Record {
+        Record {
+            id,
             boot: *b"b56c6e4e-b0b6-479f-8d27-07aafe94a92f\0",
             sample: Sample {
                 monotonic: 10,
@@ -313,17 +403,67 @@ mod tests {
                 humidity: 570,
                 quality: 0,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn ack_releases_the_slot_only_after_nv_commit() {
+        let id = "148f6c34-81a3-4763-a57d-f90af42e0da0";
+        let record = fixture(*b"148f6c34-81a3-4763-a57d-f90af42e0da0\0");
         {
             let mut access = Access::take(0).unwrap();
-            access.queue().store(0, record);
+            access.queue().set(0, Slot::Ready(record));
         }
         assert_eq!(offer().unwrap().records[0].record_id, id);
-        acknowledge(&[id]);
+        assert!(acknowledge(&[id]));
         assert_eq!(offer().unwrap().records[0].record_id, id);
         ERASE_OK.store(true, Ordering::Relaxed);
-        acknowledge(&[id]);
+        assert!(!acknowledge(&[id, "f9a4bddc-c627-4f82-8316-6809de352fad"]));
+        assert!(!acknowledge(&[id, &id.to_ascii_uppercase()]));
+        assert_eq!(offer().unwrap().records[0].record_id, id);
+        assert!(acknowledge(&[id]));
         assert!(offer().is_none());
+    }
+
+    #[test]
+    fn recovers_unreadable_slots_and_retries_the_same_record_after_a_failed_write() {
+        let previous = fixture(*b"148f6c34-81a3-4763-a57d-f90af42e0da0\0");
+        let payload = fixture(*b"a670f2c1-c027-4433-a6f3-05cbe2af55b4\0");
+        let mut future = previous.encode();
+        future[0] = 2;
+        FLASH.with_borrow_mut(|flash| {
+            flash.records[0] = Some(previous.encode());
+            flash.records[1] = Some(future);
+            flash.unreadable = true;
+            flash.write_error = true;
+        });
+        let mut queue = SpoolQueue::new();
+        for index in 0..3 {
+            queue.set(index, load_slot(index));
+        }
+        assert_eq!(queue.slot(0), Slot::Unreadable);
+        assert_eq!(queue.slot(1), Slot::Unrecognized);
+        assert_eq!(queue.capacity(), super::SLOTS - 2);
+        let slot = queue.slot_for(0).unwrap();
+        assert_eq!(slot, 2);
+        queue.set(slot, Slot::Pending(payload));
+        write_pending(&mut queue, slot, payload);
+        assert_eq!(queue.slot(slot), Slot::Pending(payload));
+        assert!(queue.offer().iter().all(Option::is_none));
+
+        FLASH.with_borrow_mut(|flash| {
+            flash.unreadable = false;
+            flash.write_error = false;
+        });
+        let mut cursor = 0;
+        recover(&mut queue, &mut cursor);
+        assert_eq!(queue.capacity(), super::SLOTS - 1);
+        assert_eq!(queue.offer(), [Some(previous), Some(payload), None, None]);
+        FLASH.with_borrow(|flash| {
+            assert_eq!(flash.records[1], Some(future));
+            assert_eq!(flash.writes, [(2, payload.encode()), (2, payload.encode())]);
+        });
+        assert_eq!(load_slot(2), Slot::Ready(payload));
     }
 
     #[test]

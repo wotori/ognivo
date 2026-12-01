@@ -36,9 +36,9 @@ bool spool_push_sample(const uint8_t *sample)
     return incoming && xQueueSend(incoming, sample, 0) == pdTRUE;
 }
 
-bool spool_wait_sample(uint8_t *sample)
+bool spool_wait_sample(uint8_t *sample, uint32_t wait_ms)
 {
-    return xQueueReceive(incoming, sample, portMAX_DELAY) == pdTRUE;
+    return xQueueReceive(incoming, sample, pdMS_TO_TICKS(wait_ms)) == pdTRUE;
 }
 
 bool spool_lock(uint32_t ms)
@@ -56,7 +56,9 @@ int spool_read_slot(unsigned slot, uint8_t *record, size_t capacity)
     size_t size = capacity;
     const esp_err_t status = nvs_get_blob(handle, key, record, &size);
     if (status == ESP_ERR_NVS_NOT_FOUND) return 0;
-    return status == ESP_OK && size == capacity ? 1 : -1;
+    if (status == ESP_OK) return size == capacity ? 1 : -2;
+    if (status == ESP_ERR_NVS_INVALID_LENGTH || status == ESP_ERR_NVS_TYPE_MISMATCH) return -2;
+    return -1;
 }
 
 bool spool_write_slot(unsigned slot, const uint8_t *record, size_t size)

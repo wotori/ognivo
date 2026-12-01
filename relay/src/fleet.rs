@@ -303,7 +303,7 @@ impl Fleet {
         body: &Value,
     ) -> Result<Vec<Uuid>, Error> {
         let records = body["records"].as_array().ok_or("missing batch")?;
-        if records.is_empty() || records.len() > 16 {
+        if !(1..=wss::MAX_TELEMETRY_RECORDS).contains(&records.len()) {
             return Err("invalid batch size".into());
         }
         let mut db = self.db.lock().unwrap();

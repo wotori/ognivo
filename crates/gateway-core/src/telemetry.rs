@@ -1,6 +1,15 @@
 //! Очередь сохраняет слот до подтверждённого удаления из устойчивого хранилища.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot<T> {
+    Empty,
+    Unreadable,
+    Unrecognized,
+    Pending(T),
+    Ready(T),
+}
+
 pub struct Queue<T, const SLOTS: usize, const BATCH: usize> {
-    entries: [Option<T>; SLOTS],
+    entries: [Slot<T>; SLOTS],
     offered: [Option<usize>; BATCH],
     cursor: usize,
 }
@@ -8,25 +17,43 @@ pub struct Queue<T, const SLOTS: usize, const BATCH: usize> {
 impl<T: Copy, const SLOTS: usize, const BATCH: usize> Queue<T, SLOTS, BATCH> {
     pub const fn new() -> Self {
         Self {
-            entries: [None; SLOTS],
+            entries: [Slot::Empty; SLOTS],
             offered: [None; BATCH],
             cursor: 0,
         }
     }
 
     pub fn slot_for(&self, reserved: usize) -> Option<usize> {
-        if SLOTS - self.occupied() <= reserved {
-            return None;
-        }
-        self.entries.iter().position(Option::is_none)
+        let mut empty = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| matches!(slot, Slot::Empty).then_some(index));
+        let first = empty.next()?;
+        (empty.count() >= reserved).then_some(first)
     }
 
     pub fn occupied(&self) -> usize {
-        self.entries.iter().flatten().count()
+        self.entries
+            .iter()
+            .filter(|slot| matches!(slot, Slot::Pending(_) | Slot::Ready(_)))
+            .count()
     }
 
-    pub fn store(&mut self, slot: usize, entry: T) {
-        self.entries[slot] = Some(entry);
+    pub fn capacity(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|slot| !matches!(slot, Slot::Unreadable | Slot::Unrecognized))
+            .count()
+    }
+
+    pub fn slot(&self, slot: usize) -> Slot<T> {
+        self.entries[slot]
+    }
+
+    pub fn set(&mut self, slot: usize, entry: Slot<T>) {
+        debug_assert!(!self.offered.contains(&Some(slot)));
+        self.entries[slot] = entry;
     }
 
     pub fn offer(&mut self) -> [Option<T>; BATCH] {
@@ -37,7 +64,7 @@ impl<T: Copy, const SLOTS: usize, const BATCH: usize> Queue<T, SLOTS, BATCH> {
                     break;
                 }
                 let index = (self.cursor + step) % SLOTS;
-                if self.entries[index].is_some() {
+                if matches!(self.entries[index], Slot::Ready(_)) {
                     self.offered[count] = Some(index);
                     count += 1;
                 }
@@ -46,8 +73,12 @@ impl<T: Copy, const SLOTS: usize, const BATCH: usize> Queue<T, SLOTS, BATCH> {
                 self.cursor = (self.offered[count - 1].unwrap() + 1) % SLOTS;
             }
         }
-        self.offered
-            .map(|slot| slot.and_then(|idx| self.entries[idx]))
+        self.offered.map(|slot| {
+            slot.and_then(|index| match self.entries[index] {
+                Slot::Ready(entry) => Some(entry),
+                _ => None,
+            })
+        })
     }
 
     pub fn acknowledged_slot(&self, matches: impl Fn(&T) -> bool) -> Option<usize> {
@@ -55,11 +86,14 @@ impl<T: Copy, const SLOTS: usize, const BATCH: usize> Queue<T, SLOTS, BATCH> {
             .iter()
             .flatten()
             .copied()
-            .find(|&index| self.entries[index].as_ref().is_some_and(&matches))
+            .find(|&index| match &self.entries[index] {
+                Slot::Ready(record) => matches(record),
+                _ => false,
+            })
     }
 
     pub fn erased(&mut self, index: usize) {
-        self.entries[index] = None;
+        self.entries[index] = Slot::Empty;
         if let Some(slot) = self.offered.iter_mut().find(|s| **s == Some(index)) {
             *slot = None;
         }
@@ -127,11 +161,11 @@ mod tests {
         let mut q = Queue::<u8, 4, 2>::new();
         for i in 0..3 {
             let slot = q.slot_for(1).unwrap();
-            q.store(slot, i);
+            q.set(slot, Slot::Ready(i));
         }
         assert_eq!(q.slot_for(1), None);
         assert_eq!(q.slot_for(0), Some(3));
-        q.store(3, 3);
+        q.set(3, Slot::Ready(3));
         assert_eq!(q.offer(), [Some(0), Some(1)]);
         assert_eq!(q.acknowledged_slot(|&x| x == 2), None);
         let slot = q.acknowledged_slot(|&x| x == 0).unwrap();
@@ -142,7 +176,7 @@ mod tests {
         );
         q.erased(slot);
         assert_eq!(q.offer(), [None, Some(1)]);
-        q.store(slot, 4);
+        q.set(slot, Slot::Ready(4));
         assert_eq!(q.acknowledged_slot(|&x| x == 4), None);
         q.erased(q.acknowledged_slot(|&x| x == 1).unwrap());
         assert_eq!(q.offer(), [Some(2), Some(3)]);
