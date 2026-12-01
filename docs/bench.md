@@ -338,6 +338,38 @@ python "$gen" generate secrets/g1/factory-retired.csv secrets/g1/factory-retired
 
 Это смена ключа подписи манифеста приложения. Приёмка производственной защиты загрузчика и ротация аппаратных ключей Secure Boot V2 остаются отдельными операциями стенда. [Secure Boot V2 для ESP32-S3](https://docs.espressif.com/projects/esp-idf/en/v5.4.1/esp32s3/security/secure-boot-v2.html)
 
+## Подготовить Secure Boot V2 для стенда
+
+В окружении ESP-IDF 5.4 выполните две сборки. Первая содержит штатный веб-интерфейс, вторая с React служит самостоятельным образом для проверки восстановления на стенде.
+
+```sh
+bash tools/build.sh --secure-boot
+bash tools/build.sh --secure-boot --react-ui
+python tests/secure_boot_e2e.py dist/secure-boot dist/secure-boot-react-ui
+```
+
+Каждый каталог содержит неподписанные загрузчик и приложение, таблицу разделов, начальное состояние OTA и контрольные суммы. Этим профилем подготавливают чистую стендовую плату. Для загрузчика зарезервировано 48 КиБ, таблица начинается с `0xc000`, системный NVS перенесён на `0xffb000`. Оба слота по 4 МиБ сохраняют прежние адреса `0x10000` и `0x410000`. Разметка задаётся при подготовке платы. Обычный OTA обновляет приложение в уже существующей разметке.
+
+На офлайн-машине подпишите загрузчик двумя независимыми RSA-3072 ключами, приложение основным ключом и образ восстановления резервным. Пример использует уже подготовленные пары и заранее созданный рабочий каталог `offline/`. Закрытые ключи хранятся вне репозитория и сборочной машины.
+
+```sh
+python -m espsecure sign_data --version 2 \
+  --keyfile offline/primary.key offline/recovery.key --output offline/bootloader.bin \
+  dist/secure-boot/bootloader-unsigned.bin
+python -m espsecure sign_data --version 2 \
+  --keyfile offline/primary.key --output offline/app.bin dist/secure-boot/app-unsigned.bin
+python -m espsecure sign_data --version 2 \
+  --keyfile offline/recovery.key --output offline/recovery.bin dist/secure-boot-react-ui/app-unsigned.bin
+python tools/verify_secure_boot.py --build dist/secure-boot --recovery-build dist/secure-boot-react-ui \
+  --bootloader offline/bootloader.bin --app offline/app.bin --recovery offline/recovery.bin \
+  --primary-key offline/primary.pub.pem --recovery-key offline/recovery.pub.pem \
+  --out offline/preflight.json
+```
+
+В отчёт попадают контрольные суммы, идентификаторы обеих сборок, адреса слотов и хеши доверенных публичных ключей. Для OTA подпишите манифест через `tools/sign_release.py` после подписи Secure Boot, чтобы SHA-256 релиза включал весь конечный файл. React-образ в этом прогоне проверяет резервный ключ и остаётся полноценным приложением Ognivo.
+
+Первая загрузка подписанного комплекта программирует eFuse. До неё сверяйте модель и разметку отдельной платы, отчёт и доступность проверенного резервного комплекта. На стенде зафиксируйте загрузку с обоими ключами, отклонение недоверенного приложения, A/B-откат после прерванного обновления и доступ к подтверждённым настройкам. Flash Encryption и аппаратный anti-rollback требуют отдельного профиля и стендовой проверки. [Secure Boot V2 для ESP32-S3](https://docs.espressif.com/projects/esp-idf/en/v5.4.1/esp32s3/security/secure-boot-v2.html)
+
 ## Проверить управление через WireGuard
 
 Назначьте relay адрес интерфейса WireGuard, например `10.42.0.2`, и определите частный адрес источника, который он увидит от шлюза, например `10.42.0.11`. Настройте фильтрацию на стороне relay и маршрутизатора так, чтобы этот вход был доступен только по VPN. В Fleet задайте тот же IP для `listen` и `certificate_renew_listen` при использовании ротации. Сервис подписанного времени слушает доверенный адрес. Для резервного relay используйте сертификат с его IP SAN под доверенным УЦ, добавьте IP в заводской список и затем в конфигурацию шлюза.

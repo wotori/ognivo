@@ -1,0 +1,9 @@
+# Name,  Type, SubType, Offset, Size
+otadata,  data, ota,     0xe000,  0x2000
+ota_0,    app,  ota_0,   0x10000, 0x400000
+ota_1,    app,  ota_1,   0x410000,0x400000
+factory,  data, nvs,     0x810000,0x10000
+runtime,  data, nvs,     0x820000,0x20000
+spool,    data, nvs,     0x840000,0x40000
+storage,  data, fat,     0x880000,0x77b000
+nvs,      data, nvs,     0xffb000,0x5000
