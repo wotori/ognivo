@@ -10,6 +10,7 @@ extern "C" {
     fn identity_load() -> bool;
     fn identity_device_id() -> *const c_char;
     fn identity_boot_id() -> *mut [u8; 37];
+    fn identity_rtc_retained() -> bool;
     fn identity_clock_floor(floor: &mut i64) -> bool;
     fn identity_store_clock_floor(epoch: i64) -> bool;
     fn identity_set_clock(epoch: i64) -> bool;
@@ -59,13 +60,29 @@ pub fn utc() -> Option<i64> {
 
 pub fn start() -> bool {
     // Boot is the sole writer, before the spool and relay read this buffer.
-    unsafe {
+    let provisioned = unsafe {
         identity_boot_id().write(uuid());
         identity_load()
             && CStr::from_ptr(identity_device_id())
                 .to_str()
                 .is_ok_and(gateway_protocol::wss::uuid)
+    };
+    if provisioned {
+        let mut floor = 0;
+        let retained = unsafe {
+            identity_rtc_retained()
+                && identity_clock_floor(&mut floor)
+                && valid_retained_time(relay_utc(), floor)
+        };
+        TIME_TRUSTED.store(retained, Ordering::Release);
     }
+    provisioned
+}
+
+const VALID_EPOCH: core::ops::RangeInclusive<i64> = 1_704_067_200..=4_102_444_799;
+
+fn valid_retained_time(epoch: i64, floor: i64) -> bool {
+    VALID_EPOCH.contains(&epoch) && VALID_EPOCH.contains(&floor) && epoch >= floor
 }
 
 #[no_mangle]
@@ -76,7 +93,7 @@ pub extern "C" fn trusted_time() -> bool {
 // Only the HTTPS task sets the wall clock. Persist the monotonic floor before
 // exposing the new time to TLS and telemetry.
 pub fn set_clock(epoch: i64) -> bool {
-    if !(1_704_067_200..=4_102_444_799).contains(&epoch) {
+    if !VALID_EPOCH.contains(&epoch) {
         return false;
     }
     let mut floor = 0;
@@ -89,4 +106,19 @@ pub fn set_clock(epoch: i64) -> bool {
     let applied = unsafe { identity_set_clock(epoch) };
     TIME_TRUSTED.store(applied, Ordering::Release);
     applied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_retained_time;
+
+    #[test]
+    fn retained_time_requires_a_saved_floor_and_excludes_rollback() {
+        let floor = 1_800_000_000;
+        assert!(valid_retained_time(floor, floor));
+        assert!(valid_retained_time(floor + 30, floor));
+        assert!(!valid_retained_time(floor - 1, floor));
+        assert!(!valid_retained_time(floor, 0));
+        assert!(!valid_retained_time(4_102_444_800, floor));
+    }
 }

@@ -1,7 +1,9 @@
 #include "identity.h"
 #include <string.h>
 #include <sys/time.h>
+#include "esp_system.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 #include "nvs.h"
 
 device_identity_t unit;
@@ -22,6 +24,15 @@ bool identity_load(void)
     LOAD(ca,"ca"); LOAD(release_pub,"release_pub");
     nvs_close(h);
     return ok;
+}
+
+bool identity_rtc_retained(void)
+{
+#if defined(CONFIG_NEWLIB_TIME_SYSCALL_USE_RTC_HRT) || defined(CONFIG_NEWLIB_TIME_SYSCALL_USE_RTC)
+    return esp_reset_reason() == ESP_RST_SW;
+#else
+    return false;
+#endif
 }
 
 bool identity_clock_floor(int64_t *floor)
