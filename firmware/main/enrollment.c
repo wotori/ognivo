@@ -1,5 +1,6 @@
 #include "board.h"
 #include "identity.h"
+#include "network_dns.h"
 #include "esp_http_client.h"
 #include "lwip/sockets.h"
 #include "mbedtls/ecp.h"
@@ -406,10 +407,10 @@ static int fleet_https(uint8_t uplink, const char *path, const char *port, esp_h
     response_t response = {.data = output, .capacity = capacity};
     const char *certificate = NULL, *key = NULL;
     if (mutual) enrollment_credentials(candidate, &certificate, &key);
-    struct ifreq interface;
-    if (!board_uplink_interface(uplink, &interface)) return -1;
+    network_route_t route;
+    if (!network_route_read(uplink, &route)) return -1;
     const esp_http_client_config_t config = {
-        .if_name = &interface,
+        .if_name = &route.interface,
         .url = url,
         .cert_pem = unit.ca,
         .method = method,
@@ -424,12 +425,14 @@ static int fleet_https(uint8_t uplink, const char *path, const char *port, esp_h
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) return -1;
     int status = -1;
+    const network_route_t *previous = network_dns_scope(&route);
     if ((!length || (esp_http_client_set_header(client, "Content-Type", "application/json") == ESP_OK
         && esp_http_client_set_post_field(client, body, (int)length) == ESP_OK))
         && esp_http_client_perform(client) == ESP_OK && !response.overflow) {
         status = esp_http_client_get_status_code(client);
         *received = response.length;
     }
+    network_dns_scope(previous);
     esp_http_client_cleanup(client);
     return status;
 }

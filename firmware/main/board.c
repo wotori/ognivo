@@ -112,6 +112,17 @@ bool board_ethernet_interface(struct ifreq *interface)
     return board_uplink_interface(BOARD_UPLINK_ETHERNET, interface);
 }
 
+void board_uplink_dns(uint8_t uplink, uint32_t servers[2])
+{
+    esp_netif_t *net = uplink_netif(uplink);
+    const esp_netif_dns_type_t types[] = {ESP_NETIF_DNS_MAIN, ESP_NETIF_DNS_BACKUP};
+    for (size_t index = 0; index < 2; ++index) {
+        esp_netif_dns_info_t info = {0};
+        servers[index] = net && esp_netif_get_dns_info(net, types[index], &info) == ESP_OK &&
+            info.ip.type == ESP_IPADDR_TYPE_V4 ? info.ip.u_addr.ip4.addr : 0;
+    }
+}
+
 static bool management_address_matches(esp_netif_t *net, uint32_t address)
 {
     esp_netif_ip_info_t ip;

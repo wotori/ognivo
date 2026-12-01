@@ -1,4 +1,5 @@
 #include "board.h"
+#include "network_dns.h"
 #include "identity.h"
 #include "manifest.h"
 #include "settings.h"
@@ -136,19 +137,22 @@ void ota_digest_drop(mbedtls_sha256_context *context)
 
 esp_http_client_handle_t ota_http_open(uint8_t uplink, const char *url, const char *auth, int64_t *length)
 {
-    struct ifreq interface;
-    if (!board_uplink_interface(uplink, &interface)) return NULL;
+    network_route_t route;
+    if (!network_route_read(uplink, &route)) return NULL;
     const esp_http_client_config_t config = {
-        .if_name = &interface,
+        .if_name = &route.interface,
         .url = url, .cert_pem = unit.ca, .timeout_ms = 5000,
         .disable_auto_redirect = true, .transport_type = HTTP_TRANSPORT_OVER_SSL,
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) return NULL;
-    if (esp_http_client_set_header(client, "Authorization", auth) == ESP_OK
-        && esp_http_client_open(client, 0) == ESP_OK) {
+    const network_route_t *previous = network_dns_scope(&route);
+    bool opened = esp_http_client_set_header(client, "Authorization", auth) == ESP_OK
+        && esp_http_client_open(client, 0) == ESP_OK;
+    network_dns_scope(previous);
+    if (opened) {
         *length = esp_http_client_fetch_headers(client);
-        if (esp_http_client_get_status_code(client) == 200 && *length >= 0) return client;
+        if (esp_http_client_get_status_code(client) == 200 && *length >= 0 && network_route_current(&route)) return client;
         esp_http_client_close(client);
     }
     esp_http_client_cleanup(client);

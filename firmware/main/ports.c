@@ -1,4 +1,5 @@
 #include "board.h"
+#include "network_dns.h"
 #include "ports.h"
 #include "identity.h"
 #include <errno.h>
@@ -292,29 +293,34 @@ static bool start_tcp(int fd, const struct sockaddr *peer, socklen_t len)
 
 int ports_tcp_connect_on(const char *host, uint16_t port, uint8_t uplink)
 {
-    board_ipv4_path_t path;
-    struct ifreq interface;
-    if (!board_uplink_path(uplink, &path) || !board_uplink_interface(uplink, &interface)) return -1;
-    struct sockaddr_in local = {.sin_family = AF_INET, .sin_addr.s_addr = path.address};
+    network_route_t route;
+    if (!network_route_read(uplink, &route)) return -1;
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
     char service[6];
     snprintf(service, sizeof(service), "%u", (unsigned)port);
     struct addrinfo *peers;
-    if (getaddrinfo(host, service, &hints, &peers) != 0) return -1;
+    const network_route_t *previous = network_dns_scope(&route);
+    int status = getaddrinfo(host, service, &hints, &peers);
+    network_dns_scope(previous);
+    if (status != 0) return -1;
     int connected = -1;
     for (struct addrinfo *peer = peers; peer; peer = peer->ai_next) {
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) break;
-        if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &interface, sizeof(interface)) == 0 &&
-            bind(fd, (const struct sockaddr *)&local, sizeof(local)) == 0 &&
-            start_tcp(fd, peer->ai_addr, peer->ai_addrlen)) {
-            connected = fd;
-            break;
-        }
-        close(fd);
+        if (peer->ai_family != AF_INET || peer->ai_addrlen != sizeof(struct sockaddr_in)) continue;
+        connected = network_route_tcp(&route, (const struct sockaddr_in *)peer->ai_addr);
+        if (connected >= 0 || !network_route_current(&route)) break;
     }
     freeaddrinfo(peers);
     return connected;
+}
+
+int network_route_tcp(const network_route_t *route, const struct sockaddr_in *peer)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (network_route_bind(fd, route) && start_tcp(fd, (const struct sockaddr *)peer, sizeof(*peer)) &&
+        network_route_current(route)) return fd;
+    close(fd);
+    return -1;
 }
 
 int ports_tcp_accept(int fd, uint32_t *address)

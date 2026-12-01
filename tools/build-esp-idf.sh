@@ -113,9 +113,14 @@ with open(sys.argv[1]) as file:
 PY
 )
 elf="$CARGO_TARGET_DIR/xtensa-esp32s3-espidf/release/ognivo-puls-g1"
-if "$ppp" && ! grep -Fxq 'CONFIG_LWIP_PPP_SUPPORT=y' "$sdk_build/../sdkconfig"; then
-    printf '%s\n' 'The requested PPP profile did not enable lwIP PPP support.' >&2
-    exit 1
+if "$ppp"; then
+    for option in CONFIG_LWIP_PPP_SUPPORT=y CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y \
+                  CONFIG_LWIP_HOOK_NETCONN_EXT_RESOLVE_CUSTOM=y CONFIG_LWIP_DNS_MAX_HOST_IP=1; do
+        if ! grep -Fxq "$option" "$sdk_build/../sdkconfig"; then
+            printf 'The requested PPP profile lacks %s in the SDK configuration.\n' "$option" >&2
+            exit 1
+        fi
+    done
 fi
 if "$secure_boot"; then
     source "$root/tools/secure-boot-build.sh"

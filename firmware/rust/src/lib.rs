@@ -8,6 +8,7 @@ mod commands;
 mod connections;
 mod crypto;
 mod diagnostics;
+mod dns;
 mod enrollment;
 mod identity;
 mod manifest;

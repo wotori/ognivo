@@ -1,6 +1,7 @@
 #include "board.h"
 #include "diagnostics.h"
 #include "identity.h"
+#include "network_dns.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,8 +49,8 @@ static bool open_relay(const char *host, uint16_t port, const char *path, const 
                        unsigned wait_ms, const char *certificate, const char *key,
                        uint8_t uplink, relay_handles_t *out)
 {
-    struct ifreq interface;
-    if (!board_uplink_interface(uplink, &interface)) return false;
+    network_route_t route;
+    if (!network_route_read(uplink, &route)) return false;
     out->tls = esp_transport_ssl_init();
     if (!out->tls) return false;
     out->websocket = esp_transport_ws_init(out->tls);
@@ -58,12 +59,14 @@ static bool open_relay(const char *host, uint16_t port, const char *path, const 
         esp_transport_ssl_set_client_cert_data(out->tls, certificate, strlen(certificate));
         esp_transport_ssl_set_client_key_data(out->tls, key, strlen(key));
         esp_transport_ws_set_path(out->websocket, path);
-        esp_transport_ssl_set_interface_name(out->tls, &interface);
+        esp_transport_ssl_set_interface_name(out->tls, &route.interface);
+        const network_route_t *previous = network_dns_scope(&route);
         bool connected = esp_transport_ws_set_subprotocol(out->websocket, protocol) == ESP_OK &&
             esp_transport_connect(out->websocket, host, port, wait_ms) == 0;
+        network_dns_scope(previous);
         // ESP-TLS borrows the name. The synchronous connect has applied it to the socket.
         esp_transport_ssl_set_interface_name(out->tls, NULL);
-        if (connected) return true;
+        if (connected && network_route_current(&route)) return true;
     }
     relay_close(out);
     return false;
