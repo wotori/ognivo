@@ -22,9 +22,10 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
-from bench_fleet_config import Fleet, https_host
+from bench_fleet import Fleet, https_host
+from bench_fleet_ota import start as start_bench_ota
 from bench_identity import build
-from bench_probe import Gateway
+from bench_probe import Gateway, read_image
 from meteor_exchange import crc16,exchange_rtu
 from sign_release import sign
 
@@ -404,6 +405,94 @@ async def exercise(tmp):
                 assert final.get("applied_sha256") == fields.get("applied_sha256")
                 assert fetch_image(delivery["body"]["download_token"]) == 403
 
+        # Use the bench workflow against real Fleet HTTPS and a simulated physical gateway.
+        destination = read_image(image)
+        running = destination | {"build_id": "0011223344556677", "sha256": "1" * 64}
+        device_config = {"active_revision": 0, "active_config": config}
+        before = reported | {
+            "fw_version": running["version"], "build_id": running["build_id"], "active_slot": "ota_0",
+            "active_config_revision": 0, "link": "online", "time_quality": "trusted",
+            "free_internal_bytes": 50000, "minimum_internal_bytes": 45000, "free_psram_bytes": 90000,
+        }
+
+        class LocalGateway:
+            status = before
+            result = None
+
+            def login(self, password):
+                assert password == "bench-only"
+
+            def request(self, method, path, status):
+                assert method == "GET" and status == 200
+                if path == "/api/v1/status":
+                    return self.status, {}
+                if path == "/api/v1/config":
+                    return device_config, {"ETag": '"0"'}
+                assert self.result and path == f"/api/v1/jobs/{self.result['job_id']}"
+                return self.result | {"kind": "firmware_update"}, {}
+
+        local = LocalGateway()
+        ota_evidence = tmp / "fleet-ota.jsonl"
+        bench_access = jwt(issuer, "bench", "gateway.read gateway.update")
+
+        def run_ota_bench():
+            with Gateway(https_host(url.removesuffix("/api/v1/devices")), d/"ca.pem") as gateway:
+                fleet = Fleet(gateway, uuid.UUID(device), bench_access, kind="firmware_update")
+                with ota_evidence.open("x") as evidence:
+                    start_bench_ota(fleet, local, "bench-only", running, destination,
+                                    release_id, "succeeded", 12, evidence)
+
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as device_ws:
+            sid = await ready(device_ws, durable=True, ota_rebind=True, ota_proof=True)
+            await device_ws.send(json.dumps(env("heartbeat", {
+                "status": before, "config": device_config,
+            }) | {"session_id": sid}))
+            assert json.loads(await device_ws.recv())["type"] == "status"
+            bench_task = asyncio.create_task(asyncio.to_thread(run_ota_bench))
+            for _ in range(100):
+                if bench_task.done():
+                    await bench_task
+                lines = ota_evidence.read_text().splitlines() if ota_evidence.exists() else []
+                if lines:
+                    bench_job = json.loads(lines[0])["job_id"]
+                    if http("GET", f"/{device}/jobs/{bench_job}")[0] == 200:
+                        break
+                await asyncio.sleep(.025)
+            else:
+                raise AssertionError("bench did not queue the verified release")
+            await device_ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
+            assert json.loads(await device_ws.recv())["type"] == "status"
+            command = json.loads(await asyncio.wait_for(device_ws.recv(), 4))
+            assert command["type"] == "ota.start" and command["id"] == bench_job
+            assert fetch_image(command["body"]["download_token"]) == 200
+            await device_ws.send(json.dumps(env("heartbeat", {"firmware_job": {
+                "job_id": bench_job, "state": "rebooting",
+            }}) | {"session_id": sid}))
+            assert json.loads(await device_ws.recv())["type"] == "status"
+
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as rebooted:
+            local.status = before | {
+                "fw_version": destination["version"], "build_id": destination["build_id"], "active_slot": "ota_1",
+            }
+            local.result = {"job_id": bench_job, "state": "succeeded", "active_slot": "ota_1",
+                            "applied_sha256": destination["sha256"], "applied_version": destination["version"]}
+            packet = hello | {"id": str(uuid.uuid4()), "body": hello["body"] | {
+                "boot_id": str(uuid.uuid4()), "fw_version": destination["version"],
+                "build_id": destination["build_id"], "capabilities": [
+                    "remote_config", "durable_jobs", "ota_download_rebind", "ota_applied_sha256",
+                ],
+            }}
+            await rebooted.send(json.dumps(packet))
+            sid = json.loads(await rebooted.recv())["session_id"]
+            await rebooted.send(json.dumps(env("heartbeat", {
+                "status": local.status, "config": device_config, "firmware_job": local.result,
+            }) | {"session_id": sid}))
+            assert json.loads(await rebooted.recv())["type"] == "status"
+            await asyncio.wait_for(bench_task, 8)
+        result = json.loads(ota_evidence.read_text().splitlines()[-1])
+        assert result["type"] == "result" and result["applied_sha256"] == destination["sha256"]
+        assert result["slot"] == "ota_1" and result["revision"] == 0
+
         p.terminate();p.wait(4);p,url,wsurl=start()
         assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"
         assert http("GET",path)[1]["desired_revision"]==1
@@ -453,12 +542,12 @@ async def exercise(tmp):
 
             def job(id):
                 with Gateway(fleet_host, d/"ca.pem") as gateway:
-                    return Fleet(gateway, uuid.UUID(device), user).job(id)
+                    return Fleet(gateway, uuid.UUID(device), user, kind="config").job(id)
 
             async def start_config(revision, active_config, candidate):
                 trial = str(uuid.uuid4())
                 with Gateway(fleet_host, d/"ca.pem") as gateway, tempfile.TemporaryFile(mode="w+") as evidence:
-                    fleet = Fleet(gateway, uuid.UUID(device), user)
+                    fleet = Fleet(gateway, uuid.UUID(device), user, kind="config")
                     fleet_config, headers = fleet.config()
                     assert headers["ETag"] == f'"{fleet_config["desired_revision"]}"'
                     fleet.submit("PUT", "/config", trial, body | {"base_revision": revision, "config": candidate},
@@ -501,7 +590,8 @@ async def exercise(tmp):
             confirmation = {"kind": "config.confirm", "target_job_id": trial,
                             "config_revision": 1, "expires_at": body["expires_at"]}
             with Gateway(fleet_host, d/"ca.pem") as gateway, tempfile.TemporaryFile(mode="w+") as evidence:
-                Fleet(gateway, uuid.UUID(device), user).submit("POST", "/commands", confirm, confirmation, evidence)
+                Fleet(gateway, uuid.UUID(device), user, kind="config").submit(
+                    "POST", "/commands", confirm, confirmation, evidence)
             await observe(trial_job_id=trial, trial=applied)
             assert json.loads(await ws.recv())["id"] == confirm
             await reply(confirm, "succeeded", 1)

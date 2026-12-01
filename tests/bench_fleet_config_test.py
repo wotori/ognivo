@@ -102,7 +102,7 @@ class BenchFixture:
 
 class FleetConfigTest(unittest.TestCase):
     def run_probe(self, fixture, outcome):
-        fleet = bench.Fleet(fixture, DEVICE, "fleet-secret")
+        fleet = bench.Fleet(fixture, DEVICE, "fleet-secret", kind="config")
         with TemporaryFile(mode="w+") as output, patch.object(bench, "sleep", fixture.sleep), patch.object(
             bench, "monotonic", lambda: fixture.now
         ):
@@ -145,7 +145,7 @@ class FleetConfigTest(unittest.TestCase):
     def test_fleet_rejects_unauthorized_submission_immediately(self):
         access = Mock()
         access.request.side_effect = HttpStatus("PUT", "/config", 403)
-        fleet = bench.Fleet(access, DEVICE, "fleet-secret")
+        fleet = bench.Fleet(access, DEVICE, "fleet-secret", kind="config")
         with self.assertRaises(HttpStatus):
             fleet.submit("PUT", "/config", "job", {}, None)
 

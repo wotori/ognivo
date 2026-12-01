@@ -28,6 +28,10 @@ def fingerprint(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def config_hash(config):
+    return fingerprint(json.dumps(config, sort_keys=True).encode())
+
+
 def read_image(path):
     return describe_image(path.read_bytes())
 
@@ -213,7 +217,7 @@ def snapshot(gateway, expected):
         "hw_revision": status["hw_revision"],
         "slot": status["active_slot"],
         "revision": revision,
-        "config": fingerprint(json.dumps(config["active_config"], sort_keys=True).encode()),
+        "config": config_hash(config["active_config"]),
         "memory": {key: status[key] for key in (
             "free_internal_bytes", "minimum_internal_bytes", "free_psram_bytes",
         )},

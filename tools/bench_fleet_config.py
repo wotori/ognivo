@@ -2,42 +2,23 @@
 
 import argparse
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 from getpass import getpass
 from http.client import HTTPException
 from ipaddress import IPv4Address, IPv4Network
-import json
 from pathlib import Path
 import ssl
 import sys
 from time import monotonic, sleep
-from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from bench_probe import Gateway, HttpStatus, fingerprint, read_image
+from bench_fleet import Fleet, expiry, https_host
+from bench_probe import Gateway, HttpStatus, config_hash, fingerprint, read_image
 from bench_soak import append, error_code
 
 TRANSPORT_ERRORS = (OSError, HTTPException)
 TERMINAL = {"succeeded", "rolled_back", "cancelled", "failed", "expired", "unknown_outcome"}
 CONFIG = "/api/v1/config"
 STATUS = "/api/v1/status"
-
-
-def https_host(url):
-    parsed = urlsplit(url)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-            or parsed.path not in ("", "/") or parsed.query or parsed.fragment
-            or parsed.port == 0):
-        raise ValueError("expected an HTTPS origin")
-    return parsed.netloc
-
-
-def expiry(seconds):
-    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
-
-
-def config_hash(config):
-    return fingerprint(json.dumps(config, sort_keys=True).encode())
 
 
 def active(snapshot):
@@ -48,41 +29,6 @@ def trial_matches(trial, job, revision, state):
     return (trial.get("job_id"), trial.get("config_revision"), trial.get("state")) == (
         job, revision, state,
     )
-
-
-class Fleet:
-    def __init__(self, gateway, device, token):
-        self.gateway = gateway
-        self.device = device
-        self.path = f"/api/v1/devices/{device}"
-        self.authorization = {"Authorization": "Bearer " + token}
-
-    def request(self, method, route, status, body=None, **headers):
-        return self.gateway.request(
-            method, self.path + route, status, body, headers={**self.authorization, **headers},
-        )
-
-    def config(self):
-        return self.request("GET", "/config", 200)
-
-    def job(self, job):
-        result, _ = self.request("GET", f"/jobs/{job}", 200)
-        if result["job_id"] != job or result["kind"] != "config":
-            raise ValueError("Fleet returned a different job")
-        return result
-
-    def submit(self, method, path, job, body, report, **headers):
-        try:
-            result, _ = self.request(method, path, 202, body, **{"Idempotency-Key": job, **headers})
-        except ssl.SSLError:
-            raise
-        except TRANSPORT_ERRORS as error:
-            # A lost reply does not establish whether Fleet stored the write.
-            self.gateway.connection.close()
-            append(report, "submission_uncertain", job_id=job, code=error_code(error))
-            return
-        if result["job_id"] != job or result["kind"] != "config":
-            raise ValueError("Fleet acknowledged a different job")
 
 
 def local_config(connect, address, password, device, image, slot=None):
@@ -235,7 +181,7 @@ def main():
         with args.out.open("x") as report:
             try:
                 with Gateway(fleet_host, args.fleet_ca, timeout=3) as gateway:
-                    fleet = Fleet(gateway, args.device, getpass("Fleet access token: "))
+                    fleet = Fleet(gateway, args.device, getpass("Fleet access token: "), kind="config")
                     run(fleet, connect, getpass("Gateway admin password: "), image, str(args.from_ip),
                         ethernet, args.outcome, report)
             except (OSError, HTTPException, ValueError, TypeError, KeyError) as error:

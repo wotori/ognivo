@@ -86,37 +86,45 @@ def observe_job(gateway, password, job, deadline, expected, pending, report):
     raise TimeoutError("OTA job did not reach the expected state")
 
 
-def verify_result(gateway, password, baseline, candidate, job, outcome, timeout, report):
-    deadline = monotonic() + timeout
-    terminal = observe_job(
-        gateway, password, job, deadline, {outcome}, {"staged", "rebooting"}, report
-    )
-    image = baseline["image"] if outcome == "rolled_back" else candidate
+def recovered_snapshot(gateway, password, image, deadline):
     while monotonic() < deadline:
         try:
             status, _ = with_session(
                 gateway, password, lambda: gateway.request("GET", "/api/v1/status", 200)
             )
             if (status["link"], status["time_quality"]) == ("online", "trusted"):
-                current = with_session(gateway, password, lambda: snapshot(gateway, image))
-                break
+                return with_session(gateway, password, lambda: snapshot(gateway, image))
         except TRANSPORT_ERRORS as error:
             close_after_transport_error(gateway, error)
         sleep(0.5)
-    else:
-        raise TimeoutError("the gateway did not restore trusted time and its relay session")
+    raise TimeoutError("the gateway did not restore trusted time and its relay session")
 
+
+def verify_recovery(current, baseline, image, terminal, job, outcome, *, require_digest=False):
     if any(current[key] != baseline[key] for key in BASELINE_FIELDS if key != "slot"):
         raise ValueError("the device or confirmed configuration changed during OTA")
     if outcome == "rolled_back":
         verify_rollback({**current, "format": 1, "image": image}, baseline, terminal, job)
-    elif (
+        return
+    digest = terminal.get("applied_sha256", "" if require_digest else image["sha256"])
+    if (
         {current["slot"], baseline["slot"]} != {"ota_0", "ota_1"}
         or terminal["active_slot"] != current["slot"]
         or terminal.get("applied_version") != image["version"]
-        or terminal.get("applied_sha256", image["sha256"]).lower() != image["sha256"]
+        or not isinstance(digest, str)
+        or digest.lower() != image["sha256"]
     ):
         raise ValueError("the reported firmware job does not match the new slot and image")
+
+
+def verify_result(gateway, password, baseline, candidate, job, outcome, timeout, report):
+    deadline = monotonic() + timeout
+    terminal = observe_job(
+        gateway, password, job, deadline, {outcome}, {"staged", "rebooting"}, report
+    )
+    image = baseline["image"] if outcome == "rolled_back" else candidate
+    current = recovered_snapshot(gateway, password, image, deadline)
+    verify_recovery(current, baseline, image, terminal, job, outcome)
     append(report, "result", outcome=outcome, job_id=job, image=image,
            **{key: current[key] for key in BASELINE_FIELDS},
            **({"applied_sha256": terminal["applied_sha256"]} if "applied_sha256" in terminal else {}))
