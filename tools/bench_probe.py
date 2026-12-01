@@ -29,7 +29,10 @@ def fingerprint(data):
 
 
 def read_image(path):
-    image = path.read_bytes()
+    return describe_image(path.read_bytes())
+
+
+def describe_image(image):
     # ESP32-S3 file header, first segment header, then esp_app_desc_t.
     if (
         not 184 <= len(image) <= 0x400000
@@ -62,18 +65,20 @@ class Gateway:
         self.cookie = ""
         self.csrf = ""
 
-    def request(self, method, path, status, payload=None):
-        headers = {"Accept": "application/json"}
+    def request(self, method, path, status, payload=None, *, headers=None):
+        request_headers = {"Accept": "application/json", **(headers or {})}
         if self.cookie:
-            headers["Cookie"] = self.cookie
+            request_headers["Cookie"] = self.cookie
         if method != "GET":
-            headers["Origin"] = self.origin
+            request_headers["Origin"] = self.origin
             if self.csrf:
-                headers["X-CSRF-Token"] = self.csrf
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
+                request_headers["X-CSRF-Token"] = self.csrf
+        if isinstance(payload, bytes):
+            request_headers["Content-Type"] = "application/octet-stream"
+        elif payload is not None:
+            request_headers["Content-Type"] = "application/json"
             payload = json.dumps(payload).encode()
-        self.connection.request(method, path, body=payload, headers=headers)
+        self.connection.request(method, path, body=payload, headers=request_headers)
         response = self.connection.getresponse()
         value = response.read(16385)
         if response.status != status:

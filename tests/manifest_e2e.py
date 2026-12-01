@@ -44,6 +44,7 @@ def run():
             f'gateway-protocol = {{ path = {json.dumps(str(root/"crates/gateway-protocol"))} }}\n'
         )
         (host/"src/lib.rs").write_text(
+            f'#[path = {json.dumps(str(root/"firmware/rust/src/crypto.rs"))}]\nmod crypto;\n'
             f'#[path = {json.dumps(str(root/"firmware/rust/src/manifest.rs"))}]\nmod manifest;\n'
         )
         flags=["-C",f"link-arg={object_file}","-l","dylib=mbedcrypto"]
