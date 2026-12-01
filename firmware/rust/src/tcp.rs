@@ -194,15 +194,17 @@ pub(crate) fn serve_modbus_frames(socket: &Socket, active: impl Fn() -> bool, st
         if !socket.receive_exact(&mut request[6..size]) || !active() {
             break;
         }
-        let Some(lease) = Lease::acquire(2, 250) else {
-            break;
-        };
-        if settings_port_mode(2) != 2 || !active() {
+        let lease = Lease::acquire(2, 250);
+        if !active() {
             break;
         }
-        let count = modbus::tcp_reply(&request[..size], &mut reply);
+        let count = if lease.is_some() && settings_port_mode(2) == 2 {
+            modbus::tcp_reply(&request[..size], &mut reply)
+        } else {
+            modbus::tcp_exception(&request[..size], modbus::PATH_UNAVAILABLE, &mut reply)
+        };
         drop(lease);
-        if !count.is_some_and(|count| socket.send_all(&reply[..count])) {
+        if !active() || !count.is_some_and(|count| socket.send_all(&reply[..count])) {
             break;
         }
     }
@@ -236,8 +238,59 @@ fn serve_raw(socket: &Socket) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::receive_exact;
+pub(crate) mod tests {
+    use super::{receive_exact, serve_modbus_frames, Socket};
+    use std::{cell::RefCell, collections::VecDeque};
+
+    #[derive(Default)]
+    struct MockSocket {
+        incoming: VecDeque<u8>,
+        outgoing: Vec<u8>,
+    }
+
+    thread_local! {
+        static SOCKET: RefCell<MockSocket> = RefCell::new(MockSocket::default());
+    }
+
+    #[no_mangle]
+    extern "C" fn ports_tcp_poll(_: i32, _: u32) -> i32 {
+        -1
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn ports_tcp_recv(_: i32, data: *mut u8, count: usize, _: u32) -> i32 {
+        SOCKET.with_borrow_mut(|socket| {
+            let count = count.min(socket.incoming.len()).min(2);
+            for byte in unsafe { core::slice::from_raw_parts_mut(data, count) } {
+                *byte = socket.incoming.pop_front().unwrap();
+            }
+            count as i32
+        })
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn ports_tcp_send(_: i32, data: *const u8, count: usize) -> i32 {
+        let bytes = unsafe { core::slice::from_raw_parts(data, count) };
+        SOCKET.with_borrow_mut(|socket| socket.outgoing.extend_from_slice(bytes));
+        count as i32
+    }
+
+    #[no_mangle]
+    extern "C" fn ports_tcp_close(_: i32) {}
+
+    pub(crate) fn assert_busy_modbus_keeps_the_tcp_connection_open() {
+        const FRAME: [u8; 12] = [0xa1, 0x25, 0, 0, 0, 6, 1, 6, 0, 20, 0, 42];
+        let mut another = FRAME;
+        another[1] = 0x26;
+        SOCKET.with_borrow_mut(|socket| socket.incoming.extend(FRAME.into_iter().chain(another)));
+        serve_modbus_frames(&Socket(1), || true, false);
+        let replies = SOCKET.with_borrow_mut(|socket| core::mem::take(&mut socket.outgoing));
+        assert_eq!(
+            replies,
+            [0xa1, 0x25, 0, 0, 0, 3, 1, 0x86, 0x0a, 0xa1, 0x26, 0, 0, 0, 3, 1, 0x86, 0x0a]
+        );
+        assert!(crate::serial_io::tests::events().is_empty());
+    }
 
     #[test]
     fn budget_is_shared_across_tcp_fragments() {

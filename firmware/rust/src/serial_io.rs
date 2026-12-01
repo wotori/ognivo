@@ -1,6 +1,9 @@
 use core::ffi::c_int;
 use gateway_core::serial::{LineTiming, RTU_FIRST_BYTE_MS};
 
+const RTU_BUS_WAIT_MS: u32 = 500;
+const RTU_LATE_REPLY_MS: u32 = 500;
+
 #[derive(Default)]
 #[repr(C)]
 struct PortTiming {
@@ -37,6 +40,7 @@ extern "C" {
     fn port_line(port: c_int, line: &mut PortTiming);
     fn port_timeout(port: c_int);
     fn ports_delay(ms: u32);
+    fn esp_timer_get_time() -> i64;
 }
 
 pub fn read(port: c_int, data: &mut [u8], wait_ms: u32) -> Option<usize> {
@@ -76,58 +80,122 @@ pub fn delay(ms: u32) {
     unsafe { ports_delay(ms) };
 }
 
-// Call while holding the port mutex. The worker keeps each buffer until the
-// synchronous ESP-IDF UART operation returns.
-pub fn rtu(port: c_int, request: &[u8], reply: &mut [u8]) -> Option<usize> {
+#[derive(Debug, Eq, PartialEq)]
+pub enum RtuError {
+    Unavailable,
+    UnknownOutcome,
+}
+
+fn wait_for_quiet(port: c_int, gap: u32) -> bool {
+    let end = unsafe { esp_timer_get_time() }.saturating_add(i64::from(RTU_BUS_WAIT_MS) * 1_000);
+    let mut discard = [0];
+    while end.saturating_sub(unsafe { esp_timer_get_time() }) >= i64::from(gap) * 1_000 {
+        match read(port, &mut discard, gap) {
+            Some(0) => return true,
+            Some(_) => (),
+            None => return false,
+        }
+    }
+    false
+}
+
+fn receive_rtu(port: c_int, reply: &mut [u8], gap: u32) -> Option<usize> {
     let (first, rest) = reply.split_first_mut()?;
-    if !flush(port) {
-        return None;
-    }
-    let mut line = PortTiming::default();
-    unsafe { port_line(port, &mut line) };
-    let gap = line.rtu_gap_ms();
-    delay(gap);
-    if !write(port, request) {
-        return None;
-    }
-    if read(port, core::slice::from_mut(first), RTU_FIRST_BYTE_MS) != Some(1) {
+    if read(port, core::slice::from_mut(first), RTU_FIRST_BYTE_MS)? == 0 {
         unsafe { port_timeout(port) };
-        delay(500);
-        flush(port);
         return None;
     }
     let mut received = 1;
     for byte in rest {
-        if read(port, core::slice::from_mut(byte), gap) != Some(1) {
-            break;
+        if read(port, core::slice::from_mut(byte), gap)? == 0 {
+            return Some(received);
         }
         received += 1;
     }
-    Some(received)
+    // A full buffer is a complete frame only if the bus goes quiet next.
+    (read(port, &mut [0], gap) == Some(0)).then_some(received)
+}
+
+// Call while holding the port mutex. The worker keeps each buffer until the
+// synchronous ESP-IDF UART operation returns.
+pub fn rtu(
+    port: c_int,
+    request: &[u8],
+    reply: &mut [u8],
+    validate: impl FnOnce(&[u8]) -> bool,
+) -> Result<usize, RtuError> {
+    let mut line = PortTiming::default();
+    unsafe { port_line(port, &mut line) };
+    let gap = line.rtu_gap_ms();
+    if !line.line().allows_write(request.len()) || !flush(port) || !wait_for_quiet(port, gap) {
+        return Err(RtuError::Unavailable);
+    }
+    if write(port, request) {
+        if let Some(received) = receive_rtu(port, reply, gap) {
+            if validate(&reply[..received]) {
+                return Ok(received);
+            }
+        }
+    }
+    // Hold the UART through the late-response window after an ambiguous exchange.
+    delay(RTU_LATE_REPLY_MS);
+    flush(port);
+    Err(RtuError::UnknownOutcome)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{rtu, PortTiming, RTU_FIRST_BYTE_MS};
-    use std::{collections::VecDeque, sync::Mutex};
+pub(crate) mod tests {
+    use super::{rtu, PortTiming, RtuError, RTU_BUS_WAIT_MS, RTU_FIRST_BYTE_MS, RTU_LATE_REPLY_MS};
+    use std::{cell::RefCell, collections::VecDeque};
 
     #[derive(Debug, PartialEq, Eq)]
-    enum Event {
+    pub(crate) enum Event {
         Flush,
         Delay(u32),
         Write(Vec<u8>),
         Read(u32),
         Timeout,
+        CrcError,
+        VerifiedReply,
     }
 
-    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-    static REPLY: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
+    pub(crate) enum Input {
+        Quiet,
+        Byte(u8),
+        Fault,
+    }
+
+    #[derive(Default)]
+    struct Uart {
+        reads: VecDeque<Input>,
+        events: Vec<Event>,
+        elapsed_us: i64,
+        fail_write: bool,
+    }
+
+    thread_local! {
+        static UART: RefCell<Uart> = RefCell::new(Uart::default());
+    }
+
     const LINE: PortTiming = PortTiming {
         baud: 9_600,
         data_bits: 8,
         parity: 0,
         stop_bits: 1,
     };
+
+    pub(crate) fn input(reads: impl IntoIterator<Item = Input>) {
+        UART.with_borrow_mut(|uart| uart.reads.extend(reads));
+    }
+
+    pub(crate) fn events() -> Vec<Event> {
+        UART.with_borrow_mut(|uart| core::mem::take(&mut uart.events))
+    }
+
+    #[no_mangle]
+    extern "C" fn esp_timer_get_time() -> i64 {
+        UART.with_borrow(|uart| uart.elapsed_us)
+    }
 
     #[no_mangle]
     extern "C" fn port_line(_: i32, out: &mut PortTiming) {
@@ -136,71 +204,143 @@ mod tests {
 
     #[no_mangle]
     extern "C" fn ports_delay(ms: u32) {
-        EVENTS.lock().unwrap().push(Event::Delay(ms));
+        UART.with_borrow_mut(|uart| {
+            uart.elapsed_us += i64::from(ms) * 1_000;
+            uart.events.push(Event::Delay(ms));
+        });
     }
 
     #[no_mangle]
     extern "C" fn port_flush_input(_: i32) -> i32 {
-        EVENTS.lock().unwrap().push(Event::Flush);
+        UART.with_borrow_mut(|uart| uart.events.push(Event::Flush));
         0
     }
 
     #[no_mangle]
     unsafe extern "C" fn port_write(_: i32, data: *const u8, size: usize) -> i32 {
-        let written = core::slice::from_raw_parts(data, size).to_vec();
-        EVENTS.lock().unwrap().push(Event::Write(written));
-        size as i32
+        let written = unsafe { core::slice::from_raw_parts(data, size) }.to_vec();
+        UART.with_borrow_mut(|uart| {
+            uart.events.push(Event::Write(written));
+            if uart.fail_write {
+                -1
+            } else {
+                size as i32
+            }
+        })
     }
 
     #[no_mangle]
     unsafe extern "C" fn port_read(_: i32, data: *mut u8, size: usize, ms: u32) -> i32 {
-        EVENTS.lock().unwrap().push(Event::Read(ms));
-        if size == 1 {
-            if let Some(byte) = REPLY.lock().unwrap().pop_front() {
-                *data = byte;
-                return 1;
-            }
+        if size != 1 {
+            return -1;
         }
-        0
+        UART.with_borrow_mut(|uart| {
+            uart.events.push(Event::Read(ms));
+            match uart.reads.pop_front().unwrap_or(Input::Quiet) {
+                Input::Byte(byte) => {
+                    uart.elapsed_us += 1_000;
+                    unsafe { *data = byte };
+                    1
+                }
+                Input::Quiet => {
+                    uart.elapsed_us += i64::from(ms) * 1_000;
+                    0
+                }
+                Input::Fault => -1,
+            }
+        })
     }
 
     #[no_mangle]
     extern "C" fn port_timeout(_: i32) {
-        EVENTS.lock().unwrap().push(Event::Timeout);
+        UART.with_borrow_mut(|uart| uart.events.push(Event::Timeout));
+    }
+
+    #[no_mangle]
+    extern "C" fn port_crc_error(_: i32) {
+        UART.with_borrow_mut(|uart| uart.events.push(Event::CrcError));
+    }
+
+    #[no_mangle]
+    extern "C" fn port_modbus_reply(_: i32) {
+        UART.with_borrow_mut(|uart| uart.events.push(Event::VerifiedReply));
     }
 
     #[test]
-    fn rtu_observes_silence_caps_the_reply_and_drains_on_timeout() {
+    fn discards_late_bytes_before_transmitting_and_waits_at_the_frame_limit() {
         let request = [0x01, 0x04, 0x00];
         let gap = LINE.rtu_gap_ms();
         let mut reply = [0; 2];
-        REPLY.lock().unwrap().extend([0x01, 0x04, 0x02]);
-        assert_eq!(rtu(2, &request, &mut reply), Some(2));
+        input([
+            Input::Byte(0x77),
+            Input::Byte(0x88),
+            Input::Quiet,
+            Input::Byte(0x01),
+            Input::Byte(0x04),
+            Input::Quiet,
+        ]);
+        assert_eq!(rtu(2, &request, &mut reply, |_| true), Ok(2));
         assert_eq!(reply, [0x01, 0x04]);
-        assert_eq!(REPLY.lock().unwrap().pop_front(), Some(0x02));
         assert_eq!(
-            core::mem::take(&mut *EVENTS.lock().unwrap()),
+            events(),
             [
                 Event::Flush,
-                Event::Delay(gap),
+                Event::Read(gap),
+                Event::Read(gap),
+                Event::Read(gap),
                 Event::Write(request.to_vec()),
                 Event::Read(RTU_FIRST_BYTE_MS),
                 Event::Read(gap),
+                Event::Read(gap),
             ]
         );
+    }
 
-        assert_eq!(rtu(2, &request, &mut reply), None);
+    #[test]
+    fn reports_overflow_timeout_and_io_error_as_ambiguous_without_retransmitting() {
+        let request = [1, 4, 0];
+        let mut reply = [0; 2];
+        for reads in [
+            vec![Input::Quiet, Input::Byte(1), Input::Byte(4), Input::Byte(2)],
+            vec![Input::Quiet, Input::Quiet],
+            vec![Input::Quiet, Input::Byte(1), Input::Fault],
+        ] {
+            input(reads);
+            assert_eq!(
+                rtu(2, &request, &mut reply, |_| panic!("invalid frame")),
+                Err(RtuError::UnknownOutcome)
+            );
+            let events = events();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, Event::Write(_)))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                &events[events.len() - 2..],
+                &[Event::Delay(RTU_LATE_REPLY_MS), Event::Flush]
+            );
+        }
+
+        UART.with_borrow_mut(|uart| uart.fail_write = true);
         assert_eq!(
-            core::mem::take(&mut *EVENTS.lock().unwrap()),
-            [
-                Event::Flush,
-                Event::Delay(gap),
-                Event::Write(request.to_vec()),
-                Event::Read(RTU_FIRST_BYTE_MS),
-                Event::Timeout,
-                Event::Delay(500),
-                Event::Flush,
-            ]
+            rtu(2, &request, &mut reply, |_| panic!("no reply expected")),
+            Err(RtuError::UnknownOutcome)
         );
+        assert!(!events().contains(&Event::Read(RTU_FIRST_BYTE_MS)));
+    }
+
+    #[test]
+    fn continuously_busy_bus_is_bounded_and_transmits_nothing() {
+        input((0..RTU_BUS_WAIT_MS).map(|_| Input::Byte(0)));
+        assert_eq!(
+            rtu(2, &[1, 4, 0], &mut [0; 2], |_| true),
+            Err(RtuError::Unavailable)
+        );
+        let events = events();
+        assert!(!events.iter().any(|event| matches!(event, Event::Write(_))));
+        assert!(events.len() <= RTU_BUS_WAIT_MS as usize);
     }
 }

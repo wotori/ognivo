@@ -81,6 +81,7 @@ mod tests {
     fn a_failed_acquisition_keeps_the_current_owners_locked() {
         let serial = Lease::acquire(2, 0).unwrap();
         assert!(Lease::acquire(2, 0).is_none());
+        crate::tcp::tests::assert_busy_modbus_keeps_the_tcp_connection_open();
         assert!(Maintenance::acquire(0).is_none());
         assert_eq!(LOCKS.load(Ordering::Relaxed), 0b100);
         drop(serial);

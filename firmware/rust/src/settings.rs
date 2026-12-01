@@ -611,6 +611,7 @@ mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     static LOCKED: AtomicBool = AtomicBool::new(false);
+    static SNAPSHOT_LOCKED: AtomicBool = AtomicBool::new(false);
 
     #[no_mangle]
     extern "C" fn settings_lock(_: u32) -> bool {
@@ -620,6 +621,16 @@ mod tests {
     #[no_mangle]
     extern "C" fn settings_unlock() {
         assert!(LOCKED.swap(false, Ordering::Relaxed));
+    }
+
+    #[no_mangle]
+    extern "C" fn settings_snapshot_lock() {
+        assert!(!SNAPSHOT_LOCKED.swap(true, Ordering::Relaxed));
+    }
+
+    #[no_mangle]
+    extern "C" fn settings_snapshot_unlock() {
+        assert!(SNAPSHOT_LOCKED.swap(false, Ordering::Relaxed));
     }
 
     #[test]

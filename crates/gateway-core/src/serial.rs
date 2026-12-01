@@ -255,10 +255,10 @@ impl LineTiming {
     }
 
     pub fn rtu_gap_ms(&self) -> u32 {
+        // Дополнительный тик учитывает округление ожидания FreeRTOS.
         if self.baud > 19_200 {
-            return 2;
+            return 3;
         }
-        // Дополнительный тик учитывает округление vTaskDelay до границы текущего тика.
         (3500 * self.bits()).div_ceil(self.baud.max(1)) + 1
     }
 
@@ -293,6 +293,6 @@ mod timing_tests {
         assert_eq!(line.rtu_gap_ms(), 118);
         assert!(!line.allows_write(4096));
         line.baud = 115200;
-        assert_eq!(line.rtu_gap_ms(), 2);
+        assert_eq!(line.rtu_gap_ms(), 3);
     }
 }
