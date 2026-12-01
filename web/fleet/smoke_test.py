@@ -241,6 +241,9 @@ def main():
             body = request.post_data_json
             assert body["base_revision"] == 2
             assert body["config"]["ports"]["rs232"]["baud_rate"] == 19200
+            assert body["config"]["connections"][0]["frame"] == {
+                "idle_ms": 150, "max_bytes": 256, "max_wait_ms": 1500, "delimiter_hex": "0d0a",
+            }
             assert body["config"]["connections"][0]["serial"] == {
                 "rx": {"baud_rate": 9600, "data_bits": 8, "parity": "none", "stop_bits": 1},
                 "tx": {"baud_rate": 4800, "data_bits": 7, "parity": "odd", "stop_bits": 2},
@@ -415,6 +418,8 @@ def main():
             page.get_by_text("Профили TCP для приборов").click()
             page.locator('[name="tcp0.mode"]').select_option("client")
             page.locator('[name="tcp0.addresses"]').fill("meter.test:4201")
+            page.locator('[name="tcp0.max_wait_ms"]').fill("1500")
+            page.locator('[name="tcp0.delimiter_hex"]').fill("0d0a")
             page.locator('[name="tcp0.serial"]').check()
             page.locator('[name="tcp0.tx.baud_rate"]').fill("4800")
             page.locator('[name="tcp0.tx.data_bits"]').select_option("7")
@@ -426,6 +431,7 @@ def main():
             page.locator('[name="tcp1.identity"]').select_option("hex")
             page.locator('[name="tcp1.identification_hex"]').fill("01a2")
             assert page.locator('[name="tcp1.max_bytes"]').is_hidden()
+            assert page.locator('[name="tcp1.delimiter_hex"]').count() == 0
             apply = page.get_by_role("button", name="Применить на 90 секунд")
             apply.click()
             page.get_by_text("Устройство уже выполняет работу. Повторите позже.").wait_for()

@@ -9,9 +9,10 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
 use gateway_core::connection::{
-    Address, Connection, Protocol, SocketBudget, Transport, WakeError, Wakes, MAX_CONNECTIONS,
-    MAX_RAW_FRAME,
+    Address, Connection, Protocol, RawFrame, SocketBudget, Transport, WakeError, Wakes,
+    MAX_CONNECTIONS, MAX_RAW_FRAME,
 };
+use gateway_core::packetizer::Packetizer;
 use gateway_protocol::wss::Port;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -290,13 +291,18 @@ fn raw(
         return;
     }
 
+    let default_frame = RawFrame::default();
+    let Some(mut packetizer) = Packetizer::new(profile.frame.as_ref().unwrap_or(&default_frame))
+    else {
+        return;
+    };
     let source = feed.source();
+    let send = |frame: &[u8]| {
+        source.publish(frame);
+        socket.send_all(frame)
+    };
     set_state(index, State::Online);
-    let framing = profile.frame.unwrap_or_default();
-    let cap = framing.max_bytes as usize;
     let mut incoming = [0; 256];
-    let mut packet = [0; MAX_RAW_FRAME];
-    let (mut used, mut last_byte) = (0, 0);
     while active() {
         match socket.receive(&mut incoming, 0) {
             -2 => (),
@@ -312,27 +318,18 @@ fn raw(
             }
             _ => return,
         }
-        let Some(count) = serial_io::read(uart, &mut packet[used..cap], 0) else {
+        if !packetizer.flush_age(tcp::now(), send) {
+            return;
+        }
+        let Some(count) = serial_io::read(uart, packetizer.writable(), 0) else {
             return;
         };
         let now = tcp::now();
-        if count != 0 {
-            used += count;
-            last_byte = now;
-        }
-        if framing.ready(used, now.saturating_sub(last_byte)) {
-            source.publish(&packet[..used]);
-            if !socket.send_all(&packet[..used]) {
-                return;
-            }
-            used = 0;
+        if !packetizer.commit(count, now, send) {
+            return;
         }
         if count == 0 {
-            serial_io::delay(if used == 0 {
-                10
-            } else {
-                u32::from(framing.idle_ms.clamp(1, 10))
-            });
+            serial_io::delay(packetizer.poll_delay_ms(now));
         }
     }
 }

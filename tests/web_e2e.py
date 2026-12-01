@@ -70,7 +70,8 @@ def mocked(route):
                 {"enabled": True, "port": "rs232", "protocol": "raw",
                  "transport": {"mode": "client", "addresses": [{"host": "one.test", "port": 4201},
                      {"host": "two.test", "port": 4202}]}, "utc_hours": [8, 18],
-                 "frame": {"idle_ms": 150, "max_bytes": 768}, "serial": LINE_OVERRIDE,
+                 "frame": {"idle_ms": 150, "max_bytes": 768, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
+                 "serial": LINE_OVERRIDE,
                  "eldis_serial_hex": {"serial_number": 305419896,
                      "custom_id_hex": "00000000000000000000000000000002"}},
                 {"enabled": True, "port": "rs485", "protocol": "modbus_tcp",
@@ -135,6 +136,8 @@ def main():
             first.locator('[name=addresses]').fill("one.test:4201\ntwo.test:4202")
             first.locator('[name=utcHours]').fill("8, 18")
             first.locator('[name=maxBytes]').fill("768")
+            first.locator('[name=maxWaitMs]').fill("1500")
+            first.locator('[name=delimiterHex]').fill("0d0a")
             first.locator('[name=serial]').check()
             first.locator('[name=txBaud]').fill("19200")
             first.locator('[name=txBits]').select_option("7")
@@ -194,6 +197,8 @@ def main():
             assert page.locator("#sht30interval").input_value() == "0"
             assert first.locator('[name=identityMode]').input_value() == "eldis"
             assert first.locator('[name=eldisSerial]').input_value() == "305419896"
+            assert first.locator('[name=maxWaitMs]').input_value() == "1500"
+            assert first.locator('[name=delimiterHex]').input_value() == "0d0a"
             assert first.locator('[name=txBaud]').input_value() == "19200"
             assert first.locator('[name=txParity]').input_value() == "even"
             assert second.locator('[name=port]').input_value() == "rs485"

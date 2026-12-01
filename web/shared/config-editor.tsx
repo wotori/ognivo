@@ -100,10 +100,17 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
       if (formData.has(key("serial"))) {
         profile.serial = { rx: format(key("rx")), tx: format(key("tx")) };
       }
+      const maxBytes = integer(key("max_bytes"), 1, 1024);
+      const delimiter = get(key("delimiter_hex"));
+      if (delimiter && delimiter.length > maxBytes * 2) {
+        throw new FieldError(key("delimiter_hex"), "Разделитель должен помещаться в пакет.");
+      }
       profile.frame = {
         ...original?.frame,
         idle_ms: integer(key("idle_ms"), 0, 1000),
-        max_bytes: integer(key("max_bytes"), 1, 1024),
+        max_bytes: maxBytes,
+        max_wait_ms: get(key("max_wait_ms")) ? integer(key("max_wait_ms"), 1, 60_000) : undefined,
+        delimiter_hex: delimiter || undefined,
       };
     }
     if (protocol !== "modbus_tcp") {
@@ -263,6 +270,8 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
           <div className="field-grid">
             <label>Пауза сборки пакета, мс <input name={name("idle_ms")} type="number" min={0} max={1000} defaultValue={initial?.frame?.idle_ms ?? 150} required /></label>
             <label>Максимум байт в пакете <input name={name("max_bytes")} type="number" min={1} max={1024} defaultValue={initial?.frame?.max_bytes ?? 256} required /></label>
+            <label>Максимальное время сборки, мс <input name={name("max_wait_ms")} type="number" min={1} max={60000} defaultValue={initial?.frame?.max_wait_ms} /></label>
+            <label>Разделитель кадра, HEX <input name={name("delimiter_hex")} maxLength={32} pattern="([0-9a-fA-F]{2}){1,16}" defaultValue={initial?.frame?.delimiter_hex} /></label>
           </div>
         </>}
         {protocol === "raw_monitor" && <p>Получает данные от прозрачного профиля на том же порту. Передача команд в UART отключена.</p>}

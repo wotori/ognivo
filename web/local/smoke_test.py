@@ -126,7 +126,8 @@ def main():
             assert state["candidate"]["connections"][0] == {
                 "enabled": True, "port": "rs232", "protocol": "raw",
                 "transport": {"mode": "client", "addresses": [{"host": "meter.test", "port": 4002}]},
-                "frame": {"idle_ms": 150, "max_bytes": 256}, "utc_hours": [9, 10],
+                "frame": {"idle_ms": 150, "max_bytes": 256, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
+                "utc_hours": [9, 10],
                 "identification_hex": "aa52", "serial": LINE_OVERRIDE,
             }
             assert state["candidate"]["connections"][1:] == RESERVE_PROFILES
@@ -232,6 +233,8 @@ def main():
             page.locator('[name="tcp0.hours"]').fill("9, 10")
             page.locator('[name="tcp0.identity"]').select_option("hex")
             page.locator('[name="tcp0.identification_hex"]').fill("aa52")
+            page.locator('[name="tcp0.max_wait_ms"]').fill("1500")
+            page.locator('[name="tcp0.delimiter_hex"]').fill("0d0a")
             page.locator('[name="tcp0.serial"]').check()
             page.locator('[name="tcp0.tx.baud_rate"]').fill("19200")
             page.locator('[name="tcp0.tx.data_bits"]').select_option("7")
@@ -265,6 +268,8 @@ def main():
             page.get_by_text("Настройки подтверждены.").wait_for()
             assert page.locator('[name="rs232.baud_rate"]').input_value() == "19200"
             assert page.locator('[name="sht30_interval_seconds"]').input_value() == "30"
+            assert page.locator('[name="tcp0.max_wait_ms"]').input_value() == "1500"
+            assert page.locator('[name="tcp0.delimiter_hex"]').input_value() == "0d0a"
             assert page.locator('[name="tcp0.tx.baud_rate"]').input_value() == "19200"
             assert page.locator('[name="tcp0.tx.parity"]').input_value() == "even"
             assert page.locator('[name="tcp7.addresses"]').input_value() == "reserve-8.test:4201"

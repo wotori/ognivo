@@ -10,6 +10,7 @@ pub const MAX_WAKE_SECONDS: i64 = 300;
 pub const MAX_DIRECT_SOCKETS: u8 = 8;
 pub const MAX_ADDRESSES: usize = 8;
 pub const MAX_RAW_FRAME: usize = 1024;
+const MAX_RAW_DELIMITER_BYTES: usize = 16;
 pub const MAX_PREAMBLE_BYTES: usize = 192;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,11 +59,15 @@ pub struct Address {
     pub port: u16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawFrame {
     pub idle_ms: u16,
     pub max_bytes: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_ms: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter_hex: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,10 +126,15 @@ impl EldisSerialHex {
 }
 
 impl RawFrame {
-    /// A packet is complete at the configured size or after a quiet line.
-    pub fn ready(self, buffered: usize, idle_us: i64) -> bool {
-        buffered > 0
-            && (buffered >= self.max_bytes as usize || idle_us >= i64::from(self.idle_ms) * 1000)
+    pub(crate) fn valid(&self) -> bool {
+        let capacity = usize::from(self.max_bytes);
+        self.idle_ms <= 1000
+            && (1..=MAX_RAW_FRAME).contains(&capacity)
+            && self.max_wait_ms.is_none_or(|ms| (1..=60_000).contains(&ms))
+            && self
+                .delimiter_hex
+                .as_deref()
+                .is_none_or(|hex| valid_hex(hex, capacity.min(MAX_RAW_DELIMITER_BYTES)))
     }
 }
 
@@ -133,6 +143,8 @@ impl Default for RawFrame {
         Self {
             idle_ms: 150,
             max_bytes: 256,
+            max_wait_ms: None,
+            delimiter_hex: None,
         }
     }
 }
@@ -241,11 +253,10 @@ impl Connection {
             {
                 return false;
             }
-        } else if self.frame.is_some_and(|f| {
-            f.idle_ms > 1000 || !(1..=MAX_RAW_FRAME).contains(&(f.max_bytes as usize))
-        }) || self
-            .serial
-            .is_some_and(|line| !line.rx.valid() || !line.tx.valid())
+        } else if self.frame.as_ref().is_some_and(|frame| !frame.valid())
+            || self
+                .serial
+                .is_some_and(|line| !line.rx.valid() || !line.tx.valid())
             || self
                 .identification_hex
                 .as_deref()
@@ -514,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn respects_clock_schedule_and_raw_frame_boundaries() {
+    fn respects_clock_schedule() {
         let mut profile = raw();
         assert!(!profile.scheduled(None));
         assert!(!profile.scheduled(Some(7 * 3600 + 3599)));
@@ -524,14 +535,45 @@ mod tests {
         assert!(profile.scheduled(None));
         profile.enabled = false;
         assert!(!profile.scheduled(None));
+    }
 
-        let frame = profile.frame.unwrap();
-        assert!(!frame.ready(0, 151_000));
-        assert!(!frame.ready(255, 149_999));
-        assert!(frame.ready(1, 150_000));
-        assert!(frame.ready(256, 0));
+    #[test]
+    fn validates_raw_frame_options_and_preserves_legacy_json() {
+        let mut profile = raw();
+        assert_eq!(
+            to_value(&profile.frame).unwrap(),
+            json!({"idle_ms": 150, "max_bytes": 256})
+        );
         assert_eq!(decode_hex("0002bD00").unwrap(), [0, 2, 0xbd, 0]);
         assert_eq!(decode_hex("01x"), None);
+
+        let mut frame = RawFrame {
+            max_wait_ms: Some(60_000),
+            delimiter_hex: Some("0d0A".into()),
+            ..RawFrame::default()
+        };
+        profile.frame = Some(frame.clone());
+        assert!(profile.valid());
+        assert_eq!(
+            from_value::<Connection>(to_value(&profile).unwrap()).unwrap(),
+            profile
+        );
+
+        for hex in ["", "f", "fg", "00112233445566778899aabbccddeeff00"] {
+            frame.delimiter_hex = Some(hex.into());
+            profile.frame = Some(frame.clone());
+            assert!(!profile.valid(), "{hex}");
+        }
+        frame.delimiter_hex = Some("0d0a".into());
+        frame.max_bytes = 1;
+        profile.frame = Some(frame.clone());
+        assert!(!profile.valid());
+        frame.max_bytes = 2;
+        for ms in [0, 60_001] {
+            frame.max_wait_ms = Some(ms);
+            profile.frame = Some(frame.clone());
+            assert!(!profile.valid(), "{ms}");
+        }
     }
 
     #[test]

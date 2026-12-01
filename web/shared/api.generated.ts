@@ -1148,6 +1148,10 @@ export interface components {
             frame?: {
                 idle_ms: number;
                 max_bytes: number;
+                /** @description Максимальное время сборки от первого байта UART, если включено. */
+                max_wait_ms?: number;
+                /** @description Двоичный разделитель. Передаётся вместе с кадром и должен помещаться в max_bytes. */
+                delimiter_hex?: string;
             };
             /** @description Форматы UART для прозрачного TCP. Без переопределения действует формат физического порта. */
             serial?: {

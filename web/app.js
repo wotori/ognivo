@@ -92,6 +92,7 @@ function drawProfile(group,c) {
   f.tcpPort.value=t?.tcp_port??"";f.sources.value=(t?.allowed_sources||[]).join(", ");
   f.utcHours.value=(c?.utc_hours||[]).join(", ");
   f.idleMs.value=c?.frame?.idle_ms??150;f.maxBytes.value=c?.frame?.max_bytes??256;
+  f.maxWaitMs.value=c?.frame?.max_wait_ms??"";f.delimiterHex.value=c?.frame?.delimiter_hex??"";
   f.serial.checked=!!c?.serial;
   for(const direction of ["rx","tx"]) {
     const format=c?.serial?.[direction];
@@ -130,6 +131,8 @@ function readProfile(group) {
       c.serial={rx:format("rx"),tx:format("tx")};
     }
     c.frame={idle_ms:Number(f.idleMs.value),max_bytes:Number(f.maxBytes.value)};
+    if(f.maxWaitMs.value) c.frame.max_wait_ms=Number(f.maxWaitMs.value);
+    if(f.delimiterHex.value) c.frame.delimiter_hex=f.delimiterHex.value;
   }
   if(c.protocol!=="modbus_tcp") {
     if(f.identityMode.value==="hex") c.identification_hex=f.identification.value.trim();

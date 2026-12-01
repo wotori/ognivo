@@ -64,6 +64,8 @@
 </div>
 <label>Тишина перед отправкой пакета, мс<input name="idleMs" type="number" min="0" max="1000" value="150"></label>
 <label>Максимум данных в пакете, байт<input name="maxBytes" type="number" min="1" max="1024" value="256"></label>
+<label>Максимальное время сборки, мс<input name="maxWaitMs" type="number" min="1" max="60000"></label>
+<label>Разделитель кадра, HEX<input name="delimiterHex" maxlength="32" pattern="([0-9a-fA-F]{2}){1,16}"></label>
 </div>
 <label>Идентификация<select name="identityMode">
 <option value="">Без преамбулы</option><option value="hex">Готовая преамбула (HEX)</option>
