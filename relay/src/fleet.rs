@@ -350,7 +350,8 @@ impl Fleet {
         &self,
         id: Uuid,
         generation: Uuid,
-        report: JobReport,
+        mut report: JobReport,
+        require_digest: bool,
     ) -> Result<(), Error> {
         let key = Uuid::parse_str(&report.job_id)?;
         if !matches!(
@@ -365,10 +366,11 @@ impl Fleet {
         ) {
             return Err("invalid update state".into());
         }
-        let result = serde_json::to_value(report)?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ownership::require(&tx, id, generation)?;
+        validate_ota_success(&tx, id, key, &mut report, require_digest)?;
+        let result = serde_json::to_value(report)?;
         tx.execute(
             "UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND kind='firmware_update'
              AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')",
@@ -489,8 +491,9 @@ impl Fleet {
         &self,
         id: Uuid,
         generation: Uuid,
-        report: JobReport,
+        mut report: JobReport,
         config_trial_report: bool,
+        require_digest: bool,
     ) -> Result<(), Error> {
         let key = Uuid::parse_str(&report.job_id)?;
         // A capable device reports application and completion in an authenticated
@@ -501,10 +504,11 @@ impl Fleet {
                 report.state,
                 JobState::Succeeded | JobState::Cancelled | JobState::RolledBack
             );
-        let saved = serde_json::to_value(report)?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ownership::require(&tx, id, generation)?;
+        validate_ota_success(&tx, id, key, &mut report, require_digest)?;
+        let saved = serde_json::to_value(report)?;
         tx.execute(
             "UPDATE jobs SET
                state=CASE WHEN ?1 AND wire='config.apply' THEN state ELSE ?2 END,
@@ -517,6 +521,55 @@ impl Fleet {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn validate_ota_success(
+    tx: &Transaction<'_>,
+    device: Uuid,
+    job: Uuid,
+    report: &mut JobReport,
+    require_digest: bool,
+) -> Result<(), Error> {
+    if report.state != JobState::Succeeded || (!require_digest && report.applied_sha256.is_none()) {
+        return Ok(());
+    }
+    // Match the manifest saved with this job, even if the catalogue now has
+    // another artifact under the same release ID.
+    let pinned: Option<Option<String>> = tx.query_row(
+        "SELECT json_extract(request,'$.manifest_jws') FROM jobs
+         WHERE device=? AND id=? AND wire='ota.start'
+         AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')",
+        params![device.to_string(), job.to_string()],
+        |row| row.get(0),
+    ).optional()?;
+    let Some(pinned) = pinned else {
+        return Ok(());
+    };
+    let expected = pinned
+        .as_deref()
+        .and_then(ReleaseMetadata::claims)
+        .filter(|release| {
+            release.sha256.len() == 64
+                && release.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+
+    let failure = match (report.applied_sha256.as_deref(), expected) {
+        (None, _) => "image_digest_missing",
+        (Some(_), None) => "image_manifest_unavailable",
+        (Some(actual), Some(expected)) if !actual.eq_ignore_ascii_case(&expected.sha256) => {
+            "image_digest_mismatch"
+        }
+        (Some(_), Some(expected))
+            if report.applied_version.as_deref() != Some(expected.version.as_str())
+                || !matches!(report.active_slot.as_deref(), Some("ota_0" | "ota_1")) =>
+        {
+            "image_metadata_mismatch"
+        }
+        _ => return Ok(()),
+    };
+    report.state = JobState::Failed;
+    report.reason = Some(failure.into());
+    Ok(())
 }
 
 fn reconcile_config_trial(

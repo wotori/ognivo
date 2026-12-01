@@ -343,12 +343,14 @@ async def exercise(tmp):
             assert json.loads(await ws.recv())["type"] == "status"
             assert json.loads(await ws.recv())["id"] == legacy_job
 
-        async def ready(ws, durable, trial_report=False, ota_rebind=False):
+        async def ready(ws, durable, trial_report=False, ota_rebind=False, ota_proof=False):
             capabilities = ["remote_config", "durable_jobs"] if durable else ["remote_config"]
             if trial_report:
                 capabilities.append("config_trial_report")
             if ota_rebind:
                 capabilities.append("ota_download_rebind")
+            if ota_proof:
+                capabilities.append("ota_applied_sha256")
             handshake = hello | {"id": str(uuid.uuid4()),
                                  "body": hello["body"] | {"capabilities": capabilities}}
             await ws.send(json.dumps(handshake))
@@ -363,6 +365,37 @@ async def exercise(tmp):
             except asyncio.TimeoutError:
                 return
             raise AssertionError(f"Unexpected replay: {note}")
+
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as proof_session:
+            proof_sid = await ready(proof_session, durable=True, ota_rebind=True, ota_proof=True)
+            for via_result, fields, reason in (
+                (False, {}, "image_digest_missing"),
+                (True, {"applied_sha256": "0" * 64}, "image_digest_mismatch"),
+                (False, {"applied_sha256": metadata["sha256"], "active_slot": "factory"},
+                 "image_metadata_mismatch"),
+                (True, {"applied_sha256": metadata["sha256"]}, None),
+            ):
+                proven_job = str(uuid.uuid4())
+                assert http("POST", f"/{device}/updates", update_body, update_token,
+                            {"Idempotency-Key": proven_job})[0] == 202
+                await proof_session.send(json.dumps(env("heartbeat", {}) | {"session_id": proof_sid}))
+                assert json.loads(await proof_session.recv())["type"] == "status"
+                delivery = json.loads(await proof_session.recv())
+                assert delivery["id"] == proven_job and delivery["type"] == "ota.start"
+                result = {"job_id": proven_job, **success, **fields}
+                if via_result:
+                    await proof_session.send(json.dumps(env("job.result", result) |
+                        {"session_id": proof_sid, "reply_to": proven_job}))
+                heartbeat = {} if via_result else {"firmware_job": result}
+                await proof_session.send(json.dumps(env("heartbeat", heartbeat) | {"session_id": proof_sid}))
+                assert json.loads(await proof_session.recv())["type"] == "status"
+                status, final = http("GET", f"/{device}/jobs/{proven_job}")
+                assert status == 200
+                assert (final["state"], final.get("reason")) == (
+                    ("failed", reason) if reason else ("succeeded", None)
+                )
+                assert final.get("applied_sha256") == fields.get("applied_sha256")
+                assert fetch_image(delivery["body"]["download_token"]) == 403
 
         p.terminate();p.wait(4);p,url,wsurl=start()
         assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"

@@ -476,8 +476,11 @@ def main():
             jobs[0].update(state="receiving", progress_percent=60)
             firmware.get_by_text("Прошивка · Записывает образ").wait_for()
             assert firmware.locator("progress").get_attribute("value") == "60"
-            jobs[0].update(state="succeeded", applied_version="0.1.13", active_slot="ota_1")
+            jobs[0].update(state="failed", reason="image_digest_mismatch", applied_version="0.1.13",
+                           active_slot="ota_1", applied_sha256="ab" * 32)
             firmware.get_by_text("Версия 0.1.13 · ota_1").wait_for()
+            firmware.get_by_text("SHA-256 установленного образа отличается от манифеста").wait_for()
+            assert firmware.get_by_text("SHA-256 abababababab", exact=False).get_attribute("title") == "ab" * 32
 
             page.get_by_role("button", name="Работы", exact=True).click()
             page.get_by_role("button", name="Ещё работы").click()

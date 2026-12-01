@@ -367,6 +367,14 @@ function ConfigSummary({ config, reported }: { config: FleetConfig; reported: Co
   );
 }
 
+const otaReasons: Record<string, string> = {
+  image_verification: "Шлюз не подтвердил содержимое активного слота",
+  image_digest_missing: "Шлюз не передал SHA-256 установленного образа",
+  image_digest_mismatch: "SHA-256 установленного образа отличается от манифеста",
+  image_manifest_unavailable: "Манифест задания недоступен для проверки",
+  image_metadata_mismatch: "Версия или слот установленного образа не подтверждены",
+};
+
 function JobDetails({ job }: { job: FleetJob }) {
   const diagnostics = job.kind === "diagnostics" ? job.diagnostics : undefined;
   return (
@@ -374,7 +382,8 @@ function JobDetails({ job }: { job: FleetJob }) {
       <strong>{kindNames[job.kind] ?? job.kind} · {jobNames[job.state] ?? job.state}</strong>
       {job.progress_percent !== undefined && <progress value={job.progress_percent} max={100}>{job.progress_percent}%</progress>}
       {job.applied_version && <p>Версия {job.applied_version}{job.active_slot ? ` · ${job.active_slot}` : ""}</p>}
-      {job.reason && <p>{job.reason}</p>}
+      {job.applied_sha256 && <p title={job.applied_sha256}>SHA-256 {job.applied_sha256.slice(0, 12)}…</p>}
+      {job.reason && <p>{otaReasons[job.reason] ?? job.reason}</p>}
       <dl className="facts">
         <dt>Работа</dt><dd>{job.job_id}</dd>
         {job.updated_at && <><dt>Обновлена</dt><dd>{timeLabel(job.updated_at)}</dd></>}

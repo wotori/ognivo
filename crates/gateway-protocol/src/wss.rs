@@ -3,6 +3,7 @@ pub use crate::PROTOCOL_VERSION as VERSION;
 pub const CAP_DURABLE_JOBS: &str = "durable_jobs";
 pub const CAP_CONFIG_TRIAL_REPORT: &str = "config_trial_report";
 pub const CAP_OTA_DOWNLOAD_REBIND: &str = "ota_download_rebind";
+pub const CAP_OTA_APPLIED_SHA256: &str = "ota_applied_sha256";
 pub const CAP_ROUTER_VPN: &str = "router_vpn";
 pub const CAP_CONNECTION_WAKE: &str = "connection_wake";
 pub const MAX_TCP_PROFILES: usize = 8;

@@ -181,6 +181,10 @@ async fn serve(
             .capabilities
             .iter()
             .any(|cap| cap == wss::CAP_OTA_DOWNLOAD_REBIND);
+    let ota_applied_sha256 = info
+        .capabilities
+        .iter()
+        .any(|cap| cap == wss::CAP_OTA_APPLIED_SHA256);
     let config_trial_report = info
         .capabilities
         .iter()
@@ -278,7 +282,7 @@ async fn serve(
                                 let ack=json!({"v":1,"type":"status","id":Uuid::new_v4(),"session_id":generation,"reply_to":frame.id,"body":{"online":true}});
                                 let mut messages=vec![ack];
                                 if let Some(f)=&fleet{
-                                    if let Some(update)=heartbeat.firmware_job{f.reconcile_ota(id,generation,update)?;}
+                                    if let Some(update)=heartbeat.firmware_job{f.reconcile_ota(id,generation,update,ota_applied_sha256)?;}
                                     if let Some(status)=heartbeat.status{
                                         if status.device_id!=id.to_string() || status.serial!=serial {return Err("status identity mismatch".into());}
                                         f.observe(id,generation,status,heartbeat.config)?;
@@ -316,7 +320,7 @@ async fn serve(
                             }
                             "job.result"=>{
                                 let report=frame.job_result().map_err(|_|"invalid job result")?;
-                                if let Some(f)=&fleet{f.result(id,generation,report,config_trial_report)?;}
+                                if let Some(f)=&fleet{f.result(id,generation,report,config_trial_report,ota_applied_sha256)?;}
                                 vec![]
                             },
                             _=>return Err("unsupported operation".into()),

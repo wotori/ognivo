@@ -198,6 +198,9 @@ async def exercise(tmp, binary):
             assert wrong_image["state"] == "blocked"
             member = wrong_image["waves"][0]["devices"][0]
             assert not member["confirmed"] and member["applied_sha256"] == wrong_digest
+            assert member["state"] == "failed"
+            _, failure = http("GET", f'/devices/{pilot.id}/jobs/{wrong_image_job["id"]}')
+            assert failure["reason"] == "image_digest_mismatch"
             status, rejected = http("POST", wrong_image_path + "/advance",
                                     {"wave": 2, "expires_at": expires}, str(uuid.uuid4()))
             assert status == 409 and rejected["code"] == "rollout_not_ready"
