@@ -37,7 +37,6 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 struct Session {
     generation: Uuid,
     fingerprint: registry::Fingerprint,
-    heartbeat_seen: bool,
     serial_chunk_bytes: usize,
     stop: watch::Sender<bool>,
     work: tokio::sync::mpsc::Sender<meter::Operation>,
@@ -201,12 +200,15 @@ async fn serve(
         // the asynchronous hello so a revoked handshake cannot become active.
         let registry = registry.lock().unwrap();
         registry.authorize(id, &fingerprint)?;
-        if let Some(old) = sessions.lock().unwrap().insert(
+        let mut sessions = sessions.lock().unwrap();
+        if let Some(fleet) = &fleet {
+            fleet.claim(id, generation, &fingerprint)?;
+        }
+        if let Some(old) = sessions.insert(
             id,
             Session {
                 generation,
                 fingerprint,
-                heartbeat_seen: false,
                 serial_chunk_bytes,
                 stop,
                 work,
@@ -218,16 +220,21 @@ async fn serve(
         }
     }
     let result:Result<(),Error>=async{
+        if let Some(fleet) = &fleet { fleet.require_owner(id, generation)?; }
         send_until_stopped(&mut ws, &mut stopped, welcome, 5).await?;
         eprintln!("online {id} {generation}");
         let mut last=Instant::now();
-        let mut tick=interval(Duration::from_secs(20));
+        let mut tick=interval(Duration::from_secs(if fleet.is_some() {1} else {20}));
         loop{tokio::select!{biased;
             _=stopped.changed()=>break,
-            _=tick.tick()=>{if last.elapsed()>=Duration::from_secs(60){return Err("heartbeat timeout".into());}},
+            _=tick.tick()=>{
+                if last.elapsed()>=Duration::from_secs(60){return Err("heartbeat timeout".into());}
+                if let Some(fleet)=&fleet{fleet.require_owner(id,generation)?;}
+            },
             Some(op)=requests.recv()=>{
                 waiting.retain(|_,tx|!tx.is_closed());
                 if op.response.is_closed()||waiting.len()>=8{continue;}
+                if let Some(fleet)=&fleet{fleet.require_owner(id,generation)?;}
                 let m=json!({"v":1,"type":op.kind,"id":op.id,"session_id":generation,"body":op.body});
                 send_until_stopped(&mut ws, &mut stopped, m.to_string(), 3).await?;
                 waiting.insert(op.id,op.response);
@@ -239,6 +246,7 @@ async fn serve(
                     Some(Message::Text(txt))=>{
                         let frame=wss::Frame::decode(txt.as_bytes(),MAX).map_err(|_|"invalid session envelope")?;
                         frame.in_session(&session_id).map_err(|_|"invalid session id")?;
+                        if let Some(fleet)=&fleet{fleet.require_owner(id,generation)?;}
                         let response={let mut owners=sessions.lock().unwrap();
                         let owner = owners.get_mut(&id).filter(|s|s.generation==generation).ok_or("superseded session")?;
                         match frame.kind {
@@ -248,22 +256,22 @@ async fn serve(
                                 let ack=json!({"v":1,"type":"status","id":Uuid::new_v4(),"session_id":generation,"reply_to":frame.id,"body":{"online":true}});
                                 let mut messages=vec![ack];
                                 if let Some(f)=&fleet{
-                                    if let Some(update)=heartbeat.firmware_job{f.reconcile_ota(id,update)?;}
+                                    if let Some(update)=heartbeat.firmware_job{f.reconcile_ota(id,generation,update)?;}
                                     if let Some(status)=heartbeat.status{
                                         if status.device_id!=id.to_string() || status.serial!=serial {return Err("status identity mismatch".into());}
-                                        f.observe(id,status,heartbeat.config)?;
+                                        f.observe(id,generation,status,heartbeat.config)?;
                                     }
                                     if resume_jobs {
-                                        f.resume_unanswered(id,ota_rebind)?;
+                                        f.resume_unanswered(id,generation,ota_rebind)?;
                                         resume_jobs = false;
                                     }
-                                    if let Some(mut delivery)=f.next(id,durable_jobs,ota_rebind)?{
+                                    if let Some(mut delivery)=f.next(id,generation,durable_jobs,ota_rebind)?{
                                         if delivery.message["type"]=="ota.start"{owner.download=delivery.download;}
                                         delivery.message["session_id"]=json!(generation);
                                         messages.push(delivery.message);
                                     }
+                                    f.touch(id,generation)?;
                                 }
-                                owner.heartbeat_seen = true;
                                 messages
                             }
                             "serial.data"=>{
@@ -281,17 +289,20 @@ async fn serve(
                             "telemetry.batch"=>{
                                 frame.validate_relay_input(serial_chunk_bytes).map_err(|_|"invalid telemetry")?;
                                 let f=fleet.as_ref().ok_or("telemetry not negotiated")?;
-                                let ids=f.store_batch(id,&serde_json::from_str(frame.body.get())?)?;
+                                let ids=f.store_batch(id,generation,&serde_json::from_str(frame.body.get())?)?;
                                 vec![json!({"v":1,"type":"telemetry.ack","id":Uuid::new_v4(),"session_id":generation,"reply_to":frame.id,"body":{"record_ids":ids}})]
                             }
                             "job.result"=>{
                                 let report=frame.job_result().map_err(|_|"invalid job result")?;
-                                if let Some(f)=&fleet{f.result(id,report,config_trial_report)?;}
+                                if let Some(f)=&fleet{f.result(id,generation,report,config_trial_report)?;}
                                 vec![]
                             },
                             _=>return Err("unsupported operation".into()),
                         }};
-                        for m in response{send_until_stopped(&mut ws, &mut stopped, m.to_string(), 5).await?;}
+                        for m in response {
+                            if let Some(fleet)=&fleet{fleet.require_owner(id,generation)?;}
+                            send_until_stopped(&mut ws, &mut stopped, m.to_string(), 5).await?;
+                        }
                     }
                     _=>return Err("unsupported data".into())
                 }
@@ -303,7 +314,7 @@ async fn serve(
     if map.get(&id).is_some_and(|s| s.generation == generation) {
         map.remove(&id);
         if let Some(f) = fleet {
-            f.offline(id)?;
+            f.offline(id, generation)?;
         }
     }
     result
@@ -336,7 +347,7 @@ fn watch_credentials(
                 }
                 let _ = session.stop.send(true);
                 if let Some(fleet) = &fleet {
-                    if let Err(error) = fleet.offline(*id) {
+                    if let Err(error) = fleet.offline(*id, session.generation) {
                         eprintln!("failed to record revoked session offline: {error}");
                     }
                 }

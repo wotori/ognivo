@@ -1,0 +1,249 @@
+"""Exercise two distinct relay processes with one local Fleet database."""
+
+import asyncio
+from contextlib import ExitStack, asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import tempfile
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+
+from fleet_e2e import build, jwt
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+async def scenario(root, binary):
+    board = root / "gateway"
+    device, serial = build(board, "127.0.0.1", 8443)
+    signing = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    issuer = root / "operator.pem"
+    issuer.write_bytes(signing.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    # This test exercises transport rebinding. Image validation and signature
+    # verification use the built device artifact in manifest_e2e.py.
+    image = root / "image.bin"
+    image.write_bytes(bytes(range(256)) * 128)
+    manifest = root / "test.jws"
+    manifest.write_text("host.fixture.manifest")
+    database = root / "fleet.db"
+    settings = {
+        "database": str(database), "listen": "127.0.0.1:0", "issuer": "bench",
+        "audience": "fleet", "issuer_public_pem": str(issuer),
+        "certificate_renew_listen": "127.0.0.1:0",
+        "releases": {"fixture": {"image": str(image), "manifest": str(manifest)}},
+    }
+    token = jwt(signing, "bench", "gateway.read gateway.configure gateway.update gateway.diagnose gateway.enroll")
+    client = ssl.create_default_context(cafile=str(board / "ca.pem"))
+    client.load_cert_chain(board / "device.pem", board / "device.key")
+    tls = ssl.create_default_context(cafile=str(board / "ca.pem"))
+    expiry = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    boot = str(uuid4())
+    config = {
+        "schema_version": 1, "network": {"ethernet": {"mode": "dhcp"}},
+        "relay": {"policy": "mtls", "endpoints": ["wss://relay.test/device/v1/connect"]},
+        "ports": {port: {"mode": "raw" if port == "rs232" else "modbus_gateway", "baud_rate": 9600,
+                         "data_bits": 8, "parity": "none", "stop_bits": 1} for port in ("rs232", "rs485")},
+    }
+    candidate = config | {"sht30_interval_seconds": 42}
+    status = {"device_id": device, "serial": serial, "hw_revision": "bench-1", "fw_version": "0.1.13",
+              "link": "online", "time_quality": "trusted", "ports": {
+                  port: {"state": "idle", "rx_bytes": 0, "tx_bytes": 0, "timeouts": 0}
+                  for port in ("rs232", "rs485")
+              }}
+    operator = f"/api/v1/devices/{device}"
+    claims = {"Authorization": f"Bearer {token}"}
+
+    def http(node, method, path, body=None, headers=None):
+        request = Request(node[1] + path, method=method, headers=(claims | (headers or {})) | {
+            "Content-Type": "application/json",
+        }, data=None if body is None else json.dumps(body).encode())
+        try:
+            response = urlopen(request, context=tls, timeout=4)
+        except HTTPError as error:
+            response = error
+        with response:
+            raw = response.read()
+            return response.status, json.loads(raw) if raw and "json" in response.headers.get("Content-Type", "") else raw
+
+    def job(node, key):
+        code, payload = http(node, "GET", f"{operator}/jobs/{key}")
+        assert code == 200, payload
+        return payload
+
+    def image_fetch(node, job):
+        return http(node, "GET", "/device/v1/releases/fixture/image", headers={
+            "Authorization": f"Bearer {job['body']['download_token']}",
+        })
+
+    def packet(kind, body, session=None, reply=None):
+        result = {"v": 1, "type": kind, "id": str(uuid4()), "body": body}
+        if session:
+            result["session_id"] = session
+        if reply:
+            result["reply_to"] = reply
+        return result
+
+    async def receive(ws):
+        return json.loads(await asyncio.wait_for(ws.recv(), 4))
+
+    async def heartbeat(ws, session, body):
+        message = packet("heartbeat", body, session)
+        await ws.send(json.dumps(message))
+        ack = await receive(ws)
+        assert ack["type"] == "status" and ack["reply_to"] == message["id"]
+
+    @asynccontextmanager
+    async def connect_device(node, capabilities):
+        async with connect(node[2], ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=4) as ws:
+            hello = packet("hello", {
+                "device_id": device, "serial": serial, "model": "ognivo-puls-g1",
+                "hw_revision": "bench-1", "fw_version": "0.1.13", "config_revision": 0,
+                "boot_id": boot, "ports": ["rs232", "rs485"], "supported_versions": [1],
+                "capabilities": capabilities,
+            })
+            await ws.send(json.dumps(hello))
+            welcome = await receive(ws)
+            assert welcome["type"] == "welcome" and welcome["reply_to"] == hello["id"]
+            yield ws, welcome["session_id"]
+
+    class Journal:
+        """The simulated gateway returns its recorded outcome for a replayed ID."""
+        def __init__(self):
+            self.results = {}
+            self.executions = {}
+
+        def apply(self, message, result):
+            key = message["id"]
+            stable = dict(message["body"])
+            if stable.get("download_session_bound"):
+                stable.pop("download_token", None)
+                stable.pop("https_port", None)
+            if key in self.results:
+                previous, recorded = self.results[key]
+                assert previous == stable
+                return recorded
+            self.executions[key] = self.executions.get(key, 0) + 1
+            self.results[key] = (stable, result)
+            return result
+
+    journal = Journal()
+    modern = ["durable_jobs", "ota_download_rebind"]
+
+    async def start(name, stack):
+        path = root / f"{name}.json"
+        path.write_text(json.dumps(settings | {"relay_node": name}))
+        proc = subprocess.Popen(
+            [binary, "127.0.0.1:0", board / "relay.pem", board / "relay.key", board / "ca.pem", board / "registry.json"],
+            env=os.environ | {"OGNIVO_FLEET_CONFIG": str(path)},
+            stderr=subprocess.PIPE, text=True,
+        )
+        stack.callback(stop, proc)
+        fleet = (await asyncio.wait_for(asyncio.to_thread(proc.stderr.readline), 5)).strip().split()
+        renewal = (await asyncio.wait_for(asyncio.to_thread(proc.stderr.readline), 5)).strip().split()
+        wss = (await asyncio.wait_for(asyncio.to_thread(proc.stderr.readline), 5)).strip().split()
+        assert fleet[:1] == ["fleet"] and renewal[:2] == ["certificate", "renewal"] and wss[:1] == ["listening"]
+        return proc, f"https://{fleet[1]}", f"wss://{wss[1]}/device/v1/connect"
+
+    initial = {"status": status, "config": {"active_revision": 0, "active_config": config}}
+    with ExitStack() as stack:
+        primary = await start("primary", stack)
+        config_id, ota_id = str(uuid4()), str(uuid4())
+        async with connect_device(primary, modern) as (old_ws, old_sid):
+            await heartbeat(old_ws, old_sid, initial)
+            backup = await start("backup", stack)
+            assert http(backup, "GET", operator)[1]["link"] == "online"
+            assert http(backup, "GET", f"{operator}/config")[1]["desired_revision"] == 0
+            rotation_path = f"{operator}/certificate-rotations"
+            code, rotation = http(backup, "POST", rotation_path, {"expires_at": expiry})
+            assert code == 201 and rotation["state"] == "awaiting_csr"
+            assert http(primary, "DELETE", f"{rotation_path}/{rotation['rotation_id']}")[0] == 204
+            config_request = {"base_revision": 0, "config": candidate, "expires_at": expiry}
+            submissions = await asyncio.gather(*[
+                asyncio.to_thread(http, node, "PUT", f"{operator}/config", config_request,
+                                  {"Idempotency-Key": config_id, "If-Match": '"0"'})
+                for node in (primary, backup)
+            ])
+            assert all(code == 202 and value["job_id"] == config_id for code, value in submissions)
+            await heartbeat(old_ws, old_sid, initial)
+            original = await receive(old_ws)
+            assert original["id"] == config_id and original["type"] == "config.apply"
+            applied = journal.apply(original, {"job_id": config_id, "state": "awaiting_confirmation",
+                                               "kind": "config", "config_revision": 1})
+            # Keep the old process running; the new connection takes over ownership
+            # and must repeat the same job even when the old socket is still open.
+            async with connect_device(backup, modern) as (new_ws, new_sid):
+                assert new_sid != old_sid
+                try:
+                    await old_ws.send(json.dumps(packet("job.result", applied | {"state": "failed"}, old_sid, config_id)))
+                except ConnectionClosed:
+                    pass
+                await heartbeat(new_ws, new_sid, initial)
+                replay = await receive(new_ws)
+                assert replay["session_id"] == new_sid and replay["body"] == original["body"]
+                assert journal.apply(replay, applied) == applied
+                await new_ws.send(json.dumps(packet("job.result", applied, new_sid, config_id)))
+                await asyncio.wait_for(old_ws.wait_closed(), 4)
+                await heartbeat(new_ws, new_sid, initial)
+                assert job(primary, config_id)["state"] == "awaiting_confirmation"
+                assert http(primary, "GET", operator)[1]["link"] == "online"
+                assert journal.executions[config_id] == 1
+                # The previous process can restart while the backup's session remains live.
+                stop(primary[0])
+                primary = await start("primary", stack)
+                assert http(primary, "GET", operator)[1]["link"] == "online"
+                assert job(primary, config_id)["state"] == "awaiting_confirmation"
+                code, queued = http(primary, "POST", f"{operator}/updates",
+                                    {"release_id": "fixture", "expires_at": expiry}, {"Idempotency-Key": ota_id})
+                assert code == 202 and queued["job_id"] == ota_id
+                await heartbeat(new_ws, new_sid, initial)
+                update = await receive(new_ws)
+                assert update["id"] == ota_id and update["type"] == "ota.start"
+                assert image_fetch(backup, update) == (200, image.read_bytes())
+                assert image_fetch(primary, update)[0] == 403
+                # Simulate a relay crash after the OTA action and before its result.
+                completed = journal.apply(update, {"job_id": ota_id, "kind": "firmware_update", "state": "succeeded"})
+                backup[0].kill()
+                backup[0].wait(timeout=5)
+                await asyncio.wait_for(new_ws.wait_closed(), 4)
+
+        async with connect_device(primary, modern) as (ws, sid):
+            await heartbeat(ws, sid, initial)
+            replay = await receive(ws)
+            assert replay["id"] == ota_id and replay["session_id"] == sid
+            assert replay["body"]["download_token"] != update["body"]["download_token"]
+            assert replay["body"]["https_port"] != update["body"]["https_port"]
+            assert image_fetch(primary, update)[0] == 403
+            assert image_fetch(primary, replay) == (200, image.read_bytes())
+            assert journal.apply(replay, completed) == completed and journal.executions[ota_id] == 1
+            await ws.send(json.dumps(packet("job.result", completed, sid, ota_id)))
+            await heartbeat(ws, sid, initial)
+            assert job(primary, ota_id)["state"] == "succeeded"
+            try:
+                unexpected = await asyncio.wait_for(ws.recv(), 0.2)
+            except asyncio.TimeoutError:
+                pass
+            else:
+                raise AssertionError(f"Completed work was sent again: {unexpected}")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temporary:
+        asyncio.run(scenario(Path(temporary), sys.argv[1]))
+    print("Two relay processes fenced a superseded session and restored config and OTA jobs with stable IDs")

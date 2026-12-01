@@ -2,7 +2,7 @@
 //! to a second, independently authenticated WSS connection.
 use super::{
     enrollment::{check_bundle, csr, digest, expires_text, Issued},
-    now, private_json, utc, Denied, Reply, Shared,
+    now, ownership, private_json, utc, Denied, Reply, Shared,
 };
 use crate::{
     registry::{self, Fingerprint},
@@ -246,31 +246,30 @@ async fn create(
         .enrollment
         .as_ref()
         .ok_or(Denied(404, "rotation_disabled"))?;
-    // Credential reload takes the same locks before it updates Fleet.
     let registry = trust.registry.lock().unwrap();
-    let sessions = f.sessions.lock().unwrap();
-    let session = sessions
-        .get(&device)
-        .filter(|session| session.heartbeat_seen)
-        .ok_or(NO_SESSION)?;
-    if !registry.has_pin(device, &session.fingerprint) {
+    let mut db = f.db.lock().unwrap();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let fingerprint: Fingerprint = ownership::heartbeat_fingerprint(&tx, device)?
+        .ok_or(NO_SESSION)?
+        .try_into()
+        .map_err(|_| Denied(503, "storage"))?;
+    if !registry.has_pin(device, &fingerprint) {
         return Err(INVALID_PEER);
     }
-    let fingerprint = session.fingerprint.as_slice();
-    let db = f.db.lock().unwrap();
     let id = Uuid::new_v4();
-    let count = db.execute(
+    let count = tx.execute(
         "INSERT INTO certificate_rotations(id,device,organization,source_fingerprint,expires,created_by,created_at)
          SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS(
               SELECT 1 FROM certificate_rotations WHERE device=?2 AND organization=?3 AND expires>?8
                     AND cancelled_at IS NULL AND confirmed_at IS NULL)",
-        params![id.to_string(), device.to_string(), claims.organization, fingerprint, expires, claims.sub, utc(), time],
+        params![id.to_string(), device.to_string(), claims.organization, fingerprint.as_slice(), expires, claims.sub, utc(), time],
     )?;
     if count == 0 {
         return Err(Denied(409, "rotation_in_progress"));
     }
     let mut response =
-        private_json(record(&db, device, &claims.organization, id)?.view(false, time));
+        private_json(record(&tx, device, &claims.organization, id)?.view(false, time));
+    tx.commit()?;
     *response.status_mut() = StatusCode::CREATED;
     Ok(response)
 }
@@ -309,18 +308,20 @@ async fn cancel(
     headers: HeaderMap,
 ) -> Reply {
     let claims = f.authorize(&headers, device, "gateway.enroll")?;
-    let db = f.db.lock().unwrap();
-    if record(&db, device, &claims.organization, id)?
+    let mut db = f.db.lock().unwrap();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if record(&tx, device, &claims.organization, id)?
         .confirmed_at
         .is_some()
     {
         return Err(Denied(409, "rotation_already_confirmed"));
     }
-    db.execute(
+    tx.execute(
         "UPDATE certificate_rotations SET cancelled_at=coalesce(cancelled_at,?1),
              cancelled_by=coalesce(cancelled_by,?2) WHERE id=?3",
         params![utc(), claims.sub, id.to_string()],
     )?;
+    tx.commit()?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -336,8 +337,9 @@ async fn publish(
         .as_ref()
         .ok_or(Denied(404, "rotation_disabled"))?;
     let registry = trust.registry.lock().unwrap();
-    let db = f.db.lock().unwrap();
-    let rotation = record(&db, device, &claims.organization, id)?;
+    let mut db = f.db.lock().unwrap();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rotation = record(&tx, device, &claims.organization, id)?;
     if !rotation.active(now()) {
         return Err(INACTIVE);
     }
@@ -360,7 +362,7 @@ async fn publish(
         }
         return Ok(private_json(rotation.view(true, now())));
     }
-    if db.execute(
+    if tx.execute(
         "UPDATE certificate_rotations SET next_fingerprint=?1,certificate_pem=?2,issuer_chain_pem=?3,
             issued_at=?4,issued_by=?5 WHERE id=?6 AND expires>?7",
         params![fingerprint.as_slice(), bundle.client_certificate_pem, bundle.issuer_chain_pem,
@@ -368,9 +370,9 @@ async fn publish(
     )? == 0 {
         return Err(INACTIVE);
     }
-    Ok(private_json(
-        record(&db, device, &claims.organization, id)?.view(true, now()),
-    ))
+    let updated = record(&tx, device, &claims.organization, id)?;
+    tx.commit()?;
+    Ok(private_json(updated.view(true, now())))
 }
 
 async fn active(State(f): State<Shared>, Extension(peer): Extension<Peer>) -> Reply {
@@ -424,8 +426,9 @@ async fn submit(
         return Err(INVALID_PEER);
     }
     let (org, _) = f.devices.get(&peer.device).ok_or(INVALID_PEER)?;
-    let db = f.db.lock().unwrap();
-    let rotation = record(&db, peer.device, org, body.rotation_id)?;
+    let mut db = f.db.lock().unwrap();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rotation = record(&tx, peer.device, org, body.rotation_id)?;
     if rotation.source != peer.fingerprint {
         return Err(INVALID_PEER);
     }
@@ -456,13 +459,14 @@ async fn submit(
         response["issuer_chain_pem"] = json!(bundle.issuer_chain_pem);
         return Ok(private_json(response));
     }
-    if db.execute(
+    if tx.execute(
         "UPDATE certificate_rotations SET new_spki=coalesce(new_spki,?1), csr_pem=coalesce(csr_pem,?2)
              WHERE id=?3 AND expires>?4",
         params![key.as_slice(), pem, rotation.id, now()],
     )? == 0 {
         return Err(INACTIVE);
     }
+    tx.commit()?;
     let mut response = private_json(rotation.short("awaiting_certificate"));
     *response.status_mut() = StatusCode::ACCEPTED;
     Ok(response)
@@ -481,10 +485,10 @@ async fn confirm(
     if !registry.has_pin(peer.device, &peer.fingerprint) {
         return Err(INVALID_PEER);
     }
-    let sessions = f.sessions.lock().unwrap();
     let (org, _) = f.devices.get(&peer.device).ok_or(INVALID_PEER)?;
-    let db = f.db.lock().unwrap();
-    let rotation = record(&db, peer.device, org, id)?;
+    let mut db = f.db.lock().unwrap();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rotation = record(&tx, peer.device, org, id)?;
     if rotation.candidate.as_deref() != Some(peer.fingerprint.as_slice()) {
         return Err(INVALID_PEER);
     }
@@ -496,18 +500,18 @@ async fn confirm(
     if !rotation.active(now()) {
         return Err(INACTIVE);
     }
-    if !sessions
-        .get(&peer.device)
-        .is_some_and(|session| session.fingerprint == peer.fingerprint && session.heartbeat_seen)
+    if ownership::heartbeat_fingerprint(&tx, peer.device)?.as_deref()
+        != Some(peer.fingerprint.as_slice())
     {
         return Err(NO_SESSION);
     }
-    if db.execute(
+    if tx.execute(
         "UPDATE certificate_rotations SET confirmed_at=?1 WHERE id=?2 AND expires>?3",
         params![utc(), id.to_string(), now()],
     )? == 0
     {
         return Err(INACTIVE);
     }
+    tx.commit()?;
     Ok(private_json(rotation.short("confirmed")))
 }

@@ -78,13 +78,14 @@ pub async fn exchange(
         "rs232" if !data.is_empty() && data.len() <= 256 => (data, None, "rs232.idle"),
         _ => return Err(Denied(422, "unsupported_port_or_size")),
     };
-    let tx = f
-        .sessions
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|s| s.work.clone())
-        .ok_or(Denied(503, "offline"))?;
+    let tx = {
+        let sessions = f.sessions.lock().unwrap();
+        let session = sessions.get(&id).ok_or(Denied(503, "offline"))?;
+        if !f.owns(id, session.generation)? {
+            return Err(Denied(503, "offline"));
+        }
+        session.work.clone()
+    };
     let channel = Uuid::new_v4().to_string();
     let opened = request(
         &tx,
@@ -138,6 +139,9 @@ pub async fn stream(
     let (tx, mut samples, chunk_bytes) = {
         let sessions = f.sessions.lock().unwrap();
         let s = sessions.get(&id).ok_or(Denied(503, "offline"))?;
+        if !f.owns(id, s.generation)? {
+            return Err(Denied(503, "offline"));
+        }
         (s.work.clone(), s.samples.subscribe(), s.serial_chunk_bytes)
     };
     let channel = Uuid::new_v4().to_string();

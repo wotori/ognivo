@@ -399,8 +399,9 @@ async fn issue(
         .ok_or(Denied(404, "enrollment_disabled"))?;
     // Credential reload also takes the registry lock before any Fleet DB access.
     let registry = enrollment.registry.lock().unwrap();
-    let db = f.db.lock().unwrap();
-    let claim = operator_claim(&db, &claims.organization, device, id)?;
+    let mut db = f.db.lock().unwrap();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let claim = operator_claim(&tx, &claims.organization, device, id)?;
     if !claim.active(now()) {
         return Err(Denied(409, "enrollment_inactive"));
     }
@@ -418,7 +419,7 @@ async fn issue(
         }
         return Ok(private_json(claim.view(true, now())));
     }
-    let count = db.execute(
+    let count = tx.execute(
         "UPDATE enrollment_claims SET certificate_pem=?1,issuer_chain_pem=?2,issued_at=?3,issued_by=?4
          WHERE id=?5 AND revoked_at IS NULL AND expires>?6 AND issued_at IS NULL",
         params![bundle.client_certificate_pem,bundle.issuer_chain_pem,utc(),claims.sub,id.to_string(),now()],
@@ -426,9 +427,9 @@ async fn issue(
     if count != 1 {
         return Err(Denied(409, "enrollment_inactive"));
     }
-    Ok(private_json(
-        operator_claim(&db, &claims.organization, device, id)?.view(true, now()),
-    ))
+    let issued = operator_claim(&tx, &claims.organization, device, id)?;
+    tx.commit()?;
+    Ok(private_json(issued.view(true, now())))
 }
 
 async fn submit(State(f): State<Shared>, Json(body): Json<Submit>) -> Reply {
@@ -447,9 +448,10 @@ async fn submit(State(f): State<Shared>, Json(body): Json<Submit>) -> Reply {
         return Err(INVALID_CLAIM);
     }
     let registry = enrollment.registry.lock().unwrap();
-    let db = f.db.lock().unwrap();
+    let mut db = f.db.lock().unwrap();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let query = format!("SELECT {FIELDS} FROM enrollment_claims WHERE device=? AND organization=? AND token_digest=?");
-    let claim = db
+    let claim = tx
         .query_row(
             &query,
             params![body.device_id.to_string(), org, digest(&token).as_slice()],
@@ -467,7 +469,7 @@ async fn submit(State(f): State<Shared>, Json(body): Json<Submit>) -> Reply {
         if *previous != key {
             return Err(Denied(409, "enrollment_key_conflict"));
         }
-    } else if db.execute(
+    } else if tx.execute(
         "UPDATE enrollment_claims SET spki_digest=?1,csr_pem=?2 WHERE id=?3
          AND revoked_at IS NULL AND expires>?4 AND spki_digest IS NULL",
         params![key.as_slice(), pem, claim.id, now()],
@@ -482,6 +484,7 @@ async fn submit(State(f): State<Shared>, Json(body): Json<Submit>) -> Reply {
         }
         return Ok(private_json(bundle));
     }
+    tx.commit()?;
     let mut response = private_json(json!({"enrollment_id":claim.id,"state":"pending"}));
     *response.status_mut() = StatusCode::ACCEPTED;
     Ok(response)

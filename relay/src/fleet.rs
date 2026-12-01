@@ -33,6 +33,7 @@ use tokio_rustls::rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use uuid::Uuid;
 
 mod enrollment;
+mod ownership;
 mod rollout;
 mod rotation;
 
@@ -87,6 +88,7 @@ struct ArtifactPath {
 pub struct Options {
     listen: SocketAddr,
     database: String,
+    relay_node: Option<String>,
     issuer: String,
     audience: String,
     issuer_public_pem: String,
@@ -136,6 +138,7 @@ pub struct Fleet {
     https_port: u16,
     pub(crate) sessions: crate::Sessions,
     db: Mutex<Connection>,
+    node: String,
     key: DecodingKey,
     validation: Validation,
     devices: HashMap<Uuid, (String, String)>,
@@ -215,15 +218,48 @@ impl Fleet {
     }
     fn status(&self, id: Uuid) -> Result<Value, Denied> {
         let raw: String = self.db.lock().unwrap().query_row(
-            "SELECT status FROM devices WHERE id=?",
-            [id.to_string()],
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM device_sessions WHERE device=devices.id AND expires>?)
+                THEN status ELSE json_set(status,'$.link','offline') END FROM devices WHERE id=?",
+            params![now(), id.to_string()],
             |r| r.get(0),
         )?;
         parse(&raw)
     }
+    pub(crate) fn claim(
+        &self,
+        id: Uuid,
+        generation: Uuid,
+        fingerprint: &crate::registry::Fingerprint,
+    ) -> Result<(), Error> {
+        if !self.devices.contains_key(&id) {
+            return Err("unknown fleet device".into());
+        }
+        ownership::claim(
+            &mut self.db.lock().unwrap(),
+            id,
+            generation,
+            &self.node,
+            fingerprint,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn touch(&self, id: Uuid, generation: Uuid) -> Result<(), Error> {
+        ownership::touch(&self.db.lock().unwrap(), id, generation)
+    }
+
+    pub(crate) fn owns(&self, id: Uuid, generation: Uuid) -> rusqlite::Result<bool> {
+        ownership::current(&self.db.lock().unwrap(), id, generation)
+    }
+
+    pub(crate) fn require_owner(&self, id: Uuid, generation: Uuid) -> Result<(), Error> {
+        ownership::require(&self.db.lock().unwrap(), id, generation)
+    }
+
     pub fn observe(
         &self,
         id: Uuid,
+        generation: Uuid,
         mut status: DeviceStatus,
         snapshot: Option<ConfigReport<Value>>,
     ) -> Result<(), Error> {
@@ -235,7 +271,8 @@ impl Fleet {
         });
         let snapshot_json = report.as_ref().map(serde_json::to_string).transpose()?;
         let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ownership::require(&tx, id, generation)?;
         tx.execute(
             "UPDATE devices SET status=?1,report=coalesce(?2,report),desired=coalesce(desired,?3) WHERE id=?4",
             params![serde_json::to_string(&status)?, snapshot_json, report.as_ref().map(|s|s.active_config.to_string()), id.to_string()],
@@ -247,13 +284,19 @@ impl Fleet {
         Ok(())
     }
 
-    pub fn store_batch(&self, id: Uuid, body: &Value) -> Result<Vec<Uuid>, Error> {
+    pub fn store_batch(
+        &self,
+        id: Uuid,
+        generation: Uuid,
+        body: &Value,
+    ) -> Result<Vec<Uuid>, Error> {
         let records = body["records"].as_array().ok_or("missing batch")?;
         if records.is_empty() || records.len() > 16 {
             return Err("invalid batch size".into());
         }
         let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ownership::require(&tx, id, generation)?;
         let mut ids = Vec::new();
         for record in records {
             let key: Uuid = serde_json::from_value(record["record_id"].clone())?;
@@ -285,7 +328,12 @@ impl Fleet {
         tx.commit()?;
         Ok(ids)
     }
-    pub fn reconcile_ota(&self, id: Uuid, report: JobReport) -> Result<(), Error> {
+    pub fn reconcile_ota(
+        &self,
+        id: Uuid,
+        generation: Uuid,
+        report: JobReport,
+    ) -> Result<(), Error> {
         let key = Uuid::parse_str(&report.job_id)?;
         if !matches!(
             report.state,
@@ -300,31 +348,34 @@ impl Fleet {
             return Err("invalid update state".into());
         }
         let result = serde_json::to_value(report)?;
-        self.db.lock().unwrap().execute(
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ownership::require(&tx, id, generation)?;
+        tx.execute(
             "UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND kind='firmware_update'
              AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')",
             params![result["state"].as_str(), result.to_string(), id.to_string(), key.to_string()],
         )?;
-        Ok(())
-    }
-
-    pub fn offline(&self, id: Uuid) -> Result<(), Error> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        tx.execute(
-            "UPDATE devices SET status=json_set(status,'$.link','offline') WHERE id=?",
-            [id.to_string()],
-        )?;
-        tx.execute(
-            "UPDATE jobs SET state='unknown_outcome' WHERE device=? AND state='applying'",
-            [id.to_string()],
-        )?;
         tx.commit()?;
         Ok(())
     }
-    pub fn resume_unanswered(&self, id: Uuid, ota_rebind: bool) -> Result<(), Error> {
+
+    pub fn offline(&self, id: Uuid, generation: Uuid) -> Result<(), Error> {
+        ownership::release(&mut self.db.lock().unwrap(), id, generation)?;
+        Ok(())
+    }
+
+    pub fn resume_unanswered(
+        &self,
+        id: Uuid,
+        generation: Uuid,
+        ota_rebind: bool,
+    ) -> Result<(), Error> {
         let (organization, _) = self.devices.get(&id).ok_or("unknown fleet device")?;
-        self.db.lock().unwrap().execute(
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ownership::require(&tx, id, generation)?;
+        tx.execute(
             "UPDATE jobs SET state='queued' WHERE device=? AND durable_dispatch=1
              AND result IS NULL AND expires>? AND state IN ('applying','unknown_outcome')
              AND (? OR coalesce(json_extract(request,'$.download_session_bound'),0)=0)
@@ -333,18 +384,21 @@ impl Fleet {
                 WHERE m.device=jobs.device AND m.job=jobs.id AND (r.cancelled=1 OR m.organization<>?))",
             params![id.to_string(), now(), ota_rebind, organization],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn next(
         &self,
         id: Uuid,
+        generation: Uuid,
         durable: bool,
         ota_rebind: bool,
     ) -> Result<Option<Dispatch>, Error> {
         let (organization, _) = self.devices.get(&id).ok_or("unknown fleet device")?;
         let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ownership::require(&tx, id, generation)?;
         tx.execute(
             "UPDATE jobs SET state='expired' WHERE device=? AND state='queued' AND expires<=?",
             params![id.to_string(), now()],
@@ -414,6 +468,7 @@ impl Fleet {
     pub fn result(
         &self,
         id: Uuid,
+        generation: Uuid,
         report: JobReport,
         config_trial_report: bool,
     ) -> Result<(), Error> {
@@ -427,7 +482,10 @@ impl Fleet {
                 JobState::Succeeded | JobState::Cancelled | JobState::RolledBack
             );
         let saved = serde_json::to_value(report)?;
-        self.db.lock().unwrap().execute(
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ownership::require(&tx, id, generation)?;
+        tx.execute(
             "UPDATE jobs SET
                state=CASE WHEN ?1 AND wire='config.apply' THEN state ELSE ?2 END,
                result=CASE WHEN ?1 AND wire='config.apply' THEN '{}' ELSE ?3 END
@@ -436,6 +494,7 @@ impl Fleet {
              AND NOT (?6 AND wire='config.apply')",
             params![receipt, saved["state"].as_str(), saved.to_string(), id.to_string(), key.to_string(), snapshot_only],
         )?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -627,7 +686,7 @@ fn enqueue(
     };
     let original = json!([wire, base, body]).to_string();
     let mut db = f.db.lock().unwrap();
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let prior: Option<(String, String)> = tx
         .query_row(
             "SELECT original,state FROM jobs WHERE device=? AND id=?",
@@ -759,7 +818,7 @@ async fn download(State(f): State<Shared>, Path(release): Path<String>, h: Heade
         .and_then(|s| s.strip_prefix("Bearer "))
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or(Denied(401, "release_token_required"))?;
-    let (stopped, expires) = {
+    let (stopped, expires, device, generation) = {
         let owners = f.sessions.lock().unwrap();
         let (device, session, grant) = owners
             .iter()
@@ -768,12 +827,21 @@ async fn download(State(f): State<Shared>, Path(release): Path<String>, h: Heade
                 (grant.token == token && grant.release == release).then_some((id, session, grant))
             })
             .ok_or(Denied(403, "release_denied"))?;
-        let expires: i64 = f.db.lock().unwrap().query_row(
+        let db = f.db.lock().unwrap();
+        if !ownership::current(&db, *device, session.generation)? {
+            return Err(Denied(403, "release_denied"));
+        }
+        let expires: i64 = db.query_row(
             "SELECT expires FROM jobs WHERE device=? AND id=? AND wire='ota.start'
              AND expires>? AND state IN ('applying','awaiting_image','receiving','unknown_outcome')",
             params![device.to_string(), grant.job, now()], |r| r.get(0),
         ).optional()?.ok_or(Denied(403, "release_denied"))?;
-        (session.stop.subscribe(), expires)
+        (
+            session.stop.subscribe(),
+            expires,
+            *device,
+            session.generation,
+        )
     };
     let art = f
         .artifacts
@@ -785,7 +853,12 @@ async fn download(State(f): State<Shared>, Path(release): Path<String>, h: Heade
             ("cache-control", "private, no-store".to_owned()),
             ("content-length", art.image.len().to_string()),
         ],
-        Body::from_stream(release_chunks(art.image.clone(), stopped, expires)),
+        Body::from_stream(release_chunks(
+            art.image.clone(),
+            stopped,
+            expires,
+            move || f.owns(device, generation).unwrap_or(false),
+        )),
     )
         .into_response())
 }
@@ -794,17 +867,18 @@ fn release_chunks(
     image: Bytes,
     stopped: tokio::sync::watch::Receiver<bool>,
     expires: i64,
+    authorized: impl Fn() -> bool + Send + 'static,
 ) -> impl futures_util::Stream<Item = io::Result<Bytes>> {
     // Keep ESP-IDF's fixed content length. If the controlling session ends,
     // stop generating chunks and let the device reject the incomplete image.
-    futures_util::stream::unfold(
-        (image, 0, stopped),
-        move |(image, start, stopped)| async move {
+    futures_util::stream::unfold((image, 0, stopped), move |(image, start, stopped)| {
+        let current = authorized();
+        async move {
             let len = image.len();
             if start == len {
                 return None;
             }
-            if *stopped.borrow() || stopped.has_changed().is_err() || now() >= expires {
+            if !current || *stopped.borrow() || stopped.has_changed().is_err() || now() >= expires {
                 return Some((
                     Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -815,8 +889,8 @@ fn release_chunks(
             }
             let end = (start + 16 * 1024).min(len);
             Some((Ok(image.slice(start..end)), (image, end, stopped)))
-        },
-    )
+        }
+    })
 }
 async fn put_config(
     State(f): State<Shared>,
@@ -973,14 +1047,22 @@ pub async fn start(
     renewal_tls: tokio_rustls::TlsAcceptor,
 ) -> Result<Shared, Error> {
     let opts: Options = serde_json::from_slice(&fs::read(path)?)?;
-    let db = Connection::open(&opts.database)?;
+    let mut db = Connection::open(&opts.database)?;
+    let node = opts.relay_node.unwrap_or_else(|| "default".into());
+    if node.is_empty()
+        || node.len() > 64
+        || !node
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err("invalid relay_node".into());
+    }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
        CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,status TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,desired TEXT,report TEXT);
        CREATE TABLE IF NOT EXISTS measurements(device TEXT,record TEXT,payload TEXT NOT NULL,PRIMARY KEY(device,record));
        CREATE TABLE IF NOT EXISTS jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,result TEXT,durable_dispatch INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(device,id));
-       CREATE INDEX IF NOT EXISTS job_history_device ON jobs(device);
-       UPDATE devices SET status=json_set(status,'$.link','offline');
-       UPDATE jobs SET state='unknown_outcome' WHERE state='applying';")?;
+       CREATE INDEX IF NOT EXISTS job_history_device ON jobs(device);")?;
+    ownership::setup(&mut db, &node)?;
     rollout::init(&db)?;
     if opts.enrollment_enabled {
         enrollment::init(&db)?;
@@ -988,17 +1070,19 @@ pub async fn start(
     if opts.certificate_renew_listen.is_some() {
         rotation::init(&db)?;
     }
-    let has_durable_dispatch: bool = db.query_row(
+    let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let has_durable_dispatch: bool = migration.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='durable_dispatch')",
         [],
         |row| row.get(0),
     )?;
     if !has_durable_dispatch {
-        db.execute(
+        migration.execute(
             "ALTER TABLE jobs ADD COLUMN durable_dispatch INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
+    migration.commit()?;
     let mut devices = HashMap::new();
     {
         let units = registry.lock().unwrap();
@@ -1059,6 +1143,7 @@ pub async fn start(
         enrollment: (opts.enrollment_enabled || opts.certificate_renew_listen.is_some())
             .then_some(enrollment::Enrollment { registry, verifier }),
         db: Mutex::new(db),
+        node,
         validation,
         key: DecodingKey::from_rsa_pem(&fs::read(opts.issuer_public_pem)?)?,
     });
@@ -1118,6 +1203,17 @@ pub async fn start(
     if let Some(address) = opts.certificate_renew_listen {
         rotation::listen(address, renewal_tls, f.clone())?;
     }
+    let cleanup = f.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            let result = ownership::reap(&mut cleanup.db.lock().unwrap());
+            if let Err(error) = result {
+                eprintln!("fleet session cleanup failed: {error}");
+            }
+        }
+    });
     let server = axum_server::from_tcp_rustls(listener, tls)?;
     tokio::spawn(async move {
         if let Err(e) = server.serve(routes.into_make_service()).await {
@@ -1137,7 +1233,7 @@ mod tests {
     async fn image_stream_interrupts_on_revocation_and_disconnect() {
         for revoked in [true, false] {
             let (stop, open) = watch::channel(false);
-            let stream = release_chunks(Bytes::from(vec![0; 32 * 1024]), open, i64::MAX);
+            let stream = release_chunks(Bytes::from(vec![0; 32 * 1024]), open, i64::MAX, || true);
             tokio::pin!(stream);
             assert_eq!(stream.next().await.unwrap().unwrap().len(), 16 * 1024);
             if revoked {
@@ -1156,7 +1252,7 @@ mod tests {
     #[tokio::test]
     async fn image_stream_yields_no_bytes_after_deadline() {
         let (_stop, open) = watch::channel(false);
-        let stream = release_chunks(Bytes::from_static(b"image"), open, now());
+        let stream = release_chunks(Bytes::from_static(b"image"), open, now(), || true);
         tokio::pin!(stream);
         assert_eq!(
             stream.next().await.unwrap().unwrap_err().kind(),

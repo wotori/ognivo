@@ -410,7 +410,7 @@ async fn create(State(f): State<Shared>, headers: HeaderMap, Json(body): Json<Cr
     };
     let org = &claims.organization;
     let mut db = f.db.lock().unwrap();
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if op.replay(&tx, id)? {
         return Ok(accepted(inspect(
             &f,
@@ -477,7 +477,7 @@ async fn advance(
     };
     let org = &claims.organization;
     let mut db = f.db.lock().unwrap();
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let record = rollout(&tx, org, id)?;
     let view = inspect(&f, &tx, org, id, &record)?;
     if op.replay(&tx, id)? {
@@ -532,7 +532,7 @@ async fn cancel(State(f): State<Shared>, Path(id): Path<Uuid>, headers: HeaderMa
     };
     let org = &claims.organization;
     let mut db = f.db.lock().unwrap();
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let record = rollout(&tx, org, id)?;
     let view = inspect(&f, &tx, org, id, &record)?;
     if op.replay(&tx, id)? {
