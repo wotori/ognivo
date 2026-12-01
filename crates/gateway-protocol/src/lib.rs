@@ -7,5 +7,6 @@ pub mod deadline;
 pub mod manifest;
 pub mod modbus;
 pub mod service_dns;
+pub mod time_bootstrap;
 pub mod write;
 pub mod wss;

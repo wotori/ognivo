@@ -10,6 +10,11 @@ device_identity_t unit;
 char boot_id[37];
 char *identity_boot_id(void) { return boot_id; }
 const char *identity_device_id(void) { return unit.id; }
+const char *identity_time_port(void) { return unit.time_port; }
+const char *identity_time_key(void)
+{
+    return strcmp(unit.time_pub, unit.release_pub) == 0 ? "" : unit.time_pub;
+}
 
 bool identity_load(void)
 {
@@ -34,6 +39,13 @@ bool identity_load(void)
     port_size = sizeof(unit.renew_port);
     if (nvs_get_str(h, "renew_port", unit.renew_port, &port_size) != ESP_OK) {
         unit.renew_port[0] = 0;
+    }
+    port_size = sizeof(unit.time_port);
+    size_t time_key_size = sizeof(unit.time_pub);
+    if (nvs_get_str(h, "time_port", unit.time_port, &port_size) != ESP_OK ||
+        nvs_get_str(h, "time_pub", unit.time_pub, &time_key_size) != ESP_OK) {
+        unit.time_port[0] = 0;
+        unit.time_pub[0] = 0;
     }
     LOAD(ca,"ca"); LOAD(release_pub,"release_pub");
     nvs_close(h);

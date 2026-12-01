@@ -111,7 +111,7 @@ impl Socket {
         unsafe { ports_tcp_recv(self.0, buffer.as_mut_ptr(), buffer.len(), timeout_ms) }
     }
 
-    fn receive_exact(&self, buffer: &mut [u8]) -> bool {
+    pub(crate) fn receive_exact(&self, buffer: &mut [u8]) -> bool {
         receive_exact(buffer, now, |buffer, wait| self.receive(buffer, wait))
     }
 

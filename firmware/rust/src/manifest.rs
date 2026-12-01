@@ -1,23 +1,9 @@
 use core::ffi::{c_char, CStr};
 use gateway_protocol::manifest::{self, ImageManifest};
 
-extern "C" {
-    fn verify_p256_signature(
-        pem: *const c_char,
-        signed: *const u8,
-        len: usize,
-        signature: *const u8,
-    ) -> bool;
-}
-
 pub fn verify(jws: &str, pem: &CStr, release: Option<&str>) -> Option<ImageManifest> {
-    manifest::verify(jws, release, |message, signature| unsafe {
-        verify_p256_signature(
-            pem.as_ptr(),
-            message.as_ptr(),
-            message.len(),
-            signature.as_ptr(),
-        )
+    manifest::verify(jws, release, |message, signature| {
+        crate::crypto::verify_p256(pem, message, signature)
     })
 }
 

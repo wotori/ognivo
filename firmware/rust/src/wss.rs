@@ -11,7 +11,7 @@ use gateway_protocol::wss::{self, report::Heartbeat, Frame, Welcome, MAX_MESSAGE
 
 use crate::{
     channels::Channels, commands, identity, ota, reports::DeviceSnapshot, rotation, serial_io,
-    settings, telemetry,
+    settings, telemetry, time_bootstrap,
 };
 use transport::Transport;
 
@@ -373,14 +373,13 @@ extern "C" fn task(_: *mut c_void) {
     buffer.resize(MAX_MESSAGE_BYTES, 0);
     let buffer: &mut Buffer = buffer.as_mut_slice().try_into().expect("relay buffer size");
     let mut retry = Retry::new();
+    let time_source = time_bootstrap::Source::factory();
+    let mut time_retry = Retry::new();
+    let mut next_time_attempt = 0;
     let mut rotation = rotation::Scheduler::new();
     let mut previous_epoch = None;
     loop {
-        let config = settings::links().filter(|_| {
-            identity::trusted_time()
-                && crate::enrollment::has_client()
-                && (unsafe { relay_ethernet_ready() })
-        });
+        let config = settings::links().filter(|_| unsafe { relay_ethernet_ready() });
         let Some((links, epoch)) = config else {
             serial_io::delay(1_000);
             continue;
@@ -388,8 +387,31 @@ extern "C" fn task(_: *mut c_void) {
         if previous_epoch != Some(epoch) {
             previous_epoch = Some(epoch);
             retry = Retry::new();
+            time_retry = Retry::new();
+            next_time_attempt = 0;
         }
         let relay = &links.relay;
+        if !identity::trusted_time() {
+            if let Some(source) = time_source.as_ref().filter(|_| now() >= next_time_attempt) {
+                let slot = time_retry.endpoint(relay.endpoints.len());
+                if let Some(host) =
+                    endpoint(&relay.endpoints[slot]).and_then(|(host, _)| CString::new(host).ok())
+                {
+                    let _ = source.synchronize(&host);
+                }
+                let mut jitter = [0; 4];
+                identity::fill_random(&mut jitter);
+                next_time_attempt = now().saturating_add(
+                    i64::from(time_retry.delay(false, u32::from_ne_bytes(jitter))) * 1_000,
+                );
+                // Re-check the configuration epoch before opening mTLS.
+                continue;
+            }
+        }
+        if !identity::trusted_time() || !crate::enrollment::has_client() {
+            serial_io::delay(1_000);
+            continue;
+        }
         if rotation.enabled() {
             // Confirmation must use the same node for its HTTPS request and
             // WSS heartbeat. The factory endpoint identifies that node.

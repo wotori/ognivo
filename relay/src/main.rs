@@ -2,6 +2,7 @@ mod console;
 mod fleet;
 mod meter;
 mod registry;
+mod time_bootstrap;
 mod web_session;
 use futures_util::{SinkExt, StreamExt};
 use gateway_protocol::wss::{self, MAX_MESSAGE_BYTES as MAX, SUBPROTOCOL};
@@ -363,8 +364,13 @@ fn watch_credentials(
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = env::args().collect();
+    if let [_, command, listen, key] = args.as_slice() {
+        if command == "serve-time" {
+            return time_bootstrap::serve(listen, key).await;
+        }
+    }
     let [_, listen, cert, key, ca, registry] = args.as_slice() else {
-        return Err("usage: ognivo-relay LISTEN CERT KEY DEVICE_CA REGISTRY.json".into());
+        return Err("usage: ognivo-relay LISTEN CERT KEY DEVICE_CA REGISTRY.json | serve-time LISTEN PKCS8_KEY".into());
     };
     let require_pins = match env::var("OGNIVO_REQUIRE_CERT_PINS") {
         Ok(value) if value == "1" => true,

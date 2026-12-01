@@ -2,9 +2,13 @@ use core::{
     ffi::{c_char, c_void, CStr},
     sync::atomic::{AtomicBool, Ordering},
 };
-use gateway_protocol::{deadline::utc_from_calendar, wss::report::CertificateValidity};
+use gateway_core::maintenance::ActivityGate;
+use gateway_protocol::{
+    deadline::utc_from_calendar, time_bootstrap::VALID_EPOCH, wss::report::CertificateValidity,
+};
 
 static TIME_TRUSTED: AtomicBool = AtomicBool::new(false);
+static CLOCK_WRITE: ActivityGate = ActivityGate::new();
 
 extern "C" {
     fn esp_fill_random(buffer: *mut c_void, length: usize);
@@ -123,8 +127,6 @@ pub fn start() -> bool {
     provisioned
 }
 
-const VALID_EPOCH: core::ops::RangeInclusive<i64> = 1_704_067_200..=4_102_444_799;
-
 fn valid_retained_time(epoch: i64, floor: i64) -> bool {
     VALID_EPOCH.contains(&epoch) && VALID_EPOCH.contains(&floor) && epoch >= floor
 }
@@ -134,12 +136,22 @@ pub extern "C" fn trusted_time() -> bool {
     TIME_TRUSTED.load(Ordering::Acquire)
 }
 
-// Only the HTTPS task sets the wall clock. Persist the monotonic floor before
-// exposing the new time to TLS and telemetry.
 pub fn set_clock(epoch: i64) -> bool {
-    if !VALID_EPOCH.contains(&epoch) {
+    update_clock(epoch, false)
+}
+
+pub fn bootstrap_clock(epoch: i64) -> bool {
+    update_clock(epoch, true)
+}
+
+fn update_clock(epoch: i64, only_when_untrusted: bool) -> bool {
+    let Some(_write) = CLOCK_WRITE.acquire() else {
+        return false;
+    };
+    if !VALID_EPOCH.contains(&epoch) || (only_when_untrusted && trusted_time()) {
         return false;
     }
+    // Persist the floor before exposing the new time to TLS and telemetry.
     let mut floor = 0;
     if !(unsafe { identity_clock_floor(&mut floor) })
         || epoch < floor
@@ -154,8 +166,57 @@ pub fn set_clock(epoch: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{valid_retained_time, CertificateValidity, CertificateWindow};
+    use super::{
+        bootstrap_clock, set_clock, trusted_time, valid_retained_time, CertificateValidity,
+        CertificateWindow,
+    };
+    use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use gateway_protocol::deadline::parse;
+
+    static FLOOR: AtomicI64 = AtomicI64::new(0);
+    static WALL_CLOCK: AtomicI64 = AtomicI64::new(0);
+    static STORAGE_READY: AtomicBool = AtomicBool::new(true);
+
+    #[no_mangle]
+    extern "C" fn identity_clock_floor(floor: &mut i64) -> bool {
+        *floor = FLOOR.load(Ordering::Relaxed);
+        true
+    }
+
+    #[no_mangle]
+    extern "C" fn identity_store_clock_floor(epoch: i64) -> bool {
+        if !STORAGE_READY.load(Ordering::Relaxed) {
+            return false;
+        }
+        FLOOR.store(epoch, Ordering::Relaxed);
+        true
+    }
+
+    #[no_mangle]
+    extern "C" fn identity_set_clock(epoch: i64) -> bool {
+        assert_eq!(FLOOR.load(Ordering::Relaxed), epoch);
+        WALL_CLOCK.store(epoch, Ordering::Relaxed);
+        true
+    }
+
+    #[test]
+    fn signed_time_requires_a_durable_floor_and_cannot_replace_a_trusted_clock() {
+        let floor = 1_800_000_000;
+        FLOOR.store(floor, Ordering::Relaxed);
+        assert!(!bootstrap_clock(floor - 1));
+        assert_eq!(WALL_CLOCK.load(Ordering::Relaxed), 0);
+        STORAGE_READY.store(false, Ordering::Relaxed);
+        assert!(!bootstrap_clock(floor + 1));
+        assert!(!trusted_time());
+        assert_eq!(WALL_CLOCK.load(Ordering::Relaxed), 0);
+        STORAGE_READY.store(true, Ordering::Relaxed);
+        assert!(bootstrap_clock(floor + 1));
+        assert!(trusted_time());
+        assert!(!bootstrap_clock(floor + 2));
+        assert_eq!(WALL_CLOCK.load(Ordering::Relaxed), floor + 1);
+        assert!(set_clock(floor + 2));
+        assert_eq!(WALL_CLOCK.load(Ordering::Relaxed), floor + 2);
+    }
 
     #[test]
     fn retained_time_requires_a_saved_floor_and_excludes_rollback() {

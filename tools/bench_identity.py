@@ -40,7 +40,17 @@ def issue(name, ca=None, usage=None, names=()):
 def key_bytes(key):
     return key.private_bytes(PEM,serialization.PrivateFormat.TraditionalOpenSSL,serialization.NoEncryption())
 
-def build(directory, relay_host, relay_port, bench_peer=None, *, enroll_port=None, renew_port=None):
+def time_settings(port, public_key):
+    if not 1 <= port <= 65535:
+        raise ValueError("invalid time source port")
+    key = serialization.load_pem_public_key(public_key.read_bytes())
+    if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise ValueError("time source requires a P-256 public key")
+    normalized = key.public_bytes(PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return {"time_port": str(port), "time_pub": normalized.decode("ascii")}
+
+
+def build(directory, relay_host, relay_port, bench_peer=None, *, enroll_port=None, renew_port=None, time_source=None):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,126}",relay_host) or not 1<=relay_port<=65535:
         raise ValueError("invalid relay host or port")
     if enroll_port is not None and not 1 <= enroll_port <= 65535:
@@ -49,6 +59,7 @@ def build(directory, relay_host, relay_port, bench_peer=None, *, enroll_port=Non
         raise ValueError("invalid renewal port")
     if bench_peer:
         ipaddress.IPv4Address(bench_peer)
+    time_profile = time_settings(*time_source) if time_source is not None else {}
     directory.mkdir(mode=0o700)
     device_id=str(uuid.uuid4())
     serial="G1-"+device_id[:8].upper()
@@ -77,6 +88,9 @@ def build(directory, relay_host, relay_port, bench_peer=None, *, enroll_port=Non
         settings["bench_peer"]=bench_peer
     if renew_port is not None:
         settings["renew_port"] = str(renew_port)
+    if time_profile.get("time_pub") == settings["release_pub"]:
+        raise ValueError("time source and release keys must be distinct")
+    settings.update(time_profile)
     files={"ca.pem":ca[1].public_bytes(PEM),"relay.pem":relay[1].public_bytes(PEM),"relay.key":key_bytes(relay[0]),
            "release.key":key_bytes(release),
            "registry.json":json.dumps([{"device_id":device_id,"serial":serial,
@@ -102,15 +116,20 @@ def main():
     p.add_argument("directory",type=Path)
     p.add_argument("--relay-host",required=True)
     p.add_argument("--relay-port",type=int,default=8443)
+    p.add_argument("--time-port", type=int, help="signed time service port on relay hosts")
+    p.add_argument("--time-public-key", type=Path, help="dedicated P-256 public key for signed time")
     p.add_argument("--enroll-port", type=int, help="Fleet HTTPS port for on-device key enrollment")
     p.add_argument("--renew-port", type=int, help="dedicated relay mTLS port for credential rotation")
     p.add_argument("--bench-peer",help="enable direct TCP listeners for one trusted IPv4 host")
     args=p.parse_args()
+    if (args.time_port is None) != (args.time_public_key is None):
+        p.error("--time-port and --time-public-key must be supplied together")
+    time_source = None if args.time_port is None else (args.time_port, args.time_public_key)
     os.umask(0o077)
     idf=Path(os.environ["IDF_PATH"])
     generator=idf/"components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py"
     build(args.directory,args.relay_host,args.relay_port,args.bench_peer,
-          enroll_port=args.enroll_port, renew_port=args.renew_port)
+          enroll_port=args.enroll_port, renew_port=args.renew_port, time_source=time_source)
     subprocess.run([sys.executable,str(generator),"generate",str(args.directory/"factory.csv"),str(args.directory/"factory.bin"),"0x10000"],check=True)
     print("Private bench material created in",args.directory)
 
