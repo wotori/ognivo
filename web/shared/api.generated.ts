@@ -132,7 +132,7 @@ export interface paths {
         put?: never;
         /**
          * Начать пробное применение конфигурации
-         * @description Требуется роль admin. Использует ETag активной конфигурации.
+         * @description Требуется роль admin. Использует ETag активной конфигурации. Лимит компактного JSON конфигурации составляет 8 КиБ.
          */
         post: operations["startConfigTrial"];
         delete?: never;
@@ -378,7 +378,7 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getFleetConfig"];
-        /** @description Требует право изменения конфигурации. If-Match защищает желаемую ревизию в fleet, base_revision защищает рабочую ревизию на устройстве. */
+        /** @description Требует право изменения конфигурации. If-Match защищает желаемую ревизию в fleet, base_revision защищает рабочую ревизию на устройстве. Лимит компактного JSON конфигурации составляет 8 КиБ. */
         put: operations["putFleetConfig"];
         post?: never;
         delete?: never;
@@ -1087,6 +1087,7 @@ export interface components {
                 rs232: components["schemas"]["PortConfig"];
                 rs485: components["schemas"]["PortConfig"];
             };
+            /** @description До восьми профилей. Суммарный лимит по расписанию составляет восемь сокетов, клиент занимает один, сервер два. */
             connections?: components["schemas"]["TcpConnection"][];
             /**
              * @description Интервал опроса SHT30 через Modbus RTU на RS-485. Ноль отключает опрос.
@@ -1612,6 +1613,7 @@ export interface operations {
         };
         responses: {
             202: components["responses"]["JobAccepted"];
+            413: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
@@ -1919,6 +1921,7 @@ export interface operations {
         };
         responses: {
             202: components["responses"]["JobAccepted"];
+            413: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };

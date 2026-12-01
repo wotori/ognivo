@@ -1,11 +1,16 @@
 //! Confirmed and candidate configurations share one atomic storage record.
-use crate::connection::{valid_hex, valid_host, Connection, Protocol, MAX_CONNECTIONS};
+use crate::connection::{
+    fits_socket_budget, valid_hex, valid_host, Connection, Protocol, MAX_CONNECTIONS,
+};
 use alloc::{format, string::String, vec::Vec};
 use core::net::Ipv4Addr;
 use gateway_protocol::wss::{Port, MAX_CHUNK_BYTES};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_RELAY_ENDPOINTS: usize = 9;
+pub const MAX_CONFIG_JSON_BYTES: usize = 8 * 1024;
+// A snapshot may contain the confirmed configuration, a trial and the previous outcome.
+pub const MAX_CONFIG_SNAPSHOT_BYTES: usize = 3 * MAX_CONFIG_JSON_BYTES + 512;
 pub const DEFAULT_SHT30_INTERVAL_SECONDS: u16 = 10;
 pub const MAX_SHT30_INTERVAL_SECONDS: u16 = 3600;
 
@@ -172,6 +177,7 @@ impl Config {
                         .iter()
                         .any(|other| profile.conflicts_with(other))
             })
+            || !fits_socket_budget(&self.connections)
         {
             return false;
         }

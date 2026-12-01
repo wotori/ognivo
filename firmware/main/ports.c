@@ -12,6 +12,9 @@
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
 #include "nvs.h"
+#include "sdkconfig.h"
+
+_Static_assert(CONFIG_LWIP_MAX_SOCKETS >= 16, "Reserve eight lwIP sockets for management and system traffic");
 
 static SemaphoreHandle_t lock[3];
 static port_stats_t stats[3];
@@ -343,9 +346,17 @@ void ports_launch_tcp(TaskFunction_t raw, TaskFunction_t modbus)
     ESP_ERROR_CHECK(xTaskCreate(modbus, "modbus", 5120, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }
 
-bool ports_launch_profile(TaskFunction_t task, uintptr_t index)
+extern void ognivo_tcp_profile(void *index);
+
+static void tcp_profile_task(void *index)
 {
-    return xTaskCreate(task, "tcp-profile", 5120, (void *)index, 4, NULL) == pdPASS;
+    ognivo_tcp_profile(index);
+    vTaskDelete(NULL);
+}
+
+bool ports_launch_profile(uintptr_t index)
+{
+    return xTaskCreate(tcp_profile_task, "tcp-profile", 5120, (void *)index, 4, NULL) == pdPASS;
 }
 
 void ports_launch_sensor(TaskFunction_t poll, bool uncommissioned)

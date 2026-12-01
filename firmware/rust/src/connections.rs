@@ -7,13 +7,15 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
 use gateway_core::connection::{
-    Address, Connection, Protocol, Transport, MAX_CONNECTIONS, MAX_RAW_FRAME,
+    Address, Connection, Protocol, SocketBudget, Transport, MAX_CONNECTIONS, MAX_RAW_FRAME,
 };
 use gateway_protocol::wss::Port;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static WORKERS: AtomicU32 = AtomicU32::new(0);
+static LAST_LAUNCH_SECOND: AtomicU32 = AtomicU32::new(u32::MAX);
 static STATES: [AtomicU8; MAX_CONNECTIONS] = [const { AtomicU8::new(0) }; MAX_CONNECTIONS];
+static SOCKETS: SocketBudget = SocketBudget::new();
 
 #[derive(Clone, Copy)]
 enum State {
@@ -50,29 +52,34 @@ fn set_state(index: usize, state: State) {
 }
 
 extern "C" {
-    fn ports_launch_profile(task: extern "C" fn(*mut c_void), index: usize) -> bool;
+    fn ports_launch_profile(index: usize) -> bool;
     fn relay_ethernet_ready() -> bool;
 }
 
 pub fn start() {
     STARTED.store(true, Ordering::Release);
-    if let Some((links, _)) = settings::links() {
-        launch(&links.profiles);
-    }
 }
 
-pub fn launch(profiles: &[Connection]) {
+pub fn tick(time: i64) {
     if !STARTED.load(Ordering::Acquire) {
         return;
     }
-    for (index, _) in profiles
+    let second = (time / 1_000_000) as u32;
+    if LAST_LAUNCH_SECOND.swap(second, Ordering::Relaxed) == second {
+        return;
+    }
+    let Some((links, epoch)) = settings::links() else {
+        return;
+    };
+    for (index, _) in links
+        .profiles
         .iter()
         .enumerate()
-        .filter(|(_, profile)| profile.enabled)
+        .filter(|(_, profile)| scheduled(profile, epoch))
     {
         let bit = 1 << index;
         if WORKERS.fetch_or(bit, Ordering::AcqRel) & bit == 0
-            && !(unsafe { ports_launch_profile(worker, index) })
+            && !(unsafe { ports_launch_profile(index) })
         {
             WORKERS.fetch_and(!bit, Ordering::Release);
             crate::diagnostics::diag_event(4, false);
@@ -87,27 +94,39 @@ fn scheduled(profile: &Connection, epoch: u32) -> bool {
         && unsafe { relay_ethernet_ready() }
 }
 
-extern "C" fn worker(arg: *mut c_void) {
+#[no_mangle]
+extern "C" fn ognivo_tcp_profile(arg: *mut c_void) {
     let index = arg as usize;
-    loop {
-        if let Some((links, epoch)) = settings::links() {
-            if let Some(profile) = links.profiles.get(index) {
-                let active = || scheduled(profile, epoch);
-                match &profile.transport {
-                    Transport::Client { addresses } => client(index, profile, addresses, active),
-                    Transport::Server {
-                        tcp_port,
-                        allowed_sources,
-                    } => {
-                        if active() {
-                            server(index, profile, *tcp_port, allowed_sources, active);
-                        }
-                    }
-                }
+    run_profile(index);
+    set_state(index, State::Waiting);
+    WORKERS.fetch_and(!(1 << index), Ordering::Release);
+}
+
+fn run_profile(index: usize) {
+    let Some((links, epoch)) = settings::links() else {
+        return;
+    };
+    let Some(profile) = links
+        .profiles
+        .get(index)
+        .filter(|profile| scheduled(profile, epoch))
+    else {
+        return;
+    };
+    let Some(_reservation) = SOCKETS.acquire(profile) else {
+        return;
+    };
+    let active = || scheduled(profile, epoch);
+    match &profile.transport {
+        Transport::Client { addresses } => client(index, profile, addresses, active),
+        Transport::Server {
+            tcp_port,
+            allowed_sources,
+        } => {
+            if active() {
+                server(index, profile, *tcp_port, allowed_sources, active);
             }
         }
-        set_state(index, State::Waiting);
-        serial_io::delay(1_000);
     }
 }
 

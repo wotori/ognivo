@@ -25,7 +25,9 @@
 </details>
 <div id="uartForms"></div>
 <label>Опрос SHT30 через RS-485, с (0 отключает)<input id="sht30interval" type="number" min="0" max="3600" value="10" required></label>
-<details id="tcpProfiles"><summary>Профили TCP для приборов</summary><div id="connectionForms"></div></details>
+<details id="tcpProfiles"><summary>Профили TCP для приборов</summary>
+<p>До восьми профилей и восьми сокетов в каждый час UTC. Клиент занимает один сокет, сервер два.</p>
+<div id="connectionForms"></div><button type="button" id="addConnection">Добавить профиль</button></details>
 <template id="connectionTemplate"><fieldset>
 <legend></legend>
 <label>Тип подключения<select name="transport"><option value="">Без профиля</option><option value="client">TCP-клиент</option><option value="server">TCP-сервер</option></select></label>
@@ -57,7 +59,7 @@
 <p data-modbus hidden>RS-485 · до 256 байт RTU и 260 байт TCP</p>
 </div>
 </fieldset></template>
-<details id="advanced"><summary>Расширенная конфигурация JSON</summary><label>Полная конфигурация<textarea id="conf" required spellcheck="false" rows="15"></textarea></label></details><button>Применить на 90 секунд</button></form>
+<details id="advanced"><summary>Расширенная конфигурация JSON</summary><label>Полная конфигурация<textarea id="conf" required spellcheck="false" rows="15"></textarea></label></details><button type="submit">Применить на 90 секунд</button></form>
 <div id="trial" hidden><p id="trialState"></p><button id="confirm">Подтвердить настройки</button> <button id="cancel">Вернуть прежние</button></div></section>
 <section><h2>Диагностика</h2><button id="events">Показать журнал</button> <button id="supportReport">Скачать отчёт</button><pre id="eventlog"></pre></section>
 <section><h2>Прошивка</h2><form id="firmware"><label>Подписанный манифест (.jws)<input name="manifest" type="file" accept=".jws" required></label>

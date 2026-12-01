@@ -167,7 +167,7 @@ paths:
       tags: [Local]
       operationId: startConfigTrial
       summary: Начать пробное применение конфигурации
-      description: Требуется роль admin. Использует ETag активной конфигурации.
+      description: Требуется роль admin. Использует ETag активной конфигурации. Лимит компактного JSON конфигурации составляет 8 КиБ.
       security: *localWrite
       parameters:
         - $ref: '#/components/parameters/IfMatch'
@@ -179,6 +179,7 @@ paths:
             schema: { $ref: '#/components/schemas/ConfigChange' }
       responses:
         '202': { $ref: '#/components/responses/JobAccepted' }
+        '413': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
   /api/v1/config/trials/{jobId}/confirm:
     servers: *local
@@ -408,7 +409,8 @@ paths:
       operationId: putFleetConfig
       description: >
         Требует право изменения конфигурации. If-Match защищает желаемую ревизию
-        в fleet, base_revision защищает рабочую ревизию на устройстве.
+        в fleet, base_revision защищает рабочую ревизию на устройстве. Лимит компактного JSON
+        конфигурации составляет 8 КиБ.
       security: *fleetAccess
       parameters:
         - $ref: '#/components/parameters/IfMatch'
@@ -420,6 +422,7 @@ paths:
             schema: { $ref: '#/components/schemas/FleetConfigChange' }
       responses:
         '202': { $ref: '#/components/responses/JobAccepted' }
+        '413': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
   /api/v1/devices/{deviceId}/commands:
     servers: *fleet
@@ -1262,7 +1265,7 @@ components:
         hw_revision: { type: string }
         tcp_connections:
           type: array
-          maxItems: 3
+          maxItems: 8
           description: Состояния профилей TCP в порядке действующей конфигурации.
           items: { enum: [disabled, waiting, connecting, listening, online] }
         active_config_revision: { type: integer, minimum: 0 }
@@ -1395,7 +1398,8 @@ components:
             rs485: { $ref: '#/components/schemas/PortConfig' }
         connections:
           type: array
-          maxItems: 3
+          maxItems: 8
+          description: До восьми профилей. Суммарный лимит по расписанию составляет восемь сокетов, клиент занимает один, сервер два.
           items: { $ref: '#/components/schemas/TcpConnection' }
         sht30_interval_seconds:
           type: integer

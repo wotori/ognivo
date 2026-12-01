@@ -1,10 +1,12 @@
 //! Network mapping for a physical serial interface.
 use alloc::{string::String, vec::Vec};
 use core::net::Ipv4Addr;
+use core::sync::atomic::{AtomicU8, Ordering};
 use gateway_protocol::wss::Port;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_CONNECTIONS: usize = 3;
+pub const MAX_CONNECTIONS: usize = 8;
+pub const MAX_DIRECT_SOCKETS: u8 = 8;
 pub const MAX_ADDRESSES: usize = 8;
 pub const MAX_RAW_FRAME: usize = 1024;
 pub const MAX_PREAMBLE_BYTES: usize = 192;
@@ -133,6 +135,13 @@ pub fn valid_host(host: &str) -> bool {
 }
 
 impl Connection {
+    pub fn socket_cost(&self) -> u8 {
+        match self.transport {
+            Transport::Client { .. } => 1,
+            Transport::Server { .. } => 2,
+        }
+    }
+
     pub fn preamble(&self) -> Option<Vec<u8>> {
         if let Some(id) = &self.eldis_serial_hex {
             return id.encode().map(|bytes| bytes.to_vec());
@@ -229,6 +238,52 @@ impl Connection {
                     })
             }
         }
+    }
+}
+
+pub(crate) fn fits_socket_budget(profiles: &[Connection]) -> bool {
+    (0..24).all(|hour| {
+        profiles
+            .iter()
+            .filter(|profile| profile.scheduled(Some(hour * 3600)))
+            .map(|profile| usize::from(profile.socket_cost()))
+            .sum::<usize>()
+            <= usize::from(MAX_DIRECT_SOCKETS)
+    })
+}
+
+/// Covers the overlap while profiles from the old schedule or revision close.
+#[derive(Default)]
+pub struct SocketBudget(AtomicU8);
+
+impl SocketBudget {
+    pub const fn new() -> Self {
+        Self(AtomicU8::new(0))
+    }
+
+    pub fn acquire(&self, profile: &Connection) -> Option<SocketReservation<'_>> {
+        let count = profile.socket_cost();
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                let next = used + count;
+                (next <= MAX_DIRECT_SOCKETS).then_some(next)
+            })
+            .ok()?;
+        Some(SocketReservation {
+            budget: self,
+            count,
+        })
+    }
+}
+
+pub struct SocketReservation<'a> {
+    budget: &'a SocketBudget,
+    count: u8,
+}
+
+impl Drop for SocketReservation<'_> {
+    fn drop(&mut self) {
+        self.budget.0.fetch_sub(self.count, Ordering::Release);
     }
 }
 
@@ -349,5 +404,81 @@ mod tests {
         assert!(!config.valid());
         config.connections[0].frame.as_mut().unwrap().max_bytes = 1025;
         assert!(!config.connections[0].valid());
+    }
+
+    #[test]
+    fn eight_profiles_share_an_hourly_socket_budget() {
+        let mut config = Config::bench("relay.test", 443);
+        let mut profile = raw();
+        profile.port = Port::Rs485;
+        profile.protocol = Protocol::ModbusTcp;
+        profile.frame = None;
+        profile.identification_hex = None;
+        profile.utc_hours = alloc::vec![8];
+        config.connections = (0..MAX_CONNECTIONS)
+            .map(|index| {
+                let mut profile = profile.clone();
+                profile.transport = Transport::Client {
+                    addresses: (0..MAX_ADDRESSES)
+                        .map(|backup| Address {
+                            host: alloc::format!("meter-{index}-replica-{backup}.bench.example"),
+                            port: 4201,
+                        })
+                        .collect(),
+                };
+                profile
+            })
+            .collect();
+        assert!(config.valid());
+        assert!(serde_json::to_vec(&config).unwrap().len() <= crate::config::MAX_CONFIG_JSON_BYTES);
+        let mut snapshot = crate::config::Snapshot::new(config.clone());
+        let mut candidate = config.clone();
+        candidate.sht30_interval_seconds = Some(42);
+        snapshot.start(0, "first", candidate.clone()).unwrap();
+        snapshot.finish("first", "cancelled").unwrap();
+        candidate.sht30_interval_seconds = Some(43);
+        snapshot.start(0, "second", candidate.clone()).unwrap();
+        let persisted = serde_json::to_vec(&snapshot).unwrap();
+        assert!(persisted.len() <= crate::config::MAX_CONFIG_SNAPSHOT_BYTES);
+        let mut loaded: crate::config::Snapshot = serde_json::from_slice(&persisted).unwrap();
+        assert_eq!(loaded.effective(), &candidate);
+        loaded.recover();
+        assert_eq!(loaded.effective(), &config);
+
+        config.connections[0].transport = Transport::Server {
+            tcp_port: 4502,
+            allowed_sources: alloc::vec![Ipv4Addr::new(192, 0, 2, 9)],
+        };
+        assert!(!config.valid());
+        config.connections[7].utc_hours = alloc::vec![9];
+        assert!(config.valid());
+        config.connections[0].enabled = false;
+        config.connections[7].utc_hours = alloc::vec![8];
+        assert!(config.valid());
+        config.connections.push(profile);
+        assert!(!config.valid());
+    }
+
+    #[test]
+    fn reservations_protect_management_during_a_profile_change() {
+        let client = raw();
+        let mut server = client.clone();
+        server.transport = Transport::Server {
+            tcp_port: 4502,
+            allowed_sources: alloc::vec![Ipv4Addr::new(192, 0, 2, 9)],
+        };
+        let sockets = SocketBudget::new();
+        let first = sockets.acquire(&server).unwrap();
+        let _others = [
+            sockets.acquire(&server).unwrap(),
+            sockets.acquire(&client).unwrap(),
+            sockets.acquire(&client).unwrap(),
+            sockets.acquire(&client).unwrap(),
+            sockets.acquire(&client).unwrap(),
+        ];
+        assert!(sockets.acquire(&client).is_none());
+        drop(first);
+        let _replacement = sockets.acquire(&server).unwrap();
+        assert!(sockets.acquire(&client).is_none());
     }
 }

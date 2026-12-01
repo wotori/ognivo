@@ -2,6 +2,8 @@ import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { ConfigSnapshot, Ethernet, GatewayConfig, PortName, SerialPort, TcpConnection } from "./management";
 
 const ports = ["rs232", "rs485"] as const;
+const maxProfiles = 8;
+const profileIndexes = Array.from({ length: maxProfiles }, (_, index) => index);
 const words = (value: string) => value.split(/[,\n]+/).map((word) => word.trim()).filter(Boolean);
 
 class FieldError extends Error {
@@ -107,7 +109,7 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
     return profile;
   }
 
-  const connections = [0, 1, 2].map(connection).filter((value) => value !== null);
+  const connections = profileIndexes.map(connection).filter((value) => value !== null);
   const pollInterval = integer("sht30_interval_seconds", 0, 3600);
   return {
     ...base,
@@ -249,6 +251,18 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
   );
 }
 
+function ConnectionProfiles({ initial }: { initial: TcpConnection[] }) {
+  const [count, setCount] = useState(Math.max(3, Math.min(maxProfiles, initial.length)));
+  return (
+    <details>
+      <summary>Профили TCP для приборов</summary>
+      <p className="text-muted">До восьми профилей и восьми сокетов в каждый час UTC. Клиент занимает один сокет, сервер два.</p>
+      {profileIndexes.slice(0, count).map((index) => <ConnectionFields key={index} index={index} initial={initial[index]} />)}
+      {count < maxProfiles && <button type="button" className="secondary" onClick={() => setCount(count + 1)}>Добавить профиль</button>}
+    </details>
+  );
+}
+
 type EditorProps = {
   snapshot: ConfigSnapshot;
   disabled: boolean;
@@ -365,10 +379,7 @@ export function ConfigEditor({ snapshot, disabled, onApply }: EditorProps) {
             <input name="sht30_interval_seconds" type="number" min={0} max={3600}
               defaultValue={initial.sht30_interval_seconds ?? 10} required />
           </label>
-          <details>
-            <summary>Профили TCP для приборов</summary>
-            {[0, 1, 2].map((index) => <ConnectionFields key={index} index={index} initial={initial.connections?.[index]} />)}
-          </details>
+          <ConnectionProfiles initial={initial.connections ?? []} />
         </fieldset>
         <div className="toolbar toolbar-start">{buttons}</div>
       </form>

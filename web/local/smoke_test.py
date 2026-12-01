@@ -23,6 +23,11 @@ CONFIG = {
         for port, mode in [("rs232", "raw"), ("rs485", "modbus_gateway")]
     },
 }
+RESERVE_PROFILES = [
+    {"enabled": False, "port": "rs485", "protocol": "modbus_tcp",
+     "transport": {"mode": "client", "addresses": [{"host": f"reserve-{index}.test", "port": 4201}]}}
+    for index in range(2, 9)
+]
 STATUS = {
     "serial": "G1-REACT", "fw_version": "0.1.12", "active_slot": "ota_0",
     "link": "online", "time_quality": "trusted", "ports": {"rs232": PORT, "rs485": PORT},
@@ -112,6 +117,7 @@ def main():
                 "frame": {"idle_ms": 150, "max_bytes": 256}, "utc_hours": [9, 10],
                 "identification_hex": "aa52",
             }
+            assert state["candidate"]["connections"][1:] == RESERVE_PROFILES
             state["trial"] = {
                 "job_id": req.headers["idempotency-key"], "config_revision": 1,
                 "state": "applying", "remaining_seconds": 90,
@@ -210,6 +216,15 @@ def main():
             page.locator('[name="tcp0.hours"]').fill("9, 10")
             page.locator('[name="tcp0.identity"]').select_option("hex")
             page.locator('[name="tcp0.identification_hex"]').fill("aa52")
+            add = page.get_by_role("button", name="Добавить профиль")
+            for _ in range(5):
+                add.click()
+            assert add.is_hidden()
+            for index in range(1, 8):
+                page.locator(f'[name="tcp{index}.mode"]').select_option("client")
+                page.locator(f'[name="tcp{index}.protocol"]').select_option("modbus_tcp")
+                page.locator(f'[name="tcp{index}.enabled"]').uncheck()
+                page.locator(f'[name="tcp{index}.addresses"]').fill(f"reserve-{index + 1}.test:4201")
             page.get_by_role("button", name="Применить на 90 секунд").click()
             page.get_by_text("IPv4 кандидата 192.0.2.20.", exact=False).wait_for()
             state["offline"] = False
@@ -224,6 +239,8 @@ def main():
             page.get_by_text("Настройки подтверждены.").wait_for()
             assert page.locator('[name="rs232.baud_rate"]').input_value() == "19200"
             assert page.locator('[name="sht30_interval_seconds"]').input_value() == "30"
+            assert page.locator('[name="tcp7.addresses"]').input_value() == "reserve-8.test:4201"
+            assert not page.locator('[name="tcp7.enabled"]').is_checked()
 
             page.get_by_role("button", name="Прошивка", exact=True).click()
             page.locator('input[name="manifest"]').set_input_files({

@@ -1,12 +1,15 @@
 use crate::{diagnostics::diag_event, ota, port_access::Maintenance, MAINTENANCE_ACTIVITY};
-use alloc::{string::ToString, sync::Arc, vec, vec::Vec};
+use alloc::{string::ToString, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, c_int, CStr},
     sync::atomic::{AtomicU32, Ordering},
 };
 use gateway_core::{
-    config::{Config, Ethernet, Relay, Serial, Snapshot, DEFAULT_SHT30_INTERVAL_SECONDS},
+    config::{
+        Config, Ethernet, Relay, Serial, Snapshot, DEFAULT_SHT30_INTERVAL_SECONDS,
+        MAX_CONFIG_JSON_BYTES, MAX_CONFIG_SNAPSHOT_BYTES,
+    },
     connection::Connection,
     maintenance::Activity,
 };
@@ -197,7 +200,6 @@ fn now() -> i64 {
 }
 
 fn publish(value: Option<Plan>) {
-    let links = value.as_ref().map(|p| p.links.clone());
     let old = unsafe {
         settings_snapshot_lock();
         let old = core::mem::replace(&mut *PUBLISHED.0.get(), value);
@@ -206,9 +208,6 @@ fn publish(value: Option<Plan>) {
         old
     };
     drop(old);
-    if let Some(links) = links {
-        crate::connections::launch(&links.profiles);
-    }
 }
 
 fn published() -> Option<Applied> {
@@ -432,6 +431,8 @@ extern "C" fn settings_watch_tick() {
         }
         Tick::Idle => (),
     }
+    drop(guard);
+    crate::connections::tick(time);
 }
 
 #[no_mangle]
@@ -456,7 +457,10 @@ pub fn settings_port_mode(port: c_int) -> u8 {
 }
 
 fn load() -> Result<Snapshot, &'static str> {
-    let mut data = vec![0; 16384];
+    let mut data = Vec::new();
+    data.try_reserve_exact(MAX_CONFIG_SNAPSHOT_BYTES)
+        .map_err(|_| "storage")?;
+    data.resize(MAX_CONFIG_SNAPSHOT_BYTES, 0);
     let n = unsafe { settings_read(data.as_mut_ptr(), data.len()) };
     if n == 0 {
         let host = unsafe { CStr::from_ptr(settings_default_host()) }
@@ -469,10 +473,10 @@ fn load() -> Result<Snapshot, &'static str> {
             Err("identity")
         };
     }
-    if n < 0 {
-        return Err("storage");
-    }
-    let s: Snapshot = serde_json::from_slice(&data[..n as usize]).map_err(|_| "storage")?;
+    let data = data
+        .get(..usize::try_from(n).map_err(|_| "storage")?)
+        .ok_or("storage")?;
+    let s: Snapshot = serde_json::from_slice(data).map_err(|_| "storage")?;
     if !s.active.valid() || !s.effective().valid() {
         return Err("storage");
     }
@@ -480,7 +484,9 @@ fn load() -> Result<Snapshot, &'static str> {
 }
 fn store(s: &Snapshot) -> Result<(), &'static str> {
     let data = serde_json::to_vec(s).map_err(|_| "storage")?;
-    if data.len() > 16384 || unsafe { settings_store(data.as_ptr(), data.len()) } != 0 {
+    if data.len() > MAX_CONFIG_SNAPSHOT_BYTES
+        || unsafe { settings_store(data.as_ptr(), data.len()) } != 0
+    {
         return Err("storage");
     }
     Ok(())
@@ -520,8 +526,11 @@ fn execute(
             if obj.as_object().is_none_or(|o| o.len() != 1) {
                 return Err("invalid_config");
             }
-            let c: Config =
-                serde_json::from_value(obj["config"].take()).map_err(|_| "invalid_config")?;
+            let candidate = obj["config"].take();
+            if candidate.to_string().len() > MAX_CONFIG_JSON_BYTES {
+                return Err("config_too_large");
+            }
+            let c: Config = serde_json::from_value(candidate).map_err(|_| "invalid_config")?;
             // This board profile has no VPN attestation. A site profile must authorize that policy.
             if c.relay.policy != "mtls" {
                 return Err("unsupported_policy");
@@ -582,6 +591,7 @@ pub fn action(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, (i32,
     execute(guard.runtime(), op, id, base, data, now()).map_err(|error| {
         let status = match error {
             "stale_revision" => 412,
+            "config_too_large" => 413,
             "busy" | "conflict" | "no_such_trial" | "candidate_unavailable" => 409,
             "not_found" => 404,
             "storage" | "identity" => 503,
@@ -608,6 +618,7 @@ mod tests {
         Access, Config, ConfigTrialOutcomeState, ConfigTrialState, Runtime, Schedule, Snapshot,
     };
     use super::{Ethernet, EthernetReconnect};
+    use alloc::vec;
     use core::sync::atomic::{AtomicBool, Ordering};
 
     static LOCKED: AtomicBool = AtomicBool::new(false);

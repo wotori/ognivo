@@ -67,7 +67,15 @@ async def scenario(root, binary):
         "ports": {port: {"mode": "raw" if port == "rs232" else "modbus_gateway", "baud_rate": 9600,
                          "data_bits": 8, "parity": "none", "stop_bits": 1} for port in ("rs232", "rs485")},
     }
-    candidate = config | {"sht30_interval_seconds": 42}
+    connections = [
+        {"enabled": True, "port": "rs485", "protocol": "modbus_tcp",
+         "transport": {"mode": "client", "addresses": [
+             {"host": f"primary-{index}.test", "port": 4201},
+             {"host": f"reserve-{index}.test", "port": 4202},
+         ]}}
+        for index in range(1, 9)
+    ]
+    candidate = config | {"sht30_interval_seconds": 42, "connections": connections}
     status = {"device_id": device, "serial": serial, "hw_revision": "bench-1", "fw_version": "0.1.13",
               "link": "online", "time_quality": "trusted", "ports": {
                   port: {"state": "idle", "rx_bytes": 0, "tx_bytes": 0, "timeouts": 0}
@@ -191,6 +199,17 @@ async def scenario(root, binary):
             assert code == 201 and rotation["state"] == "awaiting_csr"
             assert http(primary, "DELETE", f"{rotation_path}/{rotation['rotation_id']}")[0] == 204
             config_request = {"base_revision": 0, "config": candidate, "expires_at": expiry}
+            oversized_profiles = [
+                profile | {"transport": {"mode": "client", "addresses": [
+                    {"host": f"meter-{index}-{replica}." + "standby-subnet." * 8 + "factory.test", "port": 4201}
+                    for replica in range(8)
+                ]}}
+                for index, profile in enumerate(connections)
+            ]
+            oversized = config_request | {"config": candidate | {"connections": oversized_profiles}}
+            code, error = http(primary, "PUT", f"{operator}/config", oversized,
+                               {"Idempotency-Key": str(uuid4()), "If-Match": '"0"'})
+            assert code == 413 and error["code"] == "config_too_large"
             submissions = await asyncio.gather(*[
                 asyncio.to_thread(http, node, "PUT", f"{operator}/config", config_request,
                                   {"Idempotency-Key": config_id, "If-Match": '"0"'})
@@ -200,6 +219,7 @@ async def scenario(root, binary):
             await heartbeat(old_ws, old_sid, initial)
             original = await receive(old_ws)
             assert original["id"] == config_id and original["type"] == "config.apply"
+            assert original["body"]["config"]["connections"] == connections
             applied = journal.apply(original, {"job_id": config_id, "state": "awaiting_confirmation",
                                                "kind": "config", "config_revision": 1})
             # Keep the old process running; the new connection takes over ownership

@@ -9,7 +9,7 @@ use axum::{
 };
 use axum_server::tls_rustls::RustlsConfig;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use gateway_core::config::Config;
+use gateway_core::config::{Config, MAX_CONFIG_JSON_BYTES};
 use gateway_protocol::manifest;
 use gateway_protocol::wss::{
     self,
@@ -911,6 +911,9 @@ async fn put_config(
     Json(body): Json<Value>,
 ) -> Reply {
     let c = f.authorize(&h, id, "gateway.configure")?;
+    if body["config"].to_string().len() > MAX_CONFIG_JSON_BYTES {
+        return Err(Denied(413, "config_too_large"));
+    }
     if body["base_revision"]
         .as_u64()
         .is_none_or(|i| i > u32::MAX.into())

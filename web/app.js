@@ -13,7 +13,8 @@ async function api(path, method="GET", body, extra={}, signal) {
   if (!res.ok) {
     const problem=await res.json().catch(()=>({}));
     if(res.status===401&&session===requestSession) screen(null);
-    throw Object.assign(Error(problem.code||"HTTP "+res.status),{status:res.status});
+    const reason=problem.code==="config_too_large"?"Конфигурация превышает лимит 8 КиБ в компактном JSON.":problem.code;
+    throw Object.assign(Error(reason||"HTTP "+res.status),{status:res.status});
   }
   return res.status===204?null:res.json();
 }
@@ -50,12 +51,20 @@ for(const port of ["rs232","rs485"]) {
   editField(group,"Стоповые биты",port+"_stop_bits",[1,2]);el("uartForms").append(group);
 }
 const words=value=>value.split(/[,\n]+/).map(s=>s.trim()).filter(Boolean);
-const profiles=Array.from({length:3},(_,index)=>{
-  const group=el("connectionTemplate").content.firstElementChild.cloneNode(true);
-  group.querySelector("legend").textContent="Подключение "+(index+1);
-  group.id="connection"+(index+1);el("connectionForms").append(group);
-  return group;
-});
+const profiles=[];
+const maxProfiles=8;
+function showConnectionForms(count) {
+  while(profiles.length<Math.min(maxProfiles,count)) {
+    const index=profiles.length+1;
+    const group=el("connectionTemplate").content.firstElementChild.cloneNode(true);
+    group.querySelector("legend").textContent="Подключение "+index;
+    group.id="connection"+index;
+    drawProfile(group);
+    profiles.push(group);
+    el("connectionForms").append(group);
+  }
+  el("addConnection").hidden=profiles.length>=maxProfiles;
+}
 const fields=group=>Object.fromEntries(Array.from(group.querySelectorAll("[name]"),field=>[field.name,field]));
 function showProfile(group,f) {
   const active=!!f.transport.value, modbus=f.protocol.value==="modbus_tcp";
@@ -110,7 +119,8 @@ function readProfile(group) {
   }
   return c;
 }
-for(const group of profiles) drawProfile(group);
+showConnectionForms(3);
+el("addConnection").addEventListener("click",()=>showConnectionForms(profiles.length+1));
 function drawSettings(c) {
   const net=c.network.ethernet;
   el("netmode").value=net.mode;el("staticip").hidden=net.mode!=="static";
@@ -120,6 +130,7 @@ function drawSettings(c) {
   el("sht30interval").value=c.sht30_interval_seconds??10;
   el("relayIdentification").value=c.relay.identification_hex||"";
   el("relayChunk").value=c.relay.serial_chunk_bytes??"";
+  showConnectionForms(c.connections?.length??0);
   profiles.forEach((group,index)=>drawProfile(group,c.connections?.[index]));
   for(const [port,conf] of Object.entries(c.ports)) for(const key of ["mode","baud_rate","data_bits","parity","stop_bits"]) el(port+"_"+key).value=conf[key];
 }
@@ -161,7 +172,7 @@ handler(el("supportReport"), "click", async () => {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
-const configSubmit=el("configure").querySelector("button");
+const configSubmit=el("configure").querySelector('button[type="submit"]');
 const trialMessages={
   applying:"Устройство применяет пробные настройки.",
   awaiting_confirmation:"Пробные настройки применены. Проверьте связь по актуальному адресу шлюза.",
@@ -188,6 +199,7 @@ function showTrial(){
   const stale=Number.isInteger(reportedRevision)&&revision!==reportedRevision;
   configSubmit.hidden=!admin;
   configSubmit.disabled=trialBusy||!!trial||stale;
+  el("addConnection").disabled=!admin||configSubmit.disabled;
   el("trial").hidden=!trial&&!lastTrial;
   el("confirm").hidden=!admin||!trial;
   el("confirm").disabled=!canChange||!ready;

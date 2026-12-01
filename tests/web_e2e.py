@@ -11,6 +11,11 @@ ROOT=Path(__file__).resolve().parents[1]
 SUPPORT=json.loads((ROOT/"tests"/"fixtures"/"support-report.json").read_text())
 CFG={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy":"mtls","endpoints":["wss://relay.test/device/v1/connect"]},
      "ports":{p:{"mode":mode,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p, mode in [("rs232","raw"),("rs485","modbus_gateway")]}}
+RESERVE_PROFILES = [
+    {"enabled": False, "port": "rs485", "protocol": "modbus_tcp",
+     "transport": {"mode": "client", "addresses": [{"host": f"reserve-{index}.test", "port": 4201}]}}
+    for index in range(3, 9)
+]
 port={"state":"idle","rx_bytes":8,"tx_bytes":9,"timeouts":0}
 OTA_JOB="f0c91f0f-2bd0-4df7-9699-b2c89e8aac15"
 ROLLBACK_JOB="8dae5494-4500-49fe-83a0-8c336b6c7a6a"
@@ -59,7 +64,7 @@ def mocked(route):
                      "custom_id_hex": "00000000000000000000000000000002"}},
                 {"enabled": True, "port": "rs485", "protocol": "modbus_tcp",
                  "transport": {"mode": "server", "tcp_port": 4502, "allowed_sources": ["192.0.2.9"]}}
-            ],
+            ] + RESERVE_PROFILES,
         }
         state["candidate"]=req.post_data_json["config"]
         state["trial_ip"]=state["candidate"]["network"]["ethernet"]["address"]
@@ -126,6 +131,16 @@ def main():
             second.locator('[name=protocol]').select_option("modbus_tcp")
             second.locator('[name=tcpPort]').fill("4502")
             second.locator('[name=sources]').fill("192.0.2.9")
+            add = page.get_by_role("button", name="Добавить профиль")
+            for _ in range(5):
+                add.click()
+            assert add.is_hidden()
+            for index in range(3, 9):
+                reserve = page.locator(f"#connection{index}")
+                reserve.locator('[name=transport]').select_option("client")
+                reserve.locator('[name=protocol]').select_option("modbus_tcp")
+                reserve.locator('[name=enabled]').uncheck()
+                reserve.locator('[name=addresses]').fill(f"reserve-{index}.test:4201")
             submit=page.get_by_role("button",name="Применить на 90 секунд")
             status_reads=state["status_reads"]
             submit.click()
@@ -155,6 +170,8 @@ def main():
             assert first.locator('[name=identityMode]').input_value() == "eldis"
             assert first.locator('[name=eldisSerial]').input_value() == "305419896"
             assert second.locator('[name=port]').input_value() == "rs485"
+            assert page.locator('#connection8 [name=addresses]').input_value() == "reserve-8.test:4201"
+            assert not page.locator('#connection8 [name=enabled]').is_checked()
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), page.evaluate("Array.from(document.querySelectorAll('*')).filter(n=>n.getBoundingClientRect().right>innerWidth).map(n=>[n.tagName,n.id,n.offsetWidth])")
             state.update(job=ROLLBACK_JOB,trial_state="reverting",remaining=0,trial_ip="192.0.2.30")
             page.get_by_role("button",name="Обновить",exact=True).click()
