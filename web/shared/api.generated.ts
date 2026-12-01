@@ -525,6 +525,104 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/devices/{deviceId}/certificate-rotations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+            };
+            cookie?: never;
+        };
+        /** @description До 20 ротаций шлюза от новых к старым. Требует gateway.enroll. */
+        get: operations["listCertificateRotations"];
+        put?: never;
+        /** @description Разрешает один запрос ротации для сертификата действующей WSS-сессии. Требует gateway.enroll. */
+        post: operations["startCertificateRotation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/devices/{deviceId}/certificate-rotations/{rotationId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                rotationId: components["parameters"]["RotationId"];
+            };
+            cookie?: never;
+        };
+        /** @description Состояние, CSR и аудит. Требует gateway.enroll. */
+        get: operations["getCertificateRotation"];
+        put?: never;
+        post?: never;
+        /** @description Отменяет неподтверждённую ротацию. Допуск отпечатков изменяется в реестре. Требует gateway.enroll. */
+        delete: operations["cancelCertificateRotation"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/devices/{deviceId}/certificate-rotations/{rotationId}/certificate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                rotationId: components["parameters"]["RotationId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** @description Публикует подписанный сертификат для полученного CSR. Оба отпечатка должны быть допущены. Требует gateway.enroll. */
+        put: operations["publishRotatedCertificate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/device/v1/certificate/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Возвращает разрешённую ротацию для предъявленного действующего сертификата. */
+        get: operations["getDeviceCertificateRenewal"];
+        put?: never;
+        /** @description Регистрирует CSR нового ключа. Повтор с тем же ключом возвращает состояние или опубликованный сертификат. */
+        post: operations["submitDeviceCertificateRenewal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/device/v1/certificate/renew/{rotationId}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rotationId: components["parameters"]["RotationId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Подтверждает ротацию с новым клиентским сертификатом после первого принятого heartbeat той же WSS-сессии. Записанное подтверждение можно получить повторно. */
+        post: operations["confirmDeviceCertificateRenewal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/rollouts": {
         parameters: {
             query?: never;
@@ -688,6 +786,36 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        DeviceRotationProgress: {
+            /** Format: uuid */
+            rotation_id: string;
+            /** @enum {unknown} */
+            state: "awaiting_csr" | "awaiting_certificate" | "ready" | "confirmed";
+            /** Format: date-time */
+            expires_at: string;
+        };
+        RotationStatus: {
+            /** Format: uuid */
+            rotation_id: string;
+            /** @enum {unknown} */
+            state: "awaiting_csr" | "awaiting_certificate" | "ready" | "confirmed" | "cancelled" | "expired";
+            /** Format: date-time */
+            expires_at: string;
+            created_by: string;
+            /** Format: date-time */
+            created_at: string;
+            previous_certificate_sha256: string;
+            candidate_certificate_sha256: string | null;
+            issued_by: string | null;
+            /** Format: date-time */
+            issued_at: string | null;
+            /** Format: date-time */
+            confirmed_at: string | null;
+            cancelled_by: string | null;
+            /** Format: date-time */
+            cancelled_at: string | null;
+            csr_pem?: string | null;
+        };
         LocalEnrollmentStatus: {
             /** @enum {unknown} */
             state: "disabled" | "required" | "pending" | "restart_required" | "enrolled";
@@ -1087,6 +1215,24 @@ export interface components {
         };
     };
     responses: {
+        /** @description Состояние ротации шлюза. */
+        RotationStatus: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["RotationStatus"];
+            };
+        };
+        /** @description Состояние ротации на устройстве. */
+        DeviceRotationProgress: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["DeviceRotationProgress"];
+            };
+        };
         /** @description Состояние заявки и данные аудита. */
         Enrollment: {
             headers: {
@@ -1152,6 +1298,7 @@ export interface components {
         };
     };
     parameters: {
+        RotationId: string;
         EnrollmentId: string;
         RolloutId: string;
         JobId: string;
@@ -1938,6 +2085,184 @@ export interface operations {
                     };
                 };
             };
+            default: components["responses"]["Error"];
+        };
+    };
+    listCertificateRotations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description История ротаций. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["RotationStatus"][];
+                    };
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    startCertificateRotation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Format: date-time
+                     * @description Срок до 24 часов.
+                     */
+                    expires_at: string;
+                };
+            };
+        };
+        responses: {
+            201: components["responses"]["RotationStatus"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getCertificateRotation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                rotationId: components["parameters"]["RotationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["RotationStatus"];
+            default: components["responses"]["Error"];
+        };
+    };
+    cancelCertificateRotation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                rotationId: components["parameters"]["RotationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Ротация отменена. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    publishRotatedCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                rotationId: components["parameters"]["RotationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollmentCertificate"];
+            };
+        };
+        responses: {
+            200: components["responses"]["RotationStatus"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getDeviceCertificateRenewal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["DeviceRotationProgress"];
+            /** @description Активной заявки для текущего сертификата нет. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    submitDeviceCertificateRenewal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    rotation_id: string;
+                    csr_pem: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Сертификат и цепочка для пробного подключения. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceRotationProgress"] & {
+                        /** @constant */
+                        state?: "ready";
+                        client_certificate_pem: components["schemas"]["EnrollmentCertificate"]["client_certificate_pem"];
+                        issuer_chain_pem: components["schemas"]["EnrollmentCertificate"]["issuer_chain_pem"];
+                    };
+                };
+            };
+            202: components["responses"]["DeviceRotationProgress"];
+            default: components["responses"]["Error"];
+        };
+    };
+    confirmDeviceCertificateRenewal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rotationId: components["parameters"]["RotationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["DeviceRotationProgress"];
             default: components["responses"]["Error"];
         };
     };

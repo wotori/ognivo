@@ -84,9 +84,9 @@ struct Submit {
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Issued {
-    client_certificate_pem: String,
-    issuer_chain_pem: String,
+pub(super) struct Issued {
+    pub client_certificate_pem: String,
+    pub issuer_chain_pem: String,
 }
 
 struct Claim {
@@ -155,7 +155,7 @@ impl Claim {
     }
 }
 
-fn expires_text(epoch: i64) -> String {
+pub(super) fn expires_text(epoch: i64) -> String {
     OffsetDateTime::from_unix_timestamp(epoch)
         .expect("validated claim expiry")
         .format(&Rfc3339)
@@ -175,7 +175,7 @@ fn operator_claim(db: &Connection, org: &str, device: Uuid, claim: Uuid) -> Resu
     .ok_or(Denied(404, "unknown_enrollment"))
 }
 
-fn digest(bytes: &[u8]) -> [u8; 32] {
+pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {
     digest::digest(&SHA256, bytes)
         .as_ref()
         .try_into()
@@ -196,7 +196,7 @@ fn pem_block(label: &str, der: &[u8]) -> String {
     pem
 }
 
-fn csr(text: &str) -> Result<([u8; 32], String), Denied> {
+pub(super) fn csr(text: &str) -> Result<([u8; 32], String), Denied> {
     let invalid = || Denied(422, "invalid_enrollment_csr");
     let input = text.trim().as_bytes();
     if input.len() > 4096 || !input.starts_with(b"-----BEGIN CERTIFICATE REQUEST-----") {
@@ -248,7 +248,7 @@ fn parse_chain(pem: &str, limit: usize) -> Result<Vec<CertificateDer<'static>>, 
     Ok(chain)
 }
 
-fn check_bundle(
+pub(super) fn check_bundle(
     enrollment: &Enrollment,
     bundle: &Issued,
     device: Uuid,

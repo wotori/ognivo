@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 mod enrollment;
 mod rollout;
+mod rotation;
 
 #[derive(Clone)]
 struct Artifact {
@@ -93,6 +94,7 @@ pub struct Options {
     console: Option<crate::console::Options>,
     #[serde(default)]
     enrollment_enabled: bool,
+    certificate_renew_listen: Option<SocketAddr>,
     #[serde(default)]
     releases: HashMap<String, ArtifactPath>,
 }
@@ -968,6 +970,7 @@ pub async fn start(
     registry: Registry,
     sessions: crate::Sessions,
     verifier: ClientTrust,
+    renewal_tls: tokio_rustls::TlsAcceptor,
 ) -> Result<Shared, Error> {
     let opts: Options = serde_json::from_slice(&fs::read(path)?)?;
     let db = Connection::open(&opts.database)?;
@@ -981,6 +984,9 @@ pub async fn start(
     rollout::init(&db)?;
     if opts.enrollment_enabled {
         enrollment::init(&db)?;
+    }
+    if opts.certificate_renew_listen.is_some() {
+        rotation::init(&db)?;
     }
     let has_durable_dispatch: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='durable_dispatch')",
@@ -1050,8 +1056,7 @@ pub async fn start(
         https_port: listener.local_addr()?.port(),
         sessions,
         devices,
-        enrollment: opts
-            .enrollment_enabled
+        enrollment: (opts.enrollment_enabled || opts.certificate_renew_listen.is_some())
             .then_some(enrollment::Enrollment { registry, verifier }),
         db: Mutex::new(db),
         validation,
@@ -1067,8 +1072,13 @@ pub async fn start(
         .route("/api/v1/devices/{id}/jobs", get(list_jobs))
         .route("/api/v1/devices/{id}/jobs/{job}", get(lookup))
         .merge(rollout::routes())
-        .merge(if f.enrollment.is_some() {
+        .merge(if opts.enrollment_enabled {
             enrollment::operator_routes()
+        } else {
+            Router::new()
+        })
+        .merge(if opts.certificate_renew_listen.is_some() {
+            rotation::operator_routes()
         } else {
             Router::new()
         })
@@ -1094,7 +1104,7 @@ pub async fn start(
             post(crate::meter::exchange),
         )
         .route("/device/v1/releases/{release}/image", get(download))
-        .merge(if f.enrollment.is_some() {
+        .merge(if opts.enrollment_enabled {
             enrollment::device_routes()
         } else {
             Router::new()
@@ -1105,6 +1115,9 @@ pub async fn start(
     let tls = RustlsConfig::from_pem_file(cert, key).await?;
 
     eprintln!("fleet {}", listener.local_addr()?);
+    if let Some(address) = opts.certificate_renew_listen {
+        rotation::listen(address, renewal_tls, f.clone())?;
+    }
     let server = axum_server::from_tcp_rustls(listener, tls)?;
     tokio::spawn(async move {
         if let Err(e) = server.serve(routes.into_make_service()).await {

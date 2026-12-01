@@ -608,6 +608,143 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/EnrollmentCertificate' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/certificate-rotations:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    get:
+      tags: [Fleet]
+      operationId: listCertificateRotations
+      description: До 20 ротаций шлюза от новых к старым. Требует gateway.enroll.
+      security: *fleetAccess
+      responses:
+        '200':
+          description: История ротаций.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 20
+                    items: { $ref: '#/components/schemas/RotationStatus' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Fleet]
+      operationId: startCertificateRotation
+      description: Разрешает один запрос ротации для сертификата действующей WSS-сессии. Требует gateway.enroll.
+      security: *fleetAccess
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expires_at]
+              properties:
+                expires_at: { type: string, format: date-time, description: Срок до 24 часов. }
+      responses:
+        '201': { $ref: '#/components/responses/RotationStatus' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/certificate-rotations/{rotationId}:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+      - $ref: '#/components/parameters/RotationId'
+    get:
+      tags: [Fleet]
+      operationId: getCertificateRotation
+      description: Состояние, CSR и аудит. Требует gateway.enroll.
+      security: *fleetAccess
+      responses:
+        '200': { $ref: '#/components/responses/RotationStatus' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Fleet]
+      operationId: cancelCertificateRotation
+      description: Отменяет неподтверждённую ротацию. Допуск отпечатков изменяется в реестре. Требует gateway.enroll.
+      security: *fleetAccess
+      responses:
+        '204': { description: Ротация отменена. }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/certificate-rotations/{rotationId}/certificate:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+      - $ref: '#/components/parameters/RotationId'
+    put:
+      tags: [Fleet]
+      operationId: publishRotatedCertificate
+      description: Публикует подписанный сертификат для полученного CSR. Оба отпечатка должны быть допущены. Требует gateway.enroll.
+      security: *fleetAccess
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EnrollmentCertificate' }
+      responses:
+        '200': { $ref: '#/components/responses/RotationStatus' }
+        default: { $ref: '#/components/responses/Error' }
+  /device/v1/certificate/renew:
+    servers: &renewalServer
+      - url: https://relay.example.invalid:8444
+    get:
+      tags: [Fleet]
+      operationId: getDeviceCertificateRenewal
+      description: Возвращает разрешённую ротацию для предъявленного действующего сертификата.
+      security: &renewalMtls
+        - DeviceCertificate: []
+      responses:
+        '200': { $ref: '#/components/responses/DeviceRotationProgress' }
+        '204': { description: Активной заявки для текущего сертификата нет. }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Fleet]
+      operationId: submitDeviceCertificateRenewal
+      description: Регистрирует CSR нового ключа. Повтор с тем же ключом возвращает состояние или опубликованный сертификат.
+      security: *renewalMtls
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [rotation_id, csr_pem]
+              properties:
+                rotation_id: { type: string, format: uuid }
+                csr_pem: { type: string, maxLength: 4096 }
+      responses:
+        '202': { $ref: '#/components/responses/DeviceRotationProgress' }
+        '200':
+          description: Сертификат и цепочка для пробного подключения.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/DeviceRotationProgress'
+                  - type: object
+                    required: [client_certificate_pem, issuer_chain_pem]
+                    properties:
+                      state: { const: ready }
+                      client_certificate_pem: { $ref: '#/components/schemas/EnrollmentCertificate/properties/client_certificate_pem' }
+                      issuer_chain_pem: { $ref: '#/components/schemas/EnrollmentCertificate/properties/issuer_chain_pem' }
+        default: { $ref: '#/components/responses/Error' }
+  /device/v1/certificate/renew/{rotationId}/confirm:
+    servers: *renewalServer
+    parameters:
+      - $ref: '#/components/parameters/RotationId'
+    post:
+      tags: [Fleet]
+      operationId: confirmDeviceCertificateRenewal
+      description: Подтверждает ротацию с новым клиентским сертификатом после первого принятого heartbeat той же WSS-сессии. Записанное подтверждение можно получить повторно.
+      security: *renewalMtls
+      responses:
+        '200': { $ref: '#/components/responses/DeviceRotationProgress' }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/rollouts:
     servers: *fleet
     get:
@@ -798,6 +935,9 @@ paths:
         default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
+    DeviceCertificate:
+      type: mutualTLS
+      description: Клиентский сертификат шлюза, проверенный доверенным УЦ, SAN URI и допуском его отпечатка.
     localSession: { type: apiKey, in: cookie, name: gateway_session }
     fleetBrowserSession: { type: apiKey, in: cookie, name: __Host-ognivo_fleet_session }
     csrf: { type: apiKey, in: header, name: X-CSRF-Token }
@@ -805,6 +945,11 @@ components:
       type: openIdConnect
       openIdConnectUrl: https://id.example.invalid/.well-known/openid-configuration
   parameters:
+    RotationId:
+      name: rotationId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
     EnrollmentId:
       name: enrollmentId
       in: path
@@ -837,6 +982,16 @@ components:
       description: ID запроса в рамках актора и операции. Повтор с другим телом отклоняется.
       schema: { type: string, format: uuid }
   responses:
+    RotationStatus:
+      description: Состояние ротации шлюза.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RotationStatus' }
+    DeviceRotationProgress:
+      description: Состояние ротации на устройстве.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/DeviceRotationProgress' }
     Enrollment:
       description: Состояние заявки и данные аудита.
       content:
@@ -885,6 +1040,31 @@ components:
               code: { type: string }
               detail: { type: string }
   schemas:
+    DeviceRotationProgress:
+      type: object
+      required: [rotation_id, state, expires_at]
+      properties:
+        rotation_id: { type: string, format: uuid }
+        state: { enum: [awaiting_csr, awaiting_certificate, ready, confirmed] }
+        expires_at: { type: string, format: date-time }
+    RotationStatus:
+      type: object
+      required: [rotation_id, state, expires_at, created_by, created_at, previous_certificate_sha256,
+        candidate_certificate_sha256, issued_by, issued_at, confirmed_at, cancelled_by, cancelled_at]
+      properties:
+        rotation_id: { type: string, format: uuid }
+        state: { enum: [awaiting_csr, awaiting_certificate, ready, confirmed, cancelled, expired] }
+        expires_at: { type: string, format: date-time }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        previous_certificate_sha256: { type: string }
+        candidate_certificate_sha256: { type: [string, 'null'] }
+        issued_by: { type: [string, 'null'] }
+        issued_at: { type: [string, 'null'], format: date-time }
+        confirmed_at: { type: [string, 'null'], format: date-time }
+        cancelled_by: { type: [string, 'null'] }
+        cancelled_at: { type: [string, 'null'], format: date-time }
+        csr_pem: { type: [string, 'null'] }
     LocalEnrollmentStatus:
       type: object
       required: [state]

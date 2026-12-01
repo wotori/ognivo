@@ -36,8 +36,8 @@ use uuid::Uuid;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 struct Session {
     generation: Uuid,
-    #[cfg(unix)]
     fingerprint: registry::Fingerprint,
+    heartbeat_seen: bool,
     serial_chunk_bytes: usize,
     stop: watch::Sender<bool>,
     work: tokio::sync::mpsc::Sender<meter::Operation>,
@@ -205,8 +205,8 @@ async fn serve(
             id,
             Session {
                 generation,
-                #[cfg(unix)]
                 fingerprint,
+                heartbeat_seen: false,
                 serial_chunk_bytes,
                 stop,
                 work,
@@ -263,6 +263,7 @@ async fn serve(
                                         messages.push(delivery.message);
                                     }
                                 }
+                                owner.heartbeat_seen = true;
                                 messages
                             }
                             "serial.data"=>{
@@ -378,6 +379,7 @@ async fn main() -> Result<(), Error> {
                 registry.clone(),
                 sessions.clone(),
                 verifier,
+                tls.clone(),
             )
             .await?,
         ),

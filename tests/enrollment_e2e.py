@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID, ObjectIdentifier
 from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidHandshake
 
 
 def name(common):
@@ -76,20 +77,28 @@ async def exercise(tmp, binary):
     public.write_bytes(issuer.public_key().public_bytes(PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
     options = tmp / "fleet.json"
     settings = {"database": str(tmp / "fleet.db"), "listen": "127.0.0.1:0", "issuer": "bench", "audience": "fleet",
-                "issuer_public_pem": str(public), "enrollment_enabled": True}
+                "issuer_public_pem": str(public), "enrollment_enabled": True,
+                "certificate_renew_listen": "127.0.0.1:0"}
     options.write_text(json.dumps(settings))
 
     async def read_log(server):
         return await asyncio.wait_for(asyncio.to_thread(server.stderr.readline), 5)
+
+    async def expect_log(server, prefix):
+        while line := await read_log(server):
+            if line.startswith(prefix):
+                return line.split()
+        raise AssertionError(f"missing relay output: {prefix}")
 
     async def start():
         server = subprocess.Popen([binary, "127.0.0.1:0", tmp / "relay.pem", tmp / "relay.key", tmp / "ca.pem", registry],
                                   stderr=subprocess.PIPE, text=True,
                                   env=os.environ | {"OGNIVO_FLEET_CONFIG": str(options), "OGNIVO_REQUIRE_CERT_PINS": "1"})
         try:
-            fleet, relay = (await read_log(server)).split(), (await read_log(server)).split()
-            assert fleet[:1] == ["fleet"] and relay[:1] == ["listening"], (fleet, relay)
-            return server, f"https://{fleet[1]}", f"wss://{relay[1]}/device/v1/connect"
+            fleet = await expect_log(server, "fleet ")
+            rotation = await expect_log(server, "certificate renewal ") if "certificate_renew_listen" in settings else None
+            relay = await expect_log(server, "listening ")
+            return server, f"https://{fleet[1]}", f"wss://{relay[1]}/device/v1/connect", f"https://{rotation[2]}" if rotation else None
         except BaseException:
             server.terminate()
             server.wait(timeout=5)
@@ -100,14 +109,14 @@ async def exercise(tmp, binary):
     reader = jwt(issuer, "bench", "gateway.read gateway.configure")
     other = jwt(issuer, "other", "gateway.enroll")
 
-    def http(method, path, body=None, token=operator):
+    def http(method, path, body=None, token=operator, *, origin=None, tls=None):
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
-        request = urllib.request.Request(url + path, method=method, headers=headers,
+        request = urllib.request.Request((origin or url) + path, method=method, headers=headers,
                                          data=json.dumps(body).encode() if body is not None else None)
         try:
-            response = urllib.request.urlopen(request, context=context, timeout=3)
+            response = urllib.request.urlopen(request, context=tls or context, timeout=3)
         except urllib.error.HTTPError as error:
             response = error
         with response:
@@ -122,7 +131,27 @@ async def exercise(tmp, binary):
     changed = ec.generate_private_key(ec.SECP256R1())
     request = csr(private, "first")
 
-    server, url, wss = await start()
+    async def hello(peer):
+        await peer.send(json.dumps({"v": 1, "type": "hello", "id": str(uuid.uuid4()),
+            "body": {"device_id": device, "serial": "G1-ENROLL", "model": "ognivo-puls-g1",
+                     "boot_id": str(uuid.uuid4()), "fw_version": "0.1.13", "hw_revision": "bench-1",
+                     "supported_versions": [1], "ports": ["rs232", "rs485"], "capabilities": [], "config_revision": 0}}))
+        welcome = json.loads(await asyncio.wait_for(peer.recv(), 3))
+        assert welcome["type"] == "welcome"
+        await heartbeat(peer, welcome["session_id"])
+        return welcome["session_id"]
+
+    async def heartbeat(peer, generation):
+        message_id = str(uuid.uuid4())
+        await peer.send(json.dumps({"v": 1, "type": "heartbeat", "id": message_id,
+                                    "session_id": generation, "body": {}}))
+        ack = json.loads(await asyncio.wait_for(peer.recv(), 3))
+        assert ack["type"] == "status" and ack["reply_to"] == message_id
+
+    def renewal(method, suffix="", payload=None, tls=None):
+        return http(method, "/device/v1/certificate/renew" + suffix, payload, None, origin=renew, tls=tls)
+
+    server, url, wss, renew = await start()
     try:
         assert http("POST", path, expire, reader)[0] == 403
         assert http("POST", path, expire, other)[0] == 404
@@ -153,7 +182,7 @@ async def exercise(tmp, binary):
 
         server.terminate()
         server.wait(timeout=5)
-        server, url, wss = await start()
+        server, url, wss, renew = await start()
         assert http("POST", "/device/v1/enroll", post, None) == pending
         issuing_ca = intermediate_ca(ca)
         certificate = client_certificate(issuing_ca, private, device)
@@ -185,22 +214,95 @@ async def exercise(tmp, binary):
 
         server.terminate()
         server.wait(timeout=5)
-        server, url, wss = await start()
+        server, url, wss, renew = await start()
         assert http("POST", "/device/v1/enroll", post, None) == (200, bundle)
         client = ssl.create_default_context(cafile=str(tmp / "ca.pem"))
         chainfile = tmp / "client-chain.pem"
         chainfile.write_text(certificate + bundle["issuer_chain_pem"])
         client.load_cert_chain(chainfile, keyfile)
+        rotation_path = f"/api/v1/devices/{device}/certificate-rotations"
+        assert http("POST", rotation_path, expire)[1]["code"] == "rotation_session_required"
+        assert renewal("GET", tls=client) == (204, None)
+        try:
+            renewal("GET")
+        except (OSError, urllib.error.URLError):
+            pass
+        else:
+            raise AssertionError("renewal HTTPS accepted a client without a certificate")
         async with connect(wss, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3) as peer:
-            await peer.send(json.dumps({"v": 1, "type": "hello", "id": str(uuid.uuid4()),
-                "body": {"device_id": device, "serial": "G1-ENROLL", "model": "ognivo-puls-g1",
-                         "boot_id": str(uuid.uuid4()), "fw_version": "0.1.13", "hw_revision": "bench-1",
-                         "supported_versions": [1], "ports": ["rs232", "rs485"], "capabilities": [], "config_revision": 0}}))
-            assert json.loads(await asyncio.wait_for(peer.recv(), 3))["type"] == "welcome"
+            await hello(peer)
+            assert http("POST", rotation_path, expire, reader)[0] == 403
+            assert http("POST", rotation_path, expire, other)[0] == 404
+            assert http("POST", rotation_path, {"expires_at": "2020-01-01T00:00:00Z"})[0] == 422
+            abandoned = http("POST", rotation_path, expire)[1]["rotation_id"]
+            assert http("DELETE", f"{rotation_path}/{abandoned}")[0] == 204
+            assert renewal("GET", tls=client) == (204, None)
+            code, rotation = http("POST", rotation_path, expire)
+            assert code == 201 and rotation["state"] == "awaiting_csr"
+            assert http("POST", rotation_path, expire)[1]["code"] == "rotation_in_progress"
+            rotation_id = rotation["rotation_id"]
+            rotation_item = f"{rotation_path}/{rotation_id}"
+            confirm = f"/{rotation_id}/confirm"
+            assert renewal("GET", tls=client)[1]["rotation_id"] == rotation_id
+            assert renewal("POST", payload={"rotation_id": abandoned, "csr_pem": request},
+                           tls=client)[1]["code"] == "rotation_inactive"
+            assert renewal("POST", payload={"rotation_id": rotation_id, "csr_pem": request},
+                           tls=client)[1]["code"] == "rotation_new_key_required"
+            new_csr = csr(changed, "rotation")
+            rotate = {"rotation_id": rotation_id, "csr_pem": new_csr}
+            assert renewal("POST", payload=rotate, tls=client)[0] == 202
+            assert renewal("POST", payload=rotate | {"csr_pem": csr(changed, "retry")}, tls=client)[0] == 202
+            other_key = ec.generate_private_key(ec.SECP256R1())
+            assert renewal("POST", payload=rotate | {"csr_pem": csr(other_key, "changed")},
+                           tls=client)[1]["code"] == "rotation_key_conflict"
+            assert http("GET", rotation_item)[1]["csr_pem"] == new_csr
+
+            next_cert = client_certificate(issuing_ca, changed, device)
+            next_bundle = bundle | {"client_certificate_pem": next_cert}
+            publish = f"{rotation_item}/certificate"
+            assert http("PUT", publish, next_bundle)[1]["code"] == "rotation_overlap_required"
+            next_client = ssl.create_default_context(cafile=str(tmp / "ca.pem"))
+            next_leaf, next_chain, next_key = tmp / "next.pem", tmp / "next-chain.pem", tmp / "next.key"
+            next_leaf.write_text(next_cert)
+            next_chain.write_text(next_cert + bundle["issuer_chain_pem"])
+            next_key.write_bytes(key_bytes(changed))
+            next_client.load_cert_chain(next_chain, next_key)
+            assert renewal("GET", tls=next_client)[0] == 403
+            subprocess.run([sys.executable, tool, registry, device, "allow", next_leaf], check=True, stdout=subprocess.DEVNULL)
+            server.send_signal(signal.SIGHUP)
+            await expect_log(server, "device credentials reloaded")
+            status, published = http("PUT", publish, next_bundle)
+            assert status == 200 and published["state"] == "ready"
+            assert http("PUT", publish, next_bundle) == (200, published)
+            code, new_response = renewal("POST", payload=rotate, tls=client)
+            assert code == 200 and new_response["state"] == "ready"
+            assert {key: new_response[key] for key in next_bundle} == next_bundle
+            assert renewal("POST", confirm, tls=client)[0] == 403
+            assert renewal("POST", confirm, tls=next_client)[1]["code"] == "rotation_session_required"
+
+        server.terminate()
+        server.wait(timeout=5)
+        server, url, wss, renew = await start()
+        assert renewal("POST", payload=rotate, tls=client) == (200, new_response)
+        async with connect(wss, ssl=next_client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3) as peer:
+            generation = await hello(peer)
+            status, confirmed = renewal("POST", confirm, tls=next_client)
+            assert status == 200 and confirmed["state"] == "confirmed"
+            assert renewal("POST", confirm, tls=next_client) == (200, confirmed)
+            assert http("GET", rotation_item)[1]["state"] == "confirmed"
+            assert http("DELETE", rotation_item)[0] == 409
             subprocess.run([sys.executable, tool, registry, device, "revoke", "--certificate", certfile],
                            check=True, stdout=subprocess.DEVNULL)
             server.send_signal(signal.SIGHUP)
-            await asyncio.wait_for(peer.wait_closed(), 3)
+            await expect_log(server, "device credentials reloaded")
+            assert renewal("GET", tls=client)[0] == 403
+            await heartbeat(peer, generation)
+            try:
+                async with connect(wss, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3):
+                    raise AssertionError("WSS admitted the revoked certificate")
+            except InvalidHandshake:
+                pass
+            assert renewal("POST", confirm, tls=next_client) == (200, confirmed)
             assert http("GET", claim_path)[1]["state"] == "issued"
             assert http("POST", "/device/v1/enroll", post, None)[0] == 403
             assert http("DELETE", claim_path)[0] == 204
@@ -208,9 +310,14 @@ async def exercise(tmp, binary):
             assert http("GET", claim_path)[1]["state"] == "revoked"
         server.terminate()
         server.wait(timeout=5)
+        server, url, wss, renew = await start()
+        assert renewal("POST", confirm, tls=next_client) == (200, confirmed)
+        server.terminate()
+        server.wait(timeout=5)
         settings["enrollment_enabled"] = False
+        settings.pop("certificate_renew_listen")
         options.write_text(json.dumps(settings))
-        server, url, _ = await start()
+        server, url, _, _ = await start()
         assert http("POST", "/device/v1/enroll", post, None)[0] == 404
         assert http("GET", path)[0] == 404
     finally:
@@ -221,4 +328,4 @@ async def exercise(tmp, binary):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         asyncio.run(exercise(Path(directory), sys.argv[1]))
-    print("Fleet enrollment claim, PKCS#10 proof, key binding, issuer verification, restart recovery, mTLS and revocation passed")
+    print("Fleet enrollment and rotation passed, including key binding, mTLS, WSS confirmation, restart recovery and revocation")
