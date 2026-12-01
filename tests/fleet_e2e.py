@@ -419,7 +419,7 @@ async def exercise(tmp):
                 packet = env("job.result", {"job_id": id, "state": state, "config_revision": revision})
                 await ws.send(json.dumps(packet | {"session_id": sid, "reply_to": id}))
 
-            candidate = config | {"network": {"ethernet": {
+            candidate = config | {"sht30_interval_seconds": 30, "network": {"ethernet": {
                 "mode": "static", "address": "192.0.2.20", "prefix_length": 24,
             }}, "ports": config["ports"] | {
                 "rs232": config["ports"]["rs232"] | {"baud_rate": 19200}}}

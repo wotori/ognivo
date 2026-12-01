@@ -21,6 +21,7 @@
 <label>Лимит данных в WSS-сообщении, байт<input id="relayChunk" type="number" min="256" max="4096" placeholder="4096"></label>
 </details>
 <div id="uartForms"></div>
+<label>Опрос SHT30 через RS-485, с (0 отключает)<input id="sht30interval" type="number" min="0" max="3600" value="10" required></label>
 <details id="tcpProfiles"><summary>Профили TCP для приборов</summary><div id="connectionForms"></div></details>
 <template id="connectionTemplate"><fieldset>
 <legend></legend>

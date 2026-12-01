@@ -115,6 +115,7 @@ function drawSettings(c) {
   el("ip").value=net.address||"";el("prefix").value=net.prefix_length||24;el("gw").value=net.gateway||"";el("dns").value=(net.dns||[]).join(", ");
   el("primary").value=c.relay.endpoints[0];el("secondary").value=c.relay.endpoints[1]||"";
   el("relayBackups").value=c.relay.endpoints.slice(2).join("\n");
+  el("sht30interval").value=c.sht30_interval_seconds??10;
   el("relayIdentification").value=c.relay.identification_hex||"";
   el("relayChunk").value=c.relay.serial_chunk_bytes??"";
   profiles.forEach((group,index)=>drawProfile(group,c.connections?.[index]));
@@ -129,6 +130,8 @@ function updateJson() {
     net.dns=el("dns").value.split(",").map(x=>x.trim()).filter(Boolean);
   }
   c.network.ethernet=net;
+  const interval=Number(el("sht30interval").value);
+  if(interval===10) delete c.sht30_interval_seconds;else c.sht30_interval_seconds=interval;
   c.relay.endpoints=[el("primary").value.trim(),el("secondary").value.trim(),...words(el("relayBackups").value)].filter(Boolean);
   const identity=el("relayIdentification").value.trim(),chunk=el("relayChunk").value;
   if(identity) c.relay.identification_hex=identity;else delete c.relay.identification_hex;

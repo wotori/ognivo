@@ -86,6 +86,7 @@ def main():
             state["candidate"] = req.post_data_json["config"]
             assert state["candidate"]["ports"]["rs232"]["allowed_unit_ids"] == [3, 6]
             assert state["candidate"]["ports"]["rs232"]["baud_rate"] == 19200
+            assert state["candidate"]["sht30_interval_seconds"] == 30
             assert state["candidate"]["relay"]["endpoints"][-1] == "wss://backup.test/device/v1/connect"
             assert state["candidate"]["connections"][0] == {
                 "enabled": True, "port": "rs232", "protocol": "raw",
@@ -157,6 +158,7 @@ def main():
             page.locator('[name="ethernet.address"]').fill("192.0.2.20")
             page.locator('textarea[name="relay.backups"]').fill("wss://backup.test/device/v1/connect")
             page.locator('[name="rs232.baud_rate"]').fill("19200")
+            page.locator('[name="sht30_interval_seconds"]').fill("30")
             page.get_by_text("Профили TCP для приборов").click()
             page.locator('[name="tcp0.mode"]').select_option("client")
             page.locator('[name="tcp0.addresses"]').fill("meter.test:4002")
@@ -176,6 +178,7 @@ def main():
             page.get_by_role("button", name="Подтвердить настройки").click()
             page.get_by_text("Настройки подтверждены.").wait_for()
             assert page.locator('[name="rs232.baud_rate"]').input_value() == "19200"
+            assert page.locator('[name="sht30_interval_seconds"]').input_value() == "30"
 
             page.get_by_role("button", name="Прошивка", exact=True).click()
             page.locator('input[name="manifest"]').set_input_files({

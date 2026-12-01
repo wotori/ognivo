@@ -2,12 +2,14 @@ use crate::{
     modbus,
     port_access::Lease,
     serial_io,
-    settings::{settings_permit, settings_port_mode},
+    settings::{settings_port_mode, sht30_interval_seconds},
 };
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::sync::atomic::{AtomicU32, Ordering};
-use gateway_core::serial::RAW_LEASE_MS;
-use gateway_protocol::modbus::{tcp_length, MAX_TCP, SHT30};
+use gateway_core::{
+    config::DEFAULT_SHT30_INTERVAL_SECONDS, serial::RAW_LEASE_MS, telemetry::PollSchedule,
+};
+use gateway_protocol::modbus::{tcp_length, MAX_TCP};
 
 static BENCH_PEER: AtomicU32 = AtomicU32::new(0);
 const SOCKET_TIMEOUT_MS: u32 = 2_000;
@@ -48,17 +50,24 @@ extern "C" fn modbus_task(_: *mut c_void) {
 }
 
 extern "C" fn sensor_task(uncommissioned: *mut c_void) {
+    let interval = || {
+        if uncommissioned.is_null() {
+            sht30_interval_seconds()
+        } else {
+            DEFAULT_SHT30_INTERVAL_SECONDS
+        }
+    };
+    let mut schedule = PollSchedule::default();
     loop {
-        if let Some(_lease) = Lease::acquire(2, 10) {
-            let last = SHT30.first + SHT30.count - 1;
-            if !uncommissioned.is_null()
-                || (settings_port_mode(2) == 2
-                    && settings_permit(SHT30.unit, SHT30.function, SHT30.first, last))
-            {
-                modbus::sample();
+        let seconds = interval();
+        if schedule.due(now(), seconds) {
+            if let Some(_lease) = Lease::acquire(2, 10) {
+                if interval() == seconds {
+                    modbus::sample();
+                }
             }
         }
-        serial_io::delay(10_000);
+        serial_io::delay(schedule.delay_ms(now()));
     }
 }
 

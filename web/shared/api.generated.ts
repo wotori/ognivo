@@ -612,6 +612,11 @@ export interface components {
                 rs485: components["schemas"]["PortConfig"];
             };
             connections?: components["schemas"]["TcpConnection"][];
+            /**
+             * @description Интервал опроса SHT30 через Modbus RTU на RS-485. Ноль отключает опрос.
+             * @default 10
+             */
+            sht30_interval_seconds?: number;
         };
         HexIdentification: string;
         TcpConnection: {

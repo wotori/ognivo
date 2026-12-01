@@ -768,6 +768,12 @@ components:
           type: array
           maxItems: 3
           items: { $ref: '#/components/schemas/TcpConnection' }
+        sht30_interval_seconds:
+          type: integer
+          minimum: 0
+          maximum: 3600
+          default: 10
+          description: Интервал опроса SHT30 через Modbus RTU на RS-485. Ноль отключает опрос.
     HexIdentification:
       type: string
       pattern: '^([0-9a-fA-F]{2}){1,64}$'

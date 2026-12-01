@@ -108,12 +108,14 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
   }
 
   const connections = [0, 1, 2].map(connection).filter((value) => value !== null);
+  const pollInterval = integer("sht30_interval_seconds", 0, 3600);
   return {
     ...base,
     network: { ...base.network, ethernet },
     relay,
     ports: { ...base.ports, rs232: serial("rs232"), rs485: serial("rs485") },
     connections: connections.length ? connections : undefined,
+    sht30_interval_seconds: pollInterval === 10 ? undefined : pollInterval,
   };
 }
 
@@ -359,6 +361,10 @@ export function ConfigEditor({ snapshot, disabled, onApply }: EditorProps) {
           <div className="field-grid">
             {ports.map((port) => <SerialFields key={port} port={port} initial={initial.ports[port]} />)}
           </div>
+          <label>Опрос SHT30 через RS-485, с (0 отключает)
+            <input name="sht30_interval_seconds" type="number" min={0} max={3600}
+              defaultValue={initial.sht30_interval_seconds ?? 10} required />
+          </label>
           <details>
             <summary>Профили TCP для приборов</summary>
             {[0, 1, 2].map((index) => <ConnectionFields key={index} index={index} initial={initial.connections?.[index]} />)}

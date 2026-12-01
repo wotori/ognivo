@@ -6,6 +6,8 @@ use gateway_protocol::wss::{Port, MAX_CHUNK_BYTES};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_RELAY_ENDPOINTS: usize = 9;
+pub const DEFAULT_SHT30_INTERVAL_SECONDS: u16 = 10;
+pub const MAX_SHT30_INTERVAL_SECONDS: u16 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +18,8 @@ pub struct Config {
     pub ports: Ports,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<Connection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sht30_interval_seconds: Option<u16>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +142,7 @@ impl Config {
                 rs232,
             },
             connections: Vec::new(),
+            sht30_interval_seconds: None,
         }
     }
     pub fn valid(&self) -> bool {
@@ -156,6 +161,9 @@ impl Config {
                 .relay
                 .serial_chunk_bytes
                 .is_some_and(|size| !(256..=MAX_CHUNK_BYTES).contains(&(size as usize)))
+            || self
+                .sht30_interval_seconds
+                .is_some_and(|interval| interval > MAX_SHT30_INTERVAL_SECONDS)
             || self.connections.len() > MAX_CONNECTIONS
             || self.connections.iter().enumerate().any(|(i, profile)| {
                 !profile.valid()
@@ -340,6 +348,22 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sht30_interval_accepts_disable_and_rejects_excessive_periods() {
+        let mut config = Config::bench("relay.test", 8443);
+        assert_eq!(config.sht30_interval_seconds, None);
+        assert!(serde_json::to_value(&config)
+            .unwrap()
+            .get("sht30_interval_seconds")
+            .is_none());
+        for interval in [0, 1, MAX_SHT30_INTERVAL_SECONDS] {
+            config.sht30_interval_seconds = Some(interval);
+            assert!(config.valid());
+        }
+        config.sht30_interval_seconds = Some(MAX_SHT30_INTERVAL_SECONDS + 1);
+        assert!(!config.valid());
+    }
+
     #[test]
     fn trial_revision_is_stable_after_cancellation() {
         let config = Config::bench("relay.test", 8443);

@@ -6,7 +6,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 use gateway_core::{
-    config::{Config, Ethernet, Relay, Serial, Snapshot},
+    config::{Config, Ethernet, Relay, Serial, Snapshot, DEFAULT_SHT30_INTERVAL_SECONDS},
     connection::Connection,
     maintenance::Activity,
 };
@@ -113,13 +113,30 @@ pub struct Links {
 #[derive(Clone)]
 struct Plan {
     board: Applied,
+    sht30_interval_seconds: u16,
     links: Arc<Links>,
 }
 
 impl Plan {
     fn new(config: &Config, revision: u32) -> Self {
+        use gateway_protocol::modbus::SHT30;
+
+        let board = board_config(config, revision);
+        let last = SHT30.first + SHT30.count - 1;
+        let sht30_interval_seconds = if board.uart[1].enabled == 2
+            && board
+                .modbus
+                .permits(SHT30.unit, SHT30.function, SHT30.first, last)
+        {
+            config
+                .sht30_interval_seconds
+                .unwrap_or(DEFAULT_SHT30_INTERVAL_SECONDS)
+        } else {
+            0
+        };
         Self {
-            board: board_config(config, revision),
+            board,
+            sht30_interval_seconds,
             links: Arc::new(Links {
                 relay: config.relay.clone(),
                 profiles: config.connections.clone(),
@@ -200,6 +217,17 @@ fn published() -> Option<Applied> {
         let value = (*PUBLISHED.0.get()).as_ref().map(|p| p.board);
         settings_snapshot_unlock();
         value
+    }
+}
+
+pub fn sht30_interval_seconds() -> u16 {
+    unsafe {
+        settings_snapshot_lock();
+        let seconds = (*PUBLISHED.0.get())
+            .as_ref()
+            .map_or(0, |plan| plan.sht30_interval_seconds);
+        settings_snapshot_unlock();
+        seconds
     }
 }
 
@@ -580,6 +608,22 @@ mod tests {
     #[no_mangle]
     extern "C" fn settings_unlock() {
         assert!(LOCKED.swap(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn sampling_uses_effective_interval_only_on_a_permitted_modbus_port() {
+        let mut config = Config::bench("relay.test", 443);
+        assert_eq!(super::Plan::new(&config, 0).sht30_interval_seconds, 10);
+        config.sht30_interval_seconds = Some(30);
+        assert_eq!(super::Plan::new(&config, 1).sht30_interval_seconds, 30);
+        config.sht30_interval_seconds = Some(0);
+        assert_eq!(super::Plan::new(&config, 2).sht30_interval_seconds, 0);
+        config.sht30_interval_seconds = Some(30);
+        config.ports.rs485.allowed_unit_ids = vec![2];
+        assert_eq!(super::Plan::new(&config, 2).sht30_interval_seconds, 0);
+        config.ports.rs485.allowed_unit_ids = vec![1];
+        config.ports.rs485.mode = "raw".into();
+        assert_eq!(super::Plan::new(&config, 2).sht30_interval_seconds, 0);
     }
 
     #[test]

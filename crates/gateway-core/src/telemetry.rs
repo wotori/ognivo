@@ -68,9 +68,55 @@ impl<T: Copy, const SLOTS: usize, const BATCH: usize> Default for Queue<T, SLOTS
     }
 }
 
+/// Monotonic polling schedule for a meter sharing a serial port.
+#[derive(Default)]
+pub struct PollSchedule {
+    interval_seconds: u16,
+    next_at: i64,
+}
+
+impl PollSchedule {
+    /// Consume one due interval. Late or skipped intervals are never replayed.
+    pub fn due(&mut self, now_us: i64, interval_seconds: u16) -> bool {
+        if self.interval_seconds != interval_seconds {
+            self.interval_seconds = interval_seconds;
+            self.next_at = now_us;
+        }
+        if interval_seconds == 0 || now_us < self.next_at {
+            return false;
+        }
+        self.next_at = now_us.saturating_add(i64::from(interval_seconds) * 1_000_000);
+        true
+    }
+
+    pub fn delay_ms(&self, now_us: i64) -> u32 {
+        if self.interval_seconds == 0 {
+            return 1000;
+        }
+        let remaining = self.next_at.saturating_sub(now_us).max(1) as u64;
+        remaining.div_ceil(1000).min(1000) as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interval_changes_and_disabling_do_not_replay_missed_samples() {
+        let mut schedule = super::PollSchedule::default();
+        assert!(!schedule.due(0, 0));
+        assert!(schedule.due(0, 10));
+        assert_eq!(schedule.delay_ms(100), 1000);
+        assert_eq!(schedule.delay_ms(9_999_001), 1);
+        assert!(!schedule.due(9_999_999, 10));
+        assert!(schedule.due(60_000_000, 10));
+        assert!(!schedule.due(60_000_001, 10));
+        assert!(schedule.due(61_000_000, 2));
+        assert!(!schedule.due(62_000_000, 2));
+        assert!(!schedule.due(63_000_000, 0));
+        assert!(schedule.due(64_000_000, 2));
+    }
 
     #[test]
     fn reserve_errors_and_only_erase_records_in_the_active_batch() {

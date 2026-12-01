@@ -42,6 +42,7 @@ def mocked(route):
         assert req.headers["x-csrf-token"]=="token" and req.headers["if-match"]=='"0"'
         assert req.post_data_json["config"] == {
             **CFG,
+            "sht30_interval_seconds": 0,
             "network": {"ethernet": {"mode": "static", "address": "192.0.2.20", "prefix_length": 24, "dns": []}},
             "relay": {"policy": "mtls", "endpoints": [CFG["relay"]["endpoints"][0],
                 "wss://backup.test/device/v1/connect", "wss://reserve.test/device/v1/connect"],
@@ -92,6 +93,7 @@ def main():
             assert page.locator("#ports tr").count()==2
             page.locator("#netmode").select_option("static")
             page.locator("#ip").fill("192.0.2.20")
+            page.locator("#sht30interval").fill("0")
             page.get_by_text("Расширенные параметры relay").click()
             page.locator("#secondary").fill("wss://backup.test/device/v1/connect")
             page.locator("#relayBackups").fill("wss://reserve.test/device/v1/connect")
@@ -139,6 +141,7 @@ def main():
             page.get_by_role("button",name="Обновить",exact=True).click()
             page.wait_for_function("document.querySelector('#connection1 [name=identityMode]').value === 'eldis'")
             assert submit.is_enabled()
+            assert page.locator("#sht30interval").input_value() == "0"
             assert first.locator('[name=identityMode]').input_value() == "eldis"
             assert first.locator('[name=eldisSerial]').input_value() == "305419896"
             assert second.locator('[name=port]').input_value() == "rs485"
