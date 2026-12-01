@@ -38,7 +38,11 @@ function App() {
     if (password instanceof HTMLInputElement) password.value = "";
     setBusy(true);
     setNotice("");
-    void run(fields).catch((error: unknown) => setNotice(errorMessage(error))).finally(() => setBusy(false));
+    void run(fields).catch((error: unknown) => {
+      const message = errorMessage(error);
+      if (session && error instanceof ApiError && error.status === 401) logout(message);
+      else setNotice(message);
+    }).finally(() => setBusy(false));
   }
 
   if (session && !session.password_change_required) {

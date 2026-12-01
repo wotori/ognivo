@@ -38,6 +38,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn active(&self, now: i64) -> bool {
+        now < self.deadline
+    }
+
     pub fn remaining_seconds(&self, now: i64) -> u32 {
         (self.deadline.saturating_sub(now).clamp(0, SESSION_TTL_US) / 1_000_000) as u32
     }
@@ -79,7 +83,13 @@ impl Sessions {
         self.retry_at = now.saturating_add((1_i64 << self.failures) * 250_000);
     }
 
-    pub fn open(&mut self, now: i64, tokens: [Token; 2], limited: bool, viewer: bool) -> &Session {
+    pub fn open(
+        &mut self,
+        now: i64,
+        tokens: [Token; 2],
+        factory_until: Option<i64>,
+        viewer: bool,
+    ) -> &Session {
         self.failures = 0;
         self.retry_at = 0;
         let [token, csrf] = tokens;
@@ -95,12 +105,13 @@ impl Sessions {
                     .min_by_key(|(_, slot)| slot.as_ref().map(|session| session.deadline))
                     .map_or(0, |(index, _)| index)
             });
+        let deadline = now.saturating_add(SESSION_TTL_US);
         self.slots[index].insert(Session {
             token,
             csrf,
-            limited,
+            limited: factory_until.is_some(),
             viewer,
-            deadline: now.saturating_add(SESSION_TTL_US),
+            deadline: factory_until.map_or(deadline, |until| until.min(deadline)),
         })
     }
 
@@ -118,7 +129,7 @@ impl Sessions {
             .slots
             .iter()
             .flatten()
-            .find(|session| session.deadline > now && equal(&session.token, token))
+            .find(|session| session.active(now) && equal(&session.token, token))
         else {
             return Auth::Missing;
         };
@@ -201,7 +212,7 @@ mod tests {
             sessions.open(
                 now as i64,
                 [[token; TOKEN_LEN], [b'0'; TOKEN_LEN]],
-                false,
+                None,
                 token == b'd',
             );
         }
@@ -229,6 +240,35 @@ mod tests {
         sessions.clear();
         assert!(matches!(
             sessions.authenticate(&cookie(b'c'), None, 4, same),
+            Auth::Missing
+        ));
+    }
+
+    #[test]
+    fn factory_session_expires_with_the_original_service_window() {
+        let mut window = crate::service::Window::new();
+        window.opened(0);
+        let original_end = window.deadline(0).unwrap();
+        let login = original_end - 3_000_000;
+        let mut sessions = Sessions::new();
+        let token = *b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let csrf = [b'0'; TOKEN_LEN];
+        let cookie =
+            b"gateway_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let session = sessions.open(login, [token, csrf], window.deadline(login), false);
+        assert!(session.limited);
+        assert_eq!(session.remaining_seconds(login), 3);
+        assert!(session.active(original_end - 1));
+        assert!(!session.active(original_end));
+        let same = |a: &Token, b: &Token| a == b;
+        assert!(matches!(
+            sessions.authenticate(cookie, Some(&csrf), original_end - 1, same),
+            Auth::Valid(_)
+        ));
+        window.opened(original_end + 1);
+        assert!(window.deadline(original_end + 1).is_some());
+        assert!(matches!(
+            sessions.authenticate(cookie, Some(&csrf), original_end + 1, same),
             Auth::Missing
         ));
     }

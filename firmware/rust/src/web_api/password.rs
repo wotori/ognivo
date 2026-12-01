@@ -64,6 +64,7 @@ extern "C" {
 pub enum ChangeError {
     Invalid,
     Storage,
+    WindowExpired,
 }
 
 fn digit(byte: u8) -> Option<u8> {
@@ -110,7 +111,7 @@ pub fn authenticate(name: &str, input: &str) -> Option<(bool, bool)> {
         .then_some((limited, viewer))
 }
 
-pub fn change(input: &str) -> Result<(), ChangeError> {
+pub fn change(input: &str, authorized: impl FnOnce() -> bool) -> Result<(), ChangeError> {
     if !(12..=128).contains(&input.len()) || input.as_bytes().contains(&0) {
         return Err(ChangeError::Invalid);
     }
@@ -122,9 +123,62 @@ pub fn change(input: &str) -> Result<(), ChangeError> {
     let mut record = Password::empty();
     write_hex(&salt, &mut record.salt[..SALT_BYTES * 2]);
     record.hash[..HASH_BYTES * 2].copy_from_slice(&hash);
+    if !authorized() {
+        return Err(ChangeError::WindowExpired);
+    }
     if unsafe { web_store_admin(&record) } {
         Ok(())
     } else {
         Err(ChangeError::Storage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::{
+        ffi::c_void,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    static HASHED: AtomicBool = AtomicBool::new(false);
+    static STORED: AtomicBool = AtomicBool::new(false);
+
+    #[no_mangle]
+    extern "C" fn esp_fill_random(out: *mut c_void, length: usize) {
+        unsafe { out.cast::<u8>().write_bytes(0x25, length) };
+    }
+
+    #[no_mangle]
+    extern "C" fn web_pbkdf2(
+        _: *const u8,
+        _: usize,
+        _: *const u8,
+        _: usize,
+        _: u32,
+        out: *mut u8,
+        length: usize,
+    ) -> bool {
+        unsafe { out.write_bytes(0x56, length) };
+        HASHED.store(true, Ordering::Relaxed);
+        true
+    }
+
+    #[no_mangle]
+    extern "C" fn web_store_admin(_: &Password) -> bool {
+        STORED.store(true, Ordering::Relaxed);
+        true
+    }
+
+    #[test]
+    fn verifies_factory_authorization_after_deriving_the_password() {
+        let result = change("bench password", || {
+            assert!(HASHED.load(Ordering::Relaxed));
+            false
+        });
+        assert!(matches!(result, Err(ChangeError::WindowExpired)));
+        assert!(!STORED.load(Ordering::Relaxed));
+        assert!(change("bench password", || true).is_ok());
+        assert!(STORED.load(Ordering::Relaxed));
     }
 }

@@ -27,7 +27,7 @@ pub fn login_failed(now: i64) {
     unsafe { (&mut *SESSIONS.0.get()).login_failed(now) };
 }
 
-pub fn open(now: i64, limited: bool, viewer: bool) -> Session {
+pub fn open(now: i64, factory_until: Option<i64>, viewer: bool) -> Session {
     let mut random = [0; TOKEN_LEN];
     fill_random(&mut random);
     let mut tokens = [[0; TOKEN_LEN]; 2];
@@ -36,7 +36,7 @@ pub fn open(now: i64, limited: bool, viewer: bool) -> Session {
     write_hex(csrf, &mut tokens[1]);
     unsafe {
         (&mut *SESSIONS.0.get())
-            .open(now, tokens, limited, viewer)
+            .open(now, tokens, factory_until, viewer)
             .clone()
     }
 }

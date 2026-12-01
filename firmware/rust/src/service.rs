@@ -6,18 +6,47 @@ use gateway_core::service::{Action, Window};
 
 struct ButtonWindow(UnsafeCell<Window>);
 
-// The service button task is the only caller of the mutable window functions.
+// Every access to the window holds the ESP-IDF spinlock.
 unsafe impl Sync for ButtonWindow {}
 static WINDOW: ButtonWindow = ButtonWindow(UnsafeCell::new(Window::new()));
 
-#[no_mangle]
-unsafe extern "C" fn ognivo_service_sample(pressed: bool, now_us: i64) -> Action {
-    unsafe { (*WINDOW.0.get()).sample(pressed, now_us) }
+extern "C" {
+    fn service_lock();
+    fn service_unlock();
+    fn esp_timer_get_time() -> i64;
+}
+
+pub fn deadline() -> Option<i64> {
+    unsafe {
+        service_lock();
+        let result = (*WINDOW.0.get()).deadline(esp_timer_get_time());
+        service_unlock();
+        result
+    }
 }
 
 #[no_mangle]
-unsafe extern "C" fn ognivo_service_started(now_us: i64) {
-    unsafe { (*WINDOW.0.get()).opened(now_us) };
+pub extern "C" fn service_window() -> bool {
+    deadline().is_some()
+}
+
+#[no_mangle]
+extern "C" fn ognivo_service_sample(pressed: bool) -> Action {
+    unsafe {
+        service_lock();
+        let action = (*WINDOW.0.get()).sample(pressed, esp_timer_get_time());
+        service_unlock();
+        action
+    }
+}
+
+#[no_mangle]
+extern "C" fn ognivo_service_started() {
+    unsafe {
+        service_lock();
+        (*WINDOW.0.get()).opened(esp_timer_get_time());
+        service_unlock();
+    }
 }
 
 #[no_mangle]

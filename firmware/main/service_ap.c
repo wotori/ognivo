@@ -4,7 +4,6 @@
 #include "identity.h"
 #include <string.h>
 #include "driver/gpio.h"
-#include "esp_timer.h"
 #include "esp_random.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
@@ -14,11 +13,14 @@
 #include "freertos/task.h"
 #define SERVICE_GPIO 18
 enum { SERVICE_OPEN=1, SERVICE_CLOSE=2 };
-extern uint32_t ognivo_service_sample(bool pressed,int64_t now_us);
-extern void ognivo_service_started(int64_t now_us);
+extern uint32_t ognivo_service_sample(bool pressed);
+extern void ognivo_service_started(void);
 extern size_t ognivo_service_dns(uint8_t *packet,size_t size,size_t received,const char *host);
-static bool opened;
+static portMUX_TYPE window_mutex = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t entropy;
+
+void service_lock(void) { portENTER_CRITICAL(&window_mutex); }
+void service_unlock(void) { portEXIT_CRITICAL(&window_mutex); }
 
 bool service_random(unsigned char *out, size_t length)
 {
@@ -28,7 +30,6 @@ bool service_random(unsigned char *out, size_t length)
     return true;
 }
 
-bool service_window(void){return __atomic_load_n(&opened,__ATOMIC_ACQUIRE);}
 static void dns(void *arg)
 {
     struct sockaddr_in local={.sin_family=AF_INET,.sin_port=htons(53),.sin_addr.s_addr=inet_addr("192.168.4.1")};
@@ -71,7 +72,7 @@ static void button(void *arg)
     bootloader_random_enable();
     xSemaphoreGive(entropy);
     for(;;){
-        switch(ognivo_service_sample(gpio_get_level(SERVICE_GPIO)==0,esp_timer_get_time())){
+        switch(ognivo_service_sample(gpio_get_level(SERVICE_GPIO)==0)){
             case SERVICE_OPEN:
                 xSemaphoreTake(entropy, portMAX_DELAY);
                 bootloader_random_disable();
@@ -79,13 +80,11 @@ static void button(void *arg)
                     bootloader_random_enable();xSemaphoreGive(entropy);break;
                 }
                 xSemaphoreGive(entropy);
-                ognivo_service_started(esp_timer_get_time());
-                __atomic_store_n(&opened,true,__ATOMIC_RELEASE);
+                ognivo_service_started();
                 diag_event(DIAG_AP,true);
                 ESP_LOGI("service","AP open for 10 minutes, HTTPS host %s",unit.host);
                 break;
             case SERVICE_CLOSE:
-                __atomic_store_n(&opened,false,__ATOMIC_RELEASE);
                 xSemaphoreTake(entropy, portMAX_DELAY);
                 ESP_ERROR_CHECK(esp_wifi_stop());
                 bootloader_random_enable();

@@ -10,7 +10,7 @@ use gateway_protocol::{
 use serde_json::{json, Value};
 
 use crate::{
-    diagnostics, enrollment, identity, ota, reports::DeviceSnapshot, settings, web_access,
+    diagnostics, enrollment, identity, ota, reports::DeviceSnapshot, service, settings, web_access,
 };
 
 const SESSION_COOKIE: &str = "Secure; HttpOnly; SameSite=Strict; Path=/";
@@ -35,7 +35,6 @@ pub struct Request {
 
 extern "C" {
     fn esp_timer_get_time() -> i64;
-    fn service_window() -> bool;
     fn ota_schedule_restart();
     fn httpd_req_recv(request: *mut c_void, out: *mut u8, length: usize) -> c_int;
     fn httpd_resp_set_hdr(request: *mut c_void, key: *const c_char, value: *const c_char) -> c_int;
@@ -208,10 +207,24 @@ fn login(request: &Request) -> Response {
         web_access::login_failed(now());
         return Err((401, "invalid_login"));
     };
-    if limited && !unsafe { service_window() } {
-        return Err((403, "physical_service_required"));
-    }
-    session_response(request, &web_access::open(now(), limited, viewer), true)
+    let factory_until = limited.then(require_service).transpose()?;
+    session_response(
+        request,
+        &web_access::open(now(), factory_until, viewer),
+        true,
+    )
+}
+
+const PHYSICAL_SERVICE_REQUIRED: Failure = (403, "physical_service_required");
+
+fn require_service() -> Result<i64, Failure> {
+    service::deadline().ok_or(PHYSICAL_SERVICE_REQUIRED)
+}
+
+fn check_service(deadline: i64) -> Result<(), Failure> {
+    (now() < deadline)
+        .then_some(())
+        .ok_or(PHYSICAL_SERVICE_REQUIRED)
 }
 
 fn configured_session(request: &Request, write: bool) -> Result<Session, Failure> {
@@ -234,26 +247,28 @@ fn configured_session(request: &Request, write: bool) -> Result<Session, Failure
     })
 }
 
-fn change_password(request: &Request) -> Response {
+fn change_password(request: &Request, session: &Session) -> Response {
     let form = request.object(256).ok_or((422, "invalid_password"))?;
     let value = form["password"].as_str().unwrap_or_default();
-    password::change(value).map_err(|error| match error {
-        password::ChangeError::Storage => (503, "storage"),
-        password::ChangeError::Invalid => (422, "invalid_password"),
+    password::change(value, || !session.limited || session.active(now())).map_err(|error| {
+        match error {
+            password::ChangeError::Storage => (503, "storage"),
+            password::ChangeError::Invalid => (422, "invalid_password"),
+            password::ChangeError::WindowExpired => (401, "login_required"),
+        }
     })?;
     web_access::clear();
     Ok(request.send(204, c"application/json", &[]))
 }
 
 fn set_clock(request: &Request) -> Response {
-    if !unsafe { service_window() } {
-        return Err((403, "physical_service_required"));
-    }
+    let window = require_service()?;
     let form = request.object(96).ok_or((422, "invalid_time"))?;
     let epoch = form["utc"]
         .as_str()
         .and_then(deadline::parse)
         .ok_or((422, "invalid_time"))?;
+    check_service(window)?;
     if !identity::set_clock(epoch) {
         return Err((422, "invalid_time"));
     }
@@ -267,15 +282,14 @@ fn device_enrollment(request: &Request) -> Response {
             serde_json::to_vec(&json!({"state": enrollment::status()})),
         );
     }
-    if !unsafe { service_window() } {
-        return Err((403, "physical_service_required"));
-    }
+    let window = require_service()?;
     let form = request
         .object(160)
         .ok_or((422, "invalid_enrollment_claim"))?;
     let claim = form["claim_token"]
         .as_str()
         .ok_or((422, "invalid_enrollment_claim"))?;
+    check_service(window)?;
     enrollment::submit(claim)?;
     request.json(
         202,
@@ -284,9 +298,7 @@ fn device_enrollment(request: &Request) -> Response {
 }
 
 fn restart_after_enrollment(request: &Request) -> Response {
-    if !unsafe { service_window() } {
-        return Err((403, "physical_service_required"));
-    }
+    let window = require_service()?;
     if !enrollment::restart_required() {
         return Err((409, "enrollment_restart_not_required"));
     }
@@ -294,6 +306,7 @@ fn restart_after_enrollment(request: &Request) -> Response {
     let activity = crate::MAINTENANCE_ACTIVITY
         .acquire()
         .ok_or((409, "updater_busy"))?;
+    check_service(window)?;
     let result = request.send(204, c"application/json", &[]);
     if result == 0 {
         core::mem::forget(activity);
@@ -389,7 +402,7 @@ fn route(request: &Request, path: &str) -> Response {
             return Ok(request.send(204, c"application/json", &[]));
         }
         (Method::Put, "/api/v1/admin/password") if !session.viewer => {
-            return change_password(request)
+            return change_password(request, &session)
         }
         _ => (),
     }

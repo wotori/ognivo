@@ -62,7 +62,8 @@ def main():
                 reply(code=204)
                 return
             if state["role"]:
-                reply({"role": state["role"], "csrf_token": "fixture", "password_change_required": False})
+                reply({"role": state["role"], "csrf_token": "fixture",
+                       "password_change_required": state.get("factory", False)})
             else:
                 reply({"code": "login_required"}, 401)
             return
@@ -71,7 +72,13 @@ def main():
         if req.method != "GET":
             assert state["role"] == "admin" and req.headers["x-csrf-token"] == "fixture"
 
-        if path == "status":
+        if path == "admin/password":
+            assert state["factory"] and req.method == "PUT"
+            assert req.post_data_json == {"password": "bench new password"}
+            state["role"] = None
+            state["factory"] = False
+            reply({"code": "login_required"}, 401)
+        elif path == "status":
             reply(STATUS)
         elif path == "enrollment":
             if req.method == "POST":
@@ -159,12 +166,21 @@ def main():
             page.on("request", lambda request: external_requests.append(request.url) if not request.url.startswith(origin) else None)
             page.goto(origin)
 
-            def login(role):
+            def submit_login(role):
                 page.get_by_label("Пользователь").fill(role)
                 page.get_by_label("Пароль", exact=True).fill("bench-only")
                 page.get_by_role("button", name="Войти").click()
+
+            def login(role):
+                submit_login(role)
                 page.get_by_text("G1-REACT").wait_for()
 
+            state["factory"] = True
+            submit_login("admin")
+            page.get_by_label("Новый пароль").fill("bench new password")
+            page.get_by_role("button", name="Сохранить пароль").click()
+            page.get_by_text("Сеанс завершён. Войдите снова.").wait_for()
+            page.get_by_role("heading", name="Вход в шлюз").wait_for()
             login("admin")
             code = page.get_by_label("Код регистрации")
             code.fill("dUXn_lK-H69X6d8_QflFos5I3hNAN-Qi7dpzA8yVrJ0")

@@ -34,6 +34,10 @@ impl Window {
         self.opened_until = Some(now.saturating_add(WINDOW_US));
     }
 
+    pub fn deadline(&self, now: i64) -> Option<i64> {
+        self.opened_until.filter(|&until| now < until)
+    }
+
     pub fn sample(&mut self, pressed: bool, now: i64) -> Action {
         if !pressed {
             self.pressed_since = None;
@@ -70,7 +74,14 @@ mod tests {
         assert_eq!(window.sample(false, HOLD_US - 1), Action::None);
         assert_eq!(window.sample(true, HOLD_US), Action::None);
         assert_eq!(window.sample(true, HOLD_US * 2), Action::Open);
+        assert_eq!(window.deadline(HOLD_US * 2), None);
         window.opened(HOLD_US * 2);
+        assert_eq!(
+            window.deadline(HOLD_US * 2 + WINDOW_US - 1),
+            Some(HOLD_US * 2 + WINDOW_US)
+        );
+        // Access expires even while the button task has yet to stop Wi-Fi.
+        assert_eq!(window.deadline(HOLD_US * 2 + WINDOW_US), None);
         assert_eq!(
             window.sample(true, HOLD_US * 2 + WINDOW_US - 1),
             Action::None
