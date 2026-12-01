@@ -129,6 +129,7 @@ impl DeviceSnapshot {
                 .map(|queued| queued + telemetry.microsd.queued.unwrap_or_default()),
             telemetry_storage: Some(telemetry),
             dropped_measurements: self.dropped,
+            dry_contacts: crate::diagnostics::contact_status(),
             rs232,
             rs485,
         }

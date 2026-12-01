@@ -57,6 +57,13 @@ pub extern "C" fn app_main() {
     }
 }
 
+/// Reports all three dry-contact readings from an industrial board task.
+/// Use a 10 ms sampling interval. A failed channel is reported as `None`.
+/// The adapter maps a closed contact to `Some(true)` independently of GPIO polarity.
+pub fn sample_dry_contacts(closed: [Option<bool>; gateway_core::dry_contacts::INPUTS]) {
+    diagnostics::sample_contacts(closed);
+}
+
 /// Starts the firmware after board initialization.
 ///
 /// # Safety

@@ -1808,8 +1808,28 @@ components:
         telemetry_queued: { type: integer, minimum: 0 }
         telemetry_storage: { $ref: '#/components/schemas/SupportTelemetryStorage' }
         dropped_measurements: { type: integer, minimum: 0 }
+        dry_contacts:
+          type: array
+          minItems: 3
+          maxItems: 3
+          description: Входы 1–3 по порядку. Поле появляется после первого опроса адаптером платы.
+          items: { $ref: '#/components/schemas/SupportDryContact' }
         rs232: { $ref: '#/components/schemas/SupportPort' }
         rs485: { $ref: '#/components/schemas/SupportPort' }
+    SupportDryContact:
+      type: object
+      additionalProperties: false
+      required: [closed, transitions]
+      properties:
+        closed:
+          type: [boolean, 'null']
+          description: Физическое состояние контакта. Неизвестно при устаревшем или недоступном чтении.
+        transitions:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          description: Подтверждённые переходы с момента загрузки.
     SupportTelemetryStorage:
       type: object
       additionalProperties: false

@@ -7,14 +7,17 @@ use core::{
 use gateway_core::diagnostics::{
     future_checkpoint, Checkpoint, Event, Journal, CHECKPOINT_BYTES, HISTORY_DEPTH,
 };
+use gateway_core::dry_contacts::{DryContacts, INPUTS};
 use gateway_protocol::wss::report::{
-    Diagnostic, Level, StartupClock, StartupClockSource, StartupDiagnostics, DIAGNOSTIC_CODES,
+    Diagnostic, Level, StartupClock, StartupClockSource, StartupDiagnostics, SupportDryContact,
+    DIAGNOSTIC_CODES, DIAG_DRY_CONTACTS,
 };
 
 const FIRST_FLUSH_US: i64 = 5_000_000;
 const WRITE_INTERVAL_US: i64 = 30_000_000;
 
 struct State {
+    dry_contacts: Option<DryContacts>,
     startup: StartupDiagnostics,
     current: Journal<Event, HISTORY_DEPTH>,
     durable: Journal<Event, HISTORY_DEPTH>,
@@ -30,6 +33,7 @@ struct State {
 impl State {
     const fn new() -> Self {
         Self {
+            dry_contacts: None,
             startup: StartupDiagnostics {
                 ethernet_address_ms: None,
                 clock: None,
@@ -69,6 +73,31 @@ impl State {
             self.durable.push(event);
             self.pending = self.pending.wrapping_add(1);
         }
+    }
+
+    fn sample_contacts(&mut self, closed: [Option<bool>; INPUTS], now_ms: u64) {
+        let edges = self
+            .dry_contacts
+            .get_or_insert_with(DryContacts::default)
+            .sample(closed, now_ms);
+        for (codes, edge) in DIAG_DRY_CONTACTS.iter().zip(edges) {
+            if let Some(closed) = edge {
+                self.record(Event {
+                    code: codes[usize::from(closed)],
+                    success: true,
+                    monotonic_ms: now_ms,
+                });
+            }
+        }
+    }
+
+    fn contact_status(&self, now_ms: u64) -> Option<[SupportDryContact; INPUTS]> {
+        self.dry_contacts.as_ref().map(|contacts| {
+            contacts.status(now_ms).map(|status| SupportDryContact {
+                closed: status.closed,
+                transitions: status.transitions,
+            })
+        })
     }
 
     fn recover(&mut self, history: Option<Checkpoint>, read_only: bool) {
@@ -130,6 +159,14 @@ fn access<T>(operation: impl FnOnce(&mut State) -> T) -> T {
 
 fn monotonic_ms() -> u64 {
     (unsafe { esp_timer_get_time() } / 1_000) as u64
+}
+
+pub(crate) fn sample_contacts(closed: [Option<bool>; INPUTS]) {
+    access(|state| state.sample_contacts(closed, monotonic_ms()));
+}
+
+pub fn contact_status() -> Option<[SupportDryContact; INPUTS]> {
+    access(|state| state.contact_status(monotonic_ms()))
 }
 
 pub fn startup() -> StartupDiagnostics {
@@ -338,6 +375,41 @@ mod tests {
             .events
             .events()
             .eq([boot, link, rollback]));
+    }
+
+    #[test]
+    fn contact_edges_reach_the_current_journal_and_durable_records_stay_compatible() {
+        let mut state = State::new();
+        assert!(state.contact_status(0).is_none());
+        state.recover(None, false);
+        state.record(event(0, 0));
+        for now in [0, 25, 50] {
+            state.sample_contacts([Some(false), Some(true), Some(false)], now);
+        }
+        for now in [60, 80, 110] {
+            state.sample_contacts([Some(true), Some(false), None], now);
+        }
+        assert!(state
+            .current
+            .events()
+            .eq([event(0, 0), event(11, 110), event(12, 110)]));
+        let support = state.contact_status(110).unwrap();
+        assert_eq!(
+            support.map(|input| input.closed),
+            [Some(true), Some(false), None]
+        );
+        assert_eq!(support.map(|input| input.transitions), [1, 1, 0]);
+        assert_eq!(
+            state.contact_status(141).unwrap().map(|input| input.closed),
+            [None; 3]
+        );
+        assert!(state
+            .checkpoint()
+            .unwrap()
+            .0
+            .events
+            .events()
+            .eq([event(0, 0)]));
     }
 
     #[test]

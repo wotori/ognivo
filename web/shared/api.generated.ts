@@ -1346,8 +1346,19 @@ export interface components {
             telemetry_queued?: number;
             telemetry_storage?: components["schemas"]["SupportTelemetryStorage"];
             dropped_measurements: number;
+            /** @description Входы 1–3 по порядку. Поле появляется после первого опроса адаптером платы. */
+            dry_contacts?: components["schemas"]["SupportDryContact"][];
             rs232: components["schemas"]["SupportPort"];
             rs485: components["schemas"]["SupportPort"];
+        };
+        SupportDryContact: {
+            /** @description Физическое состояние контакта. Неизвестно при устаревшем или недоступном чтении. */
+            closed: boolean | null;
+            /**
+             * Format: uint32
+             * @description Подтверждённые переходы с момента загрузки.
+             */
+            transitions: number;
         };
         SupportTelemetryStorage: {
             /** @description Число доступных слотов NVS. Если очередь занята, указывается штатная ёмкость. */

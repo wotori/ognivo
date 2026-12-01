@@ -1,4 +1,4 @@
-import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, GatewayConfig, Job, LocalEnrollmentStatus, LocalSession, SupportReport } from "../shared/management";
+import type { ConfigSnapshot, DeviceStatus, GatewayConfig, Job, LocalEnrollmentStatus, LocalSession, SupportReport } from "../shared/management";
 
 export type Session = LocalSession;
 export type EnrollmentState = LocalEnrollmentStatus["state"];
@@ -122,10 +122,6 @@ export class LocalApi {
 
   config(signal?: AbortSignal) {
     return this.read<ConfigSnapshot>("config", signal);
-  }
-
-  diagnostics() {
-    return this.read<DiagnosticEvent[]>("diagnostics");
   }
 
   supportReport() {

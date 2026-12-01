@@ -173,7 +173,9 @@ pub struct Diagnostic {
 pub const DIAG_OTA_HEALTH_REJECTED: u8 = 8;
 pub const DIAG_OTA_ROLLBACK: u8 = 9;
 
-pub const DIAGNOSTIC_CODES: [&str; 10] = [
+pub const DIAG_DRY_CONTACTS: [[u8; 2]; 3] = [[10, 11], [12, 13], [14, 15]];
+
+pub const DIAGNOSTIC_CODES: [&str; 16] = [
     "boot",
     "ethernet.address",
     "relay.connected",
@@ -184,6 +186,12 @@ pub const DIAGNOSTIC_CODES: [&str; 10] = [
     "ota",
     "ota.health_rejected",
     "ota.rollback",
+    "input.1.open",
+    "input.1.closed",
+    "input.2.open",
+    "input.2.closed",
+    "input.3.open",
+    "input.3.closed",
 ];
 pub const SUPPORT_JOB_EVENTS: usize = 20;
 
@@ -248,8 +256,16 @@ pub struct SupportDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub telemetry_storage: Option<SupportTelemetryStorage>,
     pub dropped_measurements: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_contacts: Option<[SupportDryContact; 3]>,
     pub rs232: SupportPort,
     pub rs485: SupportPort,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct SupportDryContact {
+    pub closed: Option<bool>,
+    pub transitions: u32,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -3,6 +3,7 @@ extern crate alloc;
 pub mod command_journal;
 pub mod config;
 pub mod connection;
+pub mod dry_contacts;
 pub mod maintenance;
 pub mod mirror;
 pub mod modbus_access;

@@ -63,8 +63,8 @@ pub fn run(frame: &Frame<'_>, job: RemoteJob<'_>, relay_host: &CStr) -> JobRepor
     };
     match command_journal::reserve(&mut store, request, now) {
         Ok(Decision::Execute(reservation)) => {
-            let response = execute(id, job.command, relay_host, expires);
-            if persist_result(reservation, &mut store, &response) {
+            let mut response = execute(id, job.command, relay_host, expires);
+            if persist_result(reservation, &mut store, &mut response) {
                 response
             } else {
                 rejected(id, JobState::UnknownOutcome, "result_storage")
@@ -191,8 +191,26 @@ fn replay_result(data: &[u8]) -> Option<JobReport> {
     serde_json::from_value(stored).ok()
 }
 
-fn persist_result(reservation: Reservation, store: &mut CommandStore, result: &JobReport) -> bool {
-    journal_result(result).is_ok_and(|data| reservation.finish(store, &data).is_ok())
+fn bounded_journal_result(result: &mut JobReport) -> Option<alloc::vec::Vec<u8>> {
+    loop {
+        let data = journal_result(result).ok()?;
+        if data.len() <= command_journal::MAX_RESULT {
+            return Some(data);
+        }
+        result.diagnostics.as_ref()?;
+        let events = result.events.as_mut().filter(|events| !events.is_empty())?;
+        // Keep all current diagnostics and the newest events. The same report
+        // is sent and stored so a replay never changes the result.
+        events.remove(0);
+    }
+}
+
+fn persist_result(
+    reservation: Reservation,
+    store: &mut CommandStore,
+    result: &mut JobReport,
+) -> bool {
+    bounded_journal_result(result).is_some_and(|data| reservation.finish(store, &data).is_ok())
 }
 
 fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr, expires: i64) -> JobReport {
@@ -240,7 +258,9 @@ fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr, expires: i64) -> J
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gateway_protocol::wss::report::{Diagnostic, Level, DIAGNOSTIC_CODES};
+    use gateway_protocol::wss::report::{
+        CertificateValidity, Diagnostic, Level, PortState, SupportSlot, DIAGNOSTIC_CODES,
+    };
 
     #[test]
     fn session_bound_ota_replays_with_new_transport_and_same_signed_release() {
@@ -288,6 +308,10 @@ mod tests {
         let mut diagnostics: gateway_protocol::wss::report::SupportDiagnostics =
             serde_json::from_value(fixture["diagnostics"].clone()).unwrap();
         diagnostics.uptime_ms = u64::MAX;
+        diagnostics.local_certificate_validity = Some(CertificateValidity::UntrustedClock);
+        diagnostics.relay_client_certificate_validity = Some(CertificateValidity::UntrustedClock);
+        diagnostics.active_slot = SupportSlot::Unknown;
+        diagnostics.ota_state = Some(JobState::AwaitingImage);
         diagnostics.task_count = u32::MAX;
         diagnostics.free_internal_bytes = u32::MAX;
         diagnostics.minimum_internal_bytes = u32::MAX;
@@ -302,7 +326,11 @@ mod tests {
         storage.microsd.capacity = u16::MAX;
         storage.microsd.queued = Some(u16::MAX);
         diagnostics.dropped_measurements = u32::MAX;
+        for contact in diagnostics.dry_contacts.as_mut().unwrap() {
+            contact.transitions = u32::MAX;
+        }
         for port in [&mut diagnostics.rs232, &mut diagnostics.rs485] {
+            port.state = PortState::Exchanging;
             port.rx_bytes = u64::MAX;
             port.tx_bytes = u64::MAX;
             port.timeouts = u64::MAX;
@@ -319,15 +347,18 @@ mod tests {
         report.diagnostics = Some(diagnostics);
         report.events = Some(
             (0..SUPPORT_JOB_EVENTS)
-                .map(|_| Diagnostic {
+                .map(|index| Diagnostic {
                     code: (*longest).into(),
                     level: Level::Warning,
-                    monotonic_ms: u64::MAX,
+                    monotonic_ms: u64::MAX - (SUPPORT_JOB_EVENTS - 1 - index) as u64,
                     previous_boot: true,
                 })
                 .collect(),
         );
-        let stored = journal_result(&report).unwrap();
+        let stored = bounded_journal_result(&mut report).unwrap();
+        let events = report.events.as_ref().unwrap();
+        assert!(!events.is_empty() && events.len() < SUPPORT_JOB_EVENTS);
+        assert_eq!(events.last().unwrap().monotonic_ms, u64::MAX);
         assert!(
             stored.len() <= command_journal::MAX_RESULT,
             "{}",
@@ -346,15 +377,14 @@ mod tests {
             .is_none());
 
         let mut previous = serde_json::to_value(&report).unwrap();
-        previous["diagnostics"]
-            .as_object_mut()
-            .unwrap()
-            .remove("telemetry_storage");
-        assert!(replay_result(&serde_json::to_vec(&previous).unwrap())
+        let diagnostics = previous["diagnostics"].as_object_mut().unwrap();
+        diagnostics.remove("telemetry_storage");
+        diagnostics.remove("dry_contacts");
+        let diagnostics = replay_result(&serde_json::to_vec(&previous).unwrap())
             .unwrap()
             .diagnostics
-            .unwrap()
-            .telemetry_storage
-            .is_none());
+            .unwrap();
+        assert!(diagnostics.telemetry_storage.is_none());
+        assert!(diagnostics.dry_contacts.is_none());
     }
 }

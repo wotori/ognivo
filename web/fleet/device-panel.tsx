@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
+import { DryContacts } from "../shared/dry-contacts";
 import { downloadSupportReport, tcpAddressLabel, type ConfigSnapshot, type GatewayConfig, type Job } from "../shared/management";
 import { describeError, FleetApi, FleetError, type FleetConfig, type FleetDevice, type FleetJob, type Release, type Session } from "./api";
 import { EnrollmentPanel } from "./enrollment";
@@ -395,6 +396,7 @@ function JobDetails({ job }: { job: FleetJob }) {
         {job.updated_at && <><dt>Обновлена</dt><dd>{timeLabel(job.updated_at)}</dd></>}
       </dl>
       {job.events?.length ? <ul>{job.events.map((item, index) => <li key={index}>{item.previous_boot ? "Прошлая загрузка · " : ""}{item.level} · {item.code}</li>)}</ul> : null}
+      <DryContacts inputs={diagnostics?.dry_contacts} />
       {diagnostics && <button type="button" onClick={() => downloadSupportReport({ diagnostics, events: job.events ?? [] })}>Скачать отчёт</button>}
     </div>
   );

@@ -15,6 +15,7 @@ export type FleetConfigSnapshot = Schemas["FleetConfigSnapshot"];
 export type DeviceStatus = Schemas["DeviceStatus"];
 export type DiagnosticEvent = Schemas["DiagnosticEvent"];
 export type SupportReport = Schemas["SupportReport"];
+export type SupportDryContact = Schemas["SupportDryContact"];
 export type FirmwareManifest = Schemas["FirmwareManifest"];
 export type FirmwareRollout = Schemas["FirmwareRollout"];
 export type Job = Schemas["Job"];

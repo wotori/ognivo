@@ -116,7 +116,7 @@ def main():
                 state.update(release_digest="cd" * 32, changed_before_rollout=True)
                 reply({"code": "release_digest_mismatch"}, 409)
                 return
-            assert datetime.fromisoformat(submitted["expires_at"]) > datetime.now(timezone.utc)
+            assert datetime.fromisoformat(submitted["expires_at"].replace("Z", "+00:00")) > datetime.now(timezone.utc)
             key = request.headers["idempotency-key"]
             UUID(key)
             created = datetime.now(timezone.utc).isoformat()
@@ -163,7 +163,7 @@ def main():
                 assert not any(item["state"] in {"unclaimed", "pending"} for item in enrollments)
                 expiry = request.post_data_json["expires_at"]
                 now = datetime.now(timezone.utc)
-                assert 0 < (datetime.fromisoformat(expiry) - now).total_seconds() <= 1800
+                assert 0 < (datetime.fromisoformat(expiry.replace("Z", "+00:00")) - now).total_seconds() <= 1800
                 claim = {"enrollment_id": str(uuid4()), "state": "unclaimed", "expires_at": expiry,
                          "created_at": now.isoformat(), "created_by": "tech", "issued_at": None,
                          "revoked_at": None, "issued_by": None, "revoked_by": None}
@@ -199,7 +199,7 @@ def main():
                 assert not any(item["state"] in {"awaiting_csr", "awaiting_certificate", "ready"} for item in rotations)
                 expiry = request.post_data_json["expires_at"]
                 now = datetime.now(timezone.utc)
-                assert 3 * 3600 < (datetime.fromisoformat(expiry) - now).total_seconds() <= 4 * 3600
+                assert 3 * 3600 < (datetime.fromisoformat(expiry.replace("Z", "+00:00")) - now).total_seconds() <= 4 * 3600
                 rotation = {
                     "rotation_id": str(uuid4()), "state": "awaiting_csr", "expires_at": expiry,
                     "created_at": now.isoformat(), "created_by": "rotation-operator",
@@ -513,6 +513,10 @@ def main():
             page.get_by_role("button", name="Состояние", exact=True).click()
             page.get_by_role("button", name="Собрать диагностику").click()
             page.get_by_text("Прошлая загрузка", exact=False).wait_for()
+            inputs = page.get_by_role("list", name="Дискретные входы")
+            inputs.get_by_text("Вход 1 · Замкнут · Переходов 1").wait_for()
+            inputs.get_by_text("Вход 2 · Разомкнут · Переходов 0").wait_for()
+            inputs.get_by_text("Вход 3 · Состояние неизвестно · Переходов 2").wait_for()
             with page.expect_download() as download:
                 page.get_by_role("button", name="Скачать отчёт").click()
             assert download.value.suggested_filename == "ognivo-diagnostics.json"

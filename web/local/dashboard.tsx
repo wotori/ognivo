@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
-import { downloadSupportReport, tcpAddressLabel, type ConfigSnapshot, type DeviceStatus, type DiagnosticEvent, type Ethernet, type EthernetReconnect, type GatewayConfig, type Job } from "../shared/management";
+import { DryContacts } from "../shared/dry-contacts";
+import { downloadSupportReport, tcpAddressLabel, type ConfigSnapshot, type DeviceStatus, type Ethernet, type EthernetReconnect, type GatewayConfig, type Job, type SupportReport } from "../shared/management";
 import { ApiError, errorMessage, LocalApi, type EnrollmentState, type Session } from "./api";
 
 const tabs = [
@@ -70,7 +71,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
   const [enrollment, setEnrollment] = useState<EnrollmentState>("disabled");
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [firmware, setFirmware] = useState<Job | null>(null);
-  const [events, setEvents] = useState<DiagnosticEvent[] | null>(null);
+  const [report, setReport] = useState<SupportReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [submittedReconnect, setSubmittedReconnect] = useState<EthernetReconnect | null>(null);
@@ -383,10 +384,11 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
           </section>
           <section hidden={tab !== "diagnostics"} aria-labelledby="heading-diagnostics">
             <h1 id="heading-diagnostics">Диагностика</h1>
-            <button type="button" disabled={busy} onClick={() => action(async () => setEvents(await api.diagnostics()))}>Показать журнал</button>
+            <button type="button" disabled={busy} onClick={() => action(async () => setReport(await api.supportReport()))}>Показать журнал</button>
             <button type="button" disabled={busy} onClick={() => action(async () => downloadSupportReport(await api.supportReport()))}>Скачать отчёт</button>
-            {events && (events.length > 0
-              ? <ul className="events">{events.map((event, index) => (
+            <DryContacts inputs={report?.diagnostics.dry_contacts} />
+            {report && (report.events.length > 0
+              ? <ul className="events">{report.events.map((event, index) => (
                   <li key={index}>{event.previous_boot ? "Прошлая загрузка · " : ""}{Math.floor(event.monotonic_ms / 1000)} с · {event.level} · {event.code}</li>
                 ))}</ul>
               : <p>Журнал пуст.</p>)}

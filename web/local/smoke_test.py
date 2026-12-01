@@ -223,6 +223,10 @@ def main():
             page.get_by_role("button", name="Диагностика", exact=True).click()
             page.get_by_role("button", name="Показать журнал").click()
             page.get_by_text("Прошлая загрузка", exact=False).wait_for()
+            inputs = page.get_by_role("list", name="Дискретные входы")
+            inputs.get_by_text("Вход 1 · Замкнут · Переходов 1").wait_for()
+            inputs.get_by_text("Вход 2 · Разомкнут · Переходов 0").wait_for()
+            inputs.get_by_text("Вход 3 · Состояние неизвестно · Переходов 2").wait_for()
             with page.expect_download() as download:
                 page.get_by_role("button", name="Скачать отчёт").click()
             assert download.value.suggested_filename == "ognivo-diagnostics.json"
