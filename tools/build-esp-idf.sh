@@ -6,40 +6,38 @@ target_name=esp-idf
 artifact_dir="$root/dist"
 secure_boot=false
 ppp=false
+react_ui=false
+bench_ota_hold=false
 export OGNIVO_WEB_ASSETS="$root/web"
-case "$#:${1:-}:${2:-}" in
-    0::) ;;
-    1:--bench-ota-hold:)
-        build_options+=(--features bench-ota-hold)
-        target_name=esp-idf-bench-ota-hold
-        artifact_dir="$root/.local/bench-ota-hold"
-        ;;
-    1:--react-ui:)
-        target_name=esp-idf-react-ui
-        OGNIVO_WEB_ASSETS=$("$root/tools/build-web-assets.sh" cargo)
-        ;;
-    1:--ppp:|2:--ppp:--react-ui)
-        ppp=true
-        target_name=esp-idf-ppp
-        if [[ "$#" == 2 ]]; then
-            target_name+="-react-ui"
-            OGNIVO_WEB_ASSETS=$("$root/tools/build-web-assets.sh" cargo)
-        fi
-        ;;
-    1:--secure-boot:|2:--secure-boot:--react-ui)
-        secure_boot=true
-        target_name=esp-idf-secure-boot
-        if [[ "$#" == 2 ]]; then
-            target_name+="-react-ui"
-            OGNIVO_WEB_ASSETS=$("$root/tools/build-web-assets.sh" cargo)
-        fi
-        artifact_dir="$root/dist/$target_name"
-        ;;
-    *)
-        printf '%s\n' "Usage: $0 [--bench-ota-hold | [--secure-boot | --ppp] [--react-ui]]" >&2
-        exit 2
-        ;;
-esac
+
+usage() {
+    printf '%s\n' "Usage: $0 [--bench-ota-hold | [--secure-boot] [--ppp] [--react-ui]]" >&2
+    exit 2
+}
+
+for option in "$@"; do
+    case "$option" in
+        --secure-boot) "$secure_boot" && usage; secure_boot=true ;;
+        --ppp) "$ppp" && usage; ppp=true ;;
+        --react-ui) "$react_ui" && usage; react_ui=true ;;
+        --bench-ota-hold) "$bench_ota_hold" && usage; bench_ota_hold=true ;;
+        *) usage ;;
+    esac
+done
+
+if "$bench_ota_hold"; then
+    if "$secure_boot" || "$ppp" || "$react_ui"; then usage; fi
+    build_options+=(--features bench-ota-hold)
+    target_name+="-bench-ota-hold"
+    artifact_dir="$root/.local/bench-ota-hold"
+fi
+if "$secure_boot"; then target_name+="-secure-boot"; fi
+if "$ppp"; then target_name+="-ppp"; fi
+if "$react_ui"; then
+    target_name+="-react-ui"
+    OGNIVO_WEB_ASSETS=$("$root/tools/build-web-assets.sh" cargo "$root/target/$target_name/web-assets")
+fi
+if "$secure_boot"; then artifact_dir="$root/dist/$target_name"; fi
 
 export IDF_PATH="${IDF_PATH:-$root/.local/esp-idf}"
 export IDF_TOOLS_PATH="${IDF_TOOLS_PATH:-$root/.local/idf-tools}"
@@ -115,6 +113,10 @@ with open(sys.argv[1]) as file:
 PY
 )
 elf="$CARGO_TARGET_DIR/xtensa-esp32s3-espidf/release/ognivo-puls-g1"
+if "$ppp" && ! grep -Fxq 'CONFIG_LWIP_PPP_SUPPORT=y' "$sdk_build/../sdkconfig"; then
+    printf '%s\n' 'The requested PPP profile did not enable lwIP PPP support.' >&2
+    exit 1
+fi
 if "$secure_boot"; then
     source "$root/tools/secure-boot-build.sh"
     check_secure_boot_config "$sdk_build/../sdkconfig" "$root/firmware/partitions-secure-boot.csv"
@@ -125,25 +127,13 @@ if "$secure_boot"; then
     package_secure_boot "$artifact_dir" "$sdk_build" "$unsigned_app"
     exit 0
 fi
-name="ognivo-puls-g1-$(cat "$root/VERSION")-esp-idf"
-if "$ppp"; then
-    if ! grep -Fxq 'CONFIG_LWIP_PPP_SUPPORT=y' "$sdk_build/../sdkconfig"; then
-        printf '%s\n' 'The requested PPP profile did not enable lwIP PPP support.' >&2
-        exit 1
-    fi
-    name="$name-ppp"
-fi
-if [[ "$target_name" == esp-idf-bench-ota-hold ]]; then
-    name="$name-bench-ota-hold"
-elif [[ "$target_name" == *-react-ui ]]; then
-    name="$name-react-ui"
-fi
+name="ognivo-puls-g1-$(cat "$root/VERSION")-$target_name"
 mkdir -p "$artifact_dir"
 python -m esptool --chip esp32s3 elf2image --flash_mode dio --flash_freq 80m --flash_size 16MB \
     -o "$artifact_dir/$name-app.bin" "$elf"
 python "$IDF_PATH/components/partition_table/check_sizes.py" --offset 0x8000 partition --type app \
     "$sdk_build/partition_table/partition-table.bin" "$artifact_dir/$name-app.bin"
-if [[ "$target_name" == esp-idf-bench-ota-hold ]]; then
+if "$bench_ota_hold"; then
     (cd "$artifact_dir" && shasum -a 256 "$name-app.bin" > "$name.sha256")
     printf '%s\n' "$artifact_dir/$name-app.bin"
     exit 0

@@ -4,8 +4,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 case "$#:${1:-}" in
     1:idf) assets="$root/build/react-ui/web-assets" ;;
     1:cargo) assets="$root/target/esp-idf-react-ui/web-assets" ;;
+    2:cargo) assets="$2" ;;
     *)
-        printf '%s\n' "Usage: $0 idf|cargo" >&2
+        printf '%s\n' "Usage: $0 idf | cargo [output-directory]" >&2
         exit 2
         ;;
 esac
