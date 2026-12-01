@@ -1052,6 +1052,13 @@ export interface components {
                 rs485: components["schemas"]["PortStatus"];
             };
         };
+        FleetDeviceStatus: components["schemas"]["DeviceStatus"] & {
+            /**
+             * Format: uuid
+             * @description Идентификатор текущего WSS-сеанса после принятия статуса устройства через этот сеанс. Отсутствует при ожидании отчёта, отключении и пробе нового сертификата.
+             */
+            management_session_id?: string;
+        };
         TcpIdentificationFailure: {
             /** @enum {unknown} */
             reason: "timeout" | "mismatch" | "transport";
@@ -2015,7 +2022,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items: components["schemas"]["DeviceStatus"][];
+                        items: components["schemas"]["FleetDeviceStatus"][];
                         next_cursor: string | null;
                     };
                 };
@@ -2034,7 +2041,15 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            200: components["responses"]["Status"];
+            /** @description Последний статус устройства и подтверждённый сеанс управления. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetDeviceStatus"];
+                };
+            };
             default: components["responses"]["Error"];
         };
     };

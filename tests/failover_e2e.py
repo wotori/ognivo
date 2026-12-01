@@ -99,7 +99,7 @@ async def scenario(root, binary):
     config["connections"] = [connections[0]]
     candidate = config | {"sht30_interval_seconds": 42, "connections": connections}
     status = {"device_id": device, "serial": serial, "hw_revision": "bench-1", "fw_version": "0.1.13",
-              "link": "online", "time_quality": "trusted",
+              "link": "online", "time_quality": "trusted", "uplink": "ethernet",
               "tcp_connections": ["online"], "tcp_client_address_positions": [2],
               "ports": {
                   port: {"state": "idle", "rx_bytes": 0, "tx_bytes": 0, "timeouts": 0}
@@ -219,6 +219,8 @@ async def scenario(root, binary):
             backup = await start("backup", stack)
             reported_status = http(backup, "GET", operator)[1]
             assert reported_status["link"] == "online"
+            assert reported_status["uplink"] == "ethernet"
+            assert reported_status["management_session_id"] == old_sid
             assert reported_status["tcp_connections"] == ["online"]
             assert reported_status["tcp_client_address_positions"] == [2]
             assert http(backup, "GET", f"{operator}/config")[1]["desired_revision"] == 0
@@ -265,20 +267,26 @@ async def scenario(root, binary):
             # and must repeat the same job even when the old socket is still open.
             async with connect_device(backup, modern) as (new_ws, new_sid):
                 assert new_sid != old_sid
+                pending = http(primary, "GET", operator)[1]
+                assert (pending["link"], pending["uplink"]) == ("connecting", "none")
+                assert "management_session_id" not in pending
+                reserve = initial | {"status": status | {"uplink": "lte"}}
                 try:
                     await old_ws.send(json.dumps(packet("job.result", applied | {"state": "failed"}, old_sid, config_id)))
                 except ConnectionClosed:
                     pass
-                await heartbeat(new_ws, new_sid, initial)
+                await heartbeat(new_ws, new_sid, reserve)
                 replay = await receive(new_ws)
                 assert replay["session_id"] == new_sid and replay["body"] == original["body"]
                 assert journal.apply(replay, applied) == applied
                 await new_ws.send(json.dumps(packet("job.result", applied, new_sid, config_id)))
                 await asyncio.wait_for(old_ws.wait_closed(), 4)
-                await heartbeat(new_ws, new_sid, initial)
+                await heartbeat(new_ws, new_sid, reserve)
                 assert job(primary, config_id)["state"] == "awaiting_confirmation"
                 reported_status = http(primary, "GET", operator)[1]
                 assert reported_status["link"] == "online"
+                assert reported_status["uplink"] == "lte"
+                assert reported_status["management_session_id"] == new_sid
                 assert reported_status["tcp_client_address_positions"] == [2]
                 assert journal.executions[config_id] == 1
                 # The previous process can restart while the backup's session remains live.
@@ -289,7 +297,7 @@ async def scenario(root, binary):
                 code, queued = http(primary, "POST", f"{operator}/updates",
                                     {"release_id": "fixture", "expires_at": expiry}, {"Idempotency-Key": ota_id})
                 assert code == 202 and queued["job_id"] == ota_id
-                await heartbeat(new_ws, new_sid, initial)
+                await heartbeat(new_ws, new_sid, reserve)
                 update = await receive(new_ws)
                 assert update["id"] == ota_id and update["type"] == "ota.start"
                 assert image_fetch(backup, update) == (200, image.read_bytes())
@@ -324,6 +332,9 @@ async def scenario(root, binary):
 
         async with connect_device(primary, modern) as (ws, sid):
             await heartbeat(ws, sid, initial)
+            restored = http(primary, "GET", operator)[1]
+            assert restored["uplink"] == "ethernet"
+            assert restored["management_session_id"] == sid and sid not in (old_sid, new_sid)
             replay = await receive(ws)
             assert replay["id"] == ota_id and replay["session_id"] == sid
             assert replay["body"]["download_token"] != update["body"]["download_token"]

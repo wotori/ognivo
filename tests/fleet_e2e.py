@@ -271,7 +271,8 @@ async def exercise(tmp):
             await ws.send(json.dumps(env("heartbeat",{"status":reported,"config":{"active_revision":0,"active_config":config}})|{"session_id":sid}))
             assert json.loads(await ws.recv())["type"]=="status"
             assert http("GET", "/" + device)[1]["tcp_identification_failures"] == tcp_failures
-            assert http("GET", "/" + device)[1]["uplink"] == "lte"
+            status = http("GET", "/" + device)[1]
+            assert status["uplink"] == "lte" and status["management_session_id"] == sid
             command=json.loads(await asyncio.wait_for(ws.recv(),4));assert command["id"]==key and command["body"]["desired_revision"]==1
             assert command["body"]["config"]["connections"] == config["connections"]
             assert command["body"]["config"]["relay"] == config["relay"]
@@ -792,7 +793,9 @@ async def exercise(tmp):
             await asyncio.wait_for(ws.wait_closed(), 3)
             assert fetch_image(new_token) == 403
             for _ in range(20):
-                if http("GET", f"/{device}")[1]["link"] == "offline":
+                status = http("GET", f"/{device}")[1]
+                if status["link"] == "offline":
+                    assert status["uplink"] == "none" and "management_session_id" not in status
                     break
                 await asyncio.sleep(0.05)
             else:

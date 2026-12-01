@@ -389,7 +389,7 @@ paths:
                   items:
                     type: array
                     maxItems: 100
-                    items: { $ref: '#/components/schemas/DeviceStatus' }
+                    items: { $ref: '#/components/schemas/FleetDeviceStatus' }
                   next_cursor: { type: [string, 'null'] }
         default: { $ref: '#/components/responses/Error' }
   /api/v1/devices/{deviceId}:
@@ -401,7 +401,11 @@ paths:
       operationId: getDeviceStatus
       security: *fleetAccess
       responses:
-        '200': { $ref: '#/components/responses/Status' }
+        '200':
+          description: Последний статус устройства и подтверждённый сеанс управления.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FleetDeviceStatus' }
         default: { $ref: '#/components/responses/Error' }
   /api/v1/devices/{deviceId}/config:
     servers: *fleet
@@ -1343,6 +1347,15 @@ components:
           properties:
             rs232: { $ref: '#/components/schemas/PortStatus' }
             rs485: { $ref: '#/components/schemas/PortStatus' }
+    FleetDeviceStatus:
+      allOf:
+        - $ref: '#/components/schemas/DeviceStatus'
+        - type: object
+          properties:
+            management_session_id:
+              type: string
+              format: uuid
+              description: Идентификатор текущего WSS-сеанса после принятия статуса устройства через этот сеанс. Отсутствует при ожидании отчёта, отключении и пробе нового сертификата.
     TcpIdentificationFailure:
       type: object
       additionalProperties: false

@@ -67,6 +67,11 @@ pub(super) fn claim(
             fingerprint.as_slice()
         ],
     )?;
+    tx.execute(
+        "UPDATE devices SET status=json_remove(json_set(status,'$.link','connecting','$.uplink','none'),
+         '$.management_session_id') WHERE id=?",
+        [device.to_string()],
+    )?;
     // Recovery on the new session may replay only a durable job with no receipt.
     tx.execute(
         "UPDATE jobs SET state='unknown_outcome' WHERE device=? AND state='applying'",

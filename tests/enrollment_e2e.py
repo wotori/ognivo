@@ -320,7 +320,9 @@ async def exercise(tmp, binary):
             # A pre-promotion fingerprint is restricted even without a mode field.
             await heartbeat(peer, generation)
             assert_no_operations()
-            assert http("GET", device_path, token=reader)[1]["link"] == "maintenance"
+            maintenance = http("GET", device_path, token=reader)[1]
+            assert (maintenance["link"], maintenance["uplink"]) == ("maintenance", "none")
+            assert "management_session_id" not in maintenance
             status, confirmed = renewal("POST", confirm, tls=next_client)
             assert status == 200 and confirmed["state"] == "confirmed"
             assert renewal("POST", confirm, tls=next_client) == (200, confirmed)

@@ -263,8 +263,13 @@ impl Fleet {
     }
     fn status(&self, id: Uuid) -> Result<Value, Denied> {
         let raw: String = self.db.lock().unwrap().query_row(
-            "SELECT CASE WHEN EXISTS (SELECT 1 FROM device_sessions WHERE device=devices.id AND expires>?)
-                THEN status ELSE json_set(status,'$.link','offline') END FROM devices WHERE id=?",
+            "SELECT CASE
+                WHEN session.generation IS NULL THEN json_remove(
+                    json_set(status,'$.link','offline','$.uplink','none'),'$.management_session_id')
+                WHEN json_extract(status,'$.management_session_id')<>session.generation THEN json_remove(
+                    json_set(status,'$.link','connecting','$.uplink','none'),'$.management_session_id')
+                ELSE status END FROM devices LEFT JOIN device_sessions AS session
+                ON session.device=devices.id AND session.expires>? WHERE devices.id=?",
             params![now(), id.to_string()],
             |r| r.get(0),
         )?;
@@ -341,8 +346,15 @@ impl Fleet {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ownership::require(&tx, id, generation)?;
         tx.execute(
-            "UPDATE devices SET status=?1,report=coalesce(?2,report),desired=coalesce(desired,?3) WHERE id=?4",
-            params![serde_json::to_string(&status)?, snapshot_json, report.as_ref().map(|s|s.active_config.to_string()), id.to_string()],
+            "UPDATE devices SET status=json_set(?1,'$.management_session_id',?2),
+                report=coalesce(?3,report),desired=coalesce(desired,?4) WHERE id=?5",
+            params![
+                serde_json::to_string(&status)?,
+                generation.to_string(),
+                snapshot_json,
+                report.as_ref().map(|s| s.active_config.to_string()),
+                id.to_string()
+            ],
         )?;
         if let Some(report) = report.as_ref() {
             reconcile_config_trial(&tx, id, report)?;
@@ -778,14 +790,13 @@ async fn list(State(f): State<Shared>, h: HeaderMap, Query(p): Query<Page>) -> R
         .iter()
         .map(|id| f.status(*id))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(
-        Json(json!({"items":items,"next_cursor":if more{ids.last().copied()}else{None}}))
-            .into_response(),
-    )
+    Ok(private_json(
+        json!({"items":items,"next_cursor":if more{ids.last().copied()}else{None}}),
+    ))
 }
 async fn device(State(f): State<Shared>, Path(id): Path<Uuid>, h: HeaderMap) -> Reply {
     f.authorize(&h, id, "gateway.read")?;
-    Ok(Json(f.status(id)?).into_response())
+    Ok(private_json(f.status(id)?))
 }
 async fn config(State(f): State<Shared>, Path(id): Path<Uuid>, h: HeaderMap) -> Reply {
     f.authorize(&h, id, "gateway.read")?;
