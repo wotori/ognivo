@@ -387,6 +387,7 @@ extern "C" fn settings_init() -> bool {
     if !unsafe { settings_storage_init() } {
         return false;
     }
+    crate::diagnostics::initialize();
     let Some(mut guard) = Access::take(1000) else {
         return false;
     };
@@ -405,6 +406,7 @@ extern "C" fn settings_init() -> bool {
 
 #[no_mangle]
 extern "C" fn settings_watch_tick() {
+    crate::diagnostics::tick();
     let Some(mut guard) = Access::take(50) else {
         return;
     };

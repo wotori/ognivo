@@ -1,75 +1,235 @@
 use alloc::vec::Vec;
-use core::{cell::UnsafeCell, ffi::c_int};
-use gateway_core::diagnostics::Journal;
+use core::{
+    cell::UnsafeCell,
+    ffi::c_int,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use gateway_core::diagnostics::{
+    future_checkpoint, Checkpoint, Event, Journal, CHECKPOINT_BYTES, HISTORY_DEPTH,
+};
 use gateway_protocol::wss::report::{Diagnostic, Level, DIAGNOSTIC_CODES};
 
-#[derive(Clone, Copy)]
-struct Event {
-    code: &'static str,
-    success: bool,
-    ms: i64,
+const FIRST_FLUSH_US: i64 = 5_000_000;
+const WRITE_INTERVAL_US: i64 = 30_000_000;
+
+struct State {
+    current: Journal<Event, HISTORY_DEPTH>,
+    durable: Journal<Event, HISTORY_DEPTH>,
+    archived: Journal<Event, HISTORY_DEPTH>,
+    read_done: bool,
+    read_only: bool,
+    sequence: u32,
+    pending: u32,
+    saved: u32,
+    next_attempt: i64,
 }
 
-const DEPTH: usize = 32;
-struct Events(UnsafeCell<Journal<Event, DEPTH>>);
-static EVENTS: Events = Events(UnsafeCell::new(Journal::new()));
-// Только функции ниже обращаются к журналу под spinlock ESP-IDF.
+impl State {
+    const fn new() -> Self {
+        Self {
+            current: Journal::new(),
+            durable: Journal::new(),
+            archived: Journal::new(),
+            read_done: false,
+            read_only: false,
+            sequence: 0,
+            pending: 0,
+            saved: 0,
+            next_attempt: FIRST_FLUSH_US,
+        }
+    }
+
+    fn record(&mut self, event: Event) {
+        self.current.push(event);
+        if event.persistent() {
+            self.durable.push(event);
+            self.pending = self.pending.wrapping_add(1);
+        }
+    }
+
+    fn recover(&mut self, history: Option<Checkpoint>, read_only: bool) {
+        if let Some(history) = history {
+            self.sequence = history.sequence;
+            self.archived = history.events;
+        }
+        self.read_only = read_only;
+        self.read_done = true;
+    }
+
+    fn checkpoint(&self) -> Option<(Checkpoint, u32)> {
+        if !self.read_done || self.read_only || self.pending == self.saved {
+            return None;
+        }
+        let mut events = self.archived;
+        for event in self.durable.events() {
+            events.push(event);
+        }
+        Some((
+            Checkpoint {
+                sequence: self.sequence.wrapping_add(1),
+                events,
+            },
+            self.pending,
+        ))
+    }
+
+    fn committed(&mut self, sequence: u32, saved: u32) {
+        self.sequence = sequence;
+        self.saved = saved;
+    }
+}
+
+struct Events(UnsafeCell<State>);
+static EVENTS: Events = Events(UnsafeCell::new(State::new()));
+// Every access is protected by the ESP-IDF diagnostic spinlock.
 unsafe impl Sync for Events {}
+
+static STORAGE_ENABLED: AtomicBool = AtomicBool::new(false);
+static WRITING: AtomicBool = AtomicBool::new(false);
 
 extern "C" {
     fn diagnostics_lock();
     fn diagnostics_unlock();
+    fn diagnostics_read(slot: u8, buffer: *mut u8, capacity: usize) -> c_int;
+    fn diagnostics_write(slot: u8, bytes: *const u8, len: usize) -> bool;
     fn esp_timer_get_time() -> i64;
+}
+
+fn access<T>(operation: impl FnOnce(&mut State) -> T) -> T {
+    unsafe {
+        diagnostics_lock();
+        let result = operation(&mut *EVENTS.0.get());
+        diagnostics_unlock();
+        result
+    }
+}
+
+struct Writer;
+impl Writer {
+    fn acquire() -> Option<Self> {
+        WRITING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        WRITING.store(false, Ordering::Release);
+    }
+}
+
+fn read_slot(slot: u8) -> Result<(Option<Checkpoint>, bool), ()> {
+    let mut bytes = [0; CHECKPOINT_BYTES];
+    let size = unsafe { diagnostics_read(slot, bytes.as_mut_ptr(), bytes.len()) };
+    match size {
+        -3 => Ok((None, true)),
+        -2 | 0 => Ok((None, false)),
+        n if n > 0 => {
+            let bytes = bytes.get(..n as usize).ok_or(())?;
+            Ok((Checkpoint::decode(bytes, slot), future_checkpoint(bytes)))
+        }
+        _ => Err(()),
+    }
+}
+
+fn recover() -> Result<(), ()> {
+    let (first, first_future) = read_slot(0)?;
+    let (second, second_future) = read_slot(1)?;
+    let recovered = Checkpoint::newest(first, second);
+    access(|state| state.recover(recovered, first_future || second_future));
+    Ok(())
+}
+
+pub fn initialize() {
+    STORAGE_ENABLED.store(true, Ordering::Release);
+    if let Some(_writer) = Writer::acquire() {
+        let _ = recover();
+    }
+}
+
+pub fn tick() {
+    persist(false);
+}
+
+pub fn flush_before_reboot() {
+    persist(true);
+}
+
+fn persist(force: bool) {
+    if !STORAGE_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(_writer) = Writer::acquire() else {
+        return;
+    };
+    let now = unsafe { esp_timer_get_time() };
+    let attempt = access(|state| {
+        if state.read_only
+            || (!force && now < state.next_attempt)
+            || (state.read_done && state.pending == state.saved)
+        {
+            return None;
+        }
+        state.next_attempt = now.saturating_add(WRITE_INTERVAL_US);
+        Some(state.read_done)
+    });
+    let Some(ready) = attempt else {
+        return;
+    };
+    if !ready && recover().is_err() {
+        return;
+    }
+    let Some((checkpoint, saved)) = access(|state| state.checkpoint()) else {
+        return;
+    };
+    let bytes = checkpoint.encode();
+    if unsafe { diagnostics_write((checkpoint.sequence & 1) as u8, bytes.as_ptr(), bytes.len()) } {
+        access(|state| state.committed(checkpoint.sequence, saved));
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn diag_event(code: c_int, success: bool) {
-    let Some(code) = DIAGNOSTIC_CODES.get(code as usize) else {
+    if !(0..DIAGNOSTIC_CODES.len() as c_int).contains(&code) {
         return;
-    };
-    unsafe {
-        diagnostics_lock();
-        (*EVENTS.0.get()).push(Event {
-            code,
-            success,
-            ms: esp_timer_get_time() / 1000,
-        });
-        diagnostics_unlock();
     }
+    let event = Event {
+        code: code as u8,
+        success,
+        monotonic_ms: (unsafe { esp_timer_get_time() } / 1_000) as u64,
+    };
+    access(|state| state.record(event));
 }
 
 pub fn events() -> Vec<Diagnostic> {
-    latest_events(DEPTH)
+    latest_events(HISTORY_DEPTH)
 }
 
 pub fn latest_events(limit: usize) -> Vec<Diagnostic> {
-    let mut snapshot = [None; DEPTH];
-    unsafe {
-        diagnostics_lock();
-        for (slot, event) in snapshot.iter_mut().zip((*EVENTS.0.get()).events()) {
-            *slot = Some(event);
-        }
-        diagnostics_unlock();
-    }
-    let skip = snapshot.iter().flatten().count().saturating_sub(limit);
-    snapshot
-        .into_iter()
-        .flatten()
-        .skip(skip)
-        .map(|event| Diagnostic {
-            code: event.code.into(),
+    let (archived, current) = access(|state| (state.archived, state.current));
+    let all = archived
+        .events()
+        .map(|e| (e, true))
+        .chain(current.events().map(|e| (e, false)));
+    let skip = (archived.events().count() + current.events().count()).saturating_sub(limit);
+    all.skip(skip)
+        .map(|(event, previous_boot)| Diagnostic {
+            code: DIAGNOSTIC_CODES[usize::from(event.code)].into(),
             level: if event.success {
                 Level::Info
             } else {
                 Level::Warning
             },
-            monotonic_ms: event.ms as u64,
+            monotonic_ms: event.monotonic_ms,
+            previous_boot,
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Event, State};
     use core::sync::atomic::{AtomicBool, Ordering};
 
     static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -84,5 +244,59 @@ mod tests {
     #[no_mangle]
     extern "C" fn diagnostics_unlock() {
         LOCKED.store(false, Ordering::Release);
+    }
+
+    fn event(code: u8, time: u64) -> Event {
+        Event {
+            code,
+            success: true,
+            monotonic_ms: time,
+        }
+    }
+
+    #[test]
+    fn checkpoint_retries_and_preserves_events_received_during_a_write() {
+        let (boot, link, sensor, rollback) = (event(0, 1), event(2, 5), event(6, 6), event(9, 7));
+        let mut initial = State::new();
+        initial.record(boot);
+        assert!(initial.checkpoint().is_none());
+        initial.recover(None, false);
+        initial.record(sensor);
+        let (first, token) = initial.checkpoint().unwrap();
+        assert!(first.events.events().eq([boot]));
+        initial.record(link);
+        // A failed write leaves the same slot due, with any subsequent events.
+        let (retry, retry_token) = initial.checkpoint().unwrap();
+        assert_eq!(retry.sequence, first.sequence);
+        assert!(retry.events.events().eq([boot, link]));
+        // A concurrent event must still be pending after an older snapshot commits.
+        initial.committed(first.sequence, token);
+        let (next, next_token) = initial.checkpoint().unwrap();
+        assert_eq!(next_token, retry_token);
+        assert!(next.events.events().eq([boot, link]));
+        initial.committed(next.sequence, next_token);
+        assert!(initial.checkpoint().is_none());
+
+        let mut after_reboot = State::new();
+        after_reboot.record(rollback);
+        after_reboot.recover(Some(next), false);
+        assert!(after_reboot.archived.events().eq([boot, link]));
+        assert!(after_reboot.current.events().eq([rollback]));
+        assert!(after_reboot
+            .checkpoint()
+            .unwrap()
+            .0
+            .events
+            .events()
+            .eq([boot, link, rollback]));
+    }
+
+    #[test]
+    fn a_future_checkpoint_remains_read_only() {
+        let mut state = State::new();
+        state.recover(None, true);
+        state.record(event(0, 1));
+        assert!(state.current.events().eq([event(0, 1)]));
+        assert!(state.checkpoint().is_none());
     }
 }

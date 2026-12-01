@@ -1328,6 +1328,8 @@ export interface components {
             /** Format: date-time */
             utc?: string | null;
             monotonic_ms: number;
+            /** @description Событие восстановлено из NVS. Монотонное время относится к прошлой загрузке. */
+            previous_boot?: boolean;
         };
     };
     responses: {

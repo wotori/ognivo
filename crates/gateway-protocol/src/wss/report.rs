@@ -166,9 +166,14 @@ pub struct Diagnostic {
     pub code: String,
     pub level: Level,
     pub monotonic_ms: u64,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub previous_boot: bool,
 }
 
-pub const DIAGNOSTIC_CODES: [&str; 8] = [
+pub const DIAG_OTA_HEALTH_REJECTED: u8 = 8;
+pub const DIAG_OTA_ROLLBACK: u8 = 9;
+
+pub const DIAGNOSTIC_CODES: [&str; 10] = [
     "boot",
     "ethernet.address",
     "relay.connected",
@@ -177,6 +182,8 @@ pub const DIAGNOSTIC_CODES: [&str; 8] = [
     "service.ap",
     "sensor.reply",
     "ota",
+    "ota.health_rejected",
+    "ota.rollback",
 ];
 pub const SUPPORT_JOB_EVENTS: usize = 20;
 

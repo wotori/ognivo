@@ -79,6 +79,32 @@ int settings_store(const uint8_t *buf, size_t len)
     return ok ? 0 : -1;
 }
 
+// Per-key atomic NVS blobs. Keep the previous slot while writing its replacement.
+int diagnostics_read(uint8_t slot, uint8_t *buf, size_t capacity)
+{
+    nvs_handle_t h;
+    esp_err_t result = nvs_open_from_partition("runtime", "diagnostics", NVS_READONLY, &h);
+    if (result == ESP_ERR_NVS_NOT_FOUND) return 0;
+    if (result != ESP_OK) return -1;
+    size_t size = capacity;
+    result = nvs_get_blob(h, slot ? "log_b" : "log_a", buf, &size);
+    nvs_close(h);
+    if (result == ESP_ERR_NVS_NOT_FOUND) return 0;
+    if (result == ESP_ERR_NVS_TYPE_MISMATCH) return -2;
+    if (result == ESP_ERR_NVS_INVALID_LENGTH) return -3;
+    return result == ESP_OK ? (int)size : -1;
+}
+
+bool diagnostics_write(uint8_t slot, const uint8_t *buf, size_t size)
+{
+    nvs_handle_t h;
+    if (nvs_open_from_partition("runtime", "diagnostics", NVS_READWRITE, &h) != ESP_OK) return false;
+    const bool stored = nvs_set_blob(h, slot ? "log_b" : "log_a", buf, size) == ESP_OK
+        && nvs_commit(h) == ESP_OK;
+    nvs_close(h);
+    return stored;
+}
+
 board_settings_t settings_current(void)
 {
     board_settings_t result;

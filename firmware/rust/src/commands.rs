@@ -67,9 +67,8 @@ pub fn run(frame: &Frame<'_>, job: RemoteJob<'_>, relay_host: &CStr) -> JobRepor
                 rejected(id, JobState::UnknownOutcome, "result_storage")
             }
         }
-        Ok(Decision::Replay(result)) => serde_json::from_slice(&result)
-            .ok()
-            .filter(|report: &JobReport| report.job_id == id)
+        Ok(Decision::Replay(result)) => replay_result(&result)
+            .filter(|report| report.job_id == id)
             .unwrap_or_else(|| rejected(id, JobState::UnknownOutcome, "result_storage")),
         Ok(Decision::Interrupted) => rejected(id, JobState::UnknownOutcome, "interrupted_command"),
         Ok(Decision::Conflict) => rejected(id, JobState::Failed, "conflict"),
@@ -106,8 +105,45 @@ fn journal_request(
     Request::new(frame.id, fingerprint, expires)
 }
 
+fn journal_result(result: &JobReport) -> Result<alloc::vec::Vec<u8>, serde_json::Error> {
+    let restored = result.events.as_ref().map_or(0, |events| {
+        events
+            .iter()
+            .take_while(|event| event.previous_boot)
+            .count()
+    });
+    if restored == 0 {
+        return serde_json::to_vec(result);
+    }
+    // The snapshots are oldest first. Record the historical prefix once in NVS.
+    let mut stored = serde_json::to_value(result)?;
+    if let Some(events) = stored["events"].as_array_mut() {
+        for event in events.iter_mut().take(restored) {
+            if let Some(event) = event.as_object_mut() {
+                event.remove("previous_boot");
+            }
+        }
+    }
+    stored["previous_boot_events"] = restored.into();
+    serde_json::to_vec(&stored)
+}
+
+fn replay_result(data: &[u8]) -> Option<JobReport> {
+    let mut stored: Value = serde_json::from_slice(data).ok()?;
+    if let Some(count) = stored.get("previous_boot_events") {
+        let count = usize::try_from(count.as_u64()?).ok()?;
+        let events = stored.get_mut("events")?.as_array_mut()?.get_mut(..count)?;
+        for event in events {
+            event
+                .as_object_mut()?
+                .insert("previous_boot".into(), Value::Bool(true));
+        }
+    }
+    serde_json::from_value(stored).ok()
+}
+
 fn persist_result(reservation: Reservation, store: &mut CommandStore, result: &JobReport) -> bool {
-    serde_json::to_vec(result).is_ok_and(|data| reservation.finish(store, &data).is_ok())
+    journal_result(result).is_ok_and(|data| reservation.finish(store, &data).is_ok())
 }
 
 fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr, expires: i64) -> JobReport {
@@ -232,9 +268,20 @@ mod tests {
                     code: (*longest).into(),
                     level: Level::Warning,
                     monotonic_ms: u64::MAX,
+                    previous_boot: true,
                 })
                 .collect(),
         );
-        assert!(serde_json::to_vec(&report).unwrap().len() <= command_journal::MAX_RESULT);
+        let stored = journal_result(&report).unwrap();
+        assert!(
+            stored.len() <= command_journal::MAX_RESULT,
+            "{}",
+            stored.len()
+        );
+        let restored = replay_result(&stored).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(&report).unwrap()
+        );
     }
 }

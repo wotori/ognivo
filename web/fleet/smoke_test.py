@@ -461,6 +461,7 @@ def main():
             page.get_by_role("button", name="Диагностика · Завершено").wait_for()
             page.get_by_role("button", name="Состояние", exact=True).click()
             page.get_by_role("button", name="Собрать диагностику").click()
+            page.get_by_text("Прошлая загрузка", exact=False).wait_for()
             with page.expect_download() as download:
                 page.get_by_role("button", name="Скачать отчёт").click()
             assert download.value.suggested_filename == "ognivo-diagnostics.json"

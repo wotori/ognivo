@@ -236,6 +236,7 @@ impl Writer {
             self.transition(State::Failed, "boot_selection");
             return Err(422);
         }
+        crate::diagnostics::flush_before_reboot();
         unsafe { ota_schedule_restart() };
         self.job.ok_or(503)
     }
@@ -474,6 +475,11 @@ pub fn boot_health(local_management_ready: bool) {
     let state = record.map_or(State::Empty, |record| record.state);
     let action = ota::on_boot(state, pending, metadata_matches, ready);
     if action == BootAction::RejectTrial {
+        diag_event(
+            gateway_protocol::wss::report::DIAG_OTA_HEALTH_REJECTED.into(),
+            false,
+        );
+        crate::diagnostics::flush_before_reboot();
         unsafe {
             esp_ota_mark_app_invalid_rollback_and_reboot();
             esp_restart();
@@ -498,6 +504,10 @@ pub fn boot_health(local_management_ready: bool) {
         }
         BootAction::RecordRollback => {
             writer.transition(State::RolledBack, "previous_slot");
+            diag_event(
+                gateway_protocol::wss::report::DIAG_OTA_ROLLBACK.into(),
+                false,
+            );
         }
         BootAction::RetryUpload => {
             writer.transition(State::Waiting, "interrupted_upload");

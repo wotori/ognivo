@@ -379,7 +379,7 @@ function JobDetails({ job }: { job: FleetJob }) {
         <dt>Работа</dt><dd>{job.job_id}</dd>
         {job.updated_at && <><dt>Обновлена</dt><dd>{timeLabel(job.updated_at)}</dd></>}
       </dl>
-      {job.events?.length ? <ul>{job.events.map((item, index) => <li key={index}>{item.level} · {item.code}</li>)}</ul> : null}
+      {job.events?.length ? <ul>{job.events.map((item, index) => <li key={index}>{item.previous_boot ? "Прошлая загрузка · " : ""}{item.level} · {item.code}</li>)}</ul> : null}
       {diagnostics && <button type="button" onClick={() => downloadSupportReport({ diagnostics, events: job.events ?? [] })}>Скачать отчёт</button>}
     </div>
   );

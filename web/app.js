@@ -182,7 +182,7 @@ el("configure").addEventListener("input",event=>{
   el("staticip").hidden=el("netmode").value!=="static";
   try{updateJson();}catch(e){notice(e.message);}
 });
-handler(el("events"),"click",async()=>{const events=await api("diagnostics");el("eventlog").textContent=events.map(e=>Math.floor(e.monotonic_ms/1000)+" с · "+e.level+" · "+e.code).join("\n")||"Журнал пуст";});
+handler(el("events"),"click",async()=>{const events=await api("diagnostics");el("eventlog").textContent=events.map(e=>(e.previous_boot?"Прошлая загрузка · ":"")+Math.floor(e.monotonic_ms/1000)+" с · "+e.level+" · "+e.code).join("\n")||"Журнал пуст";});
 handler(el("supportReport"), "click", async () => {
   const report = await api("diagnostics/report");
   const blob = new Blob([JSON.stringify(report, null, 2)], {type: "application/json"});

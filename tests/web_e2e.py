@@ -95,7 +95,7 @@ def mocked(route):
         assert req.method=="POST" and state["role"]=="admin"
         assert req.headers["x-csrf-token"]=="token" and req.headers["idempotency-key"]
         state["ota"]={**state["ota"],"state":"rebooting"};reply(state["ota"],202)
-    elif path=="diagnostics":reply([])
+    elif path=="diagnostics":reply(SUPPORT["events"])
     elif path=="diagnostics/report":
         assert state["valid"] and req.method=="GET"
         reply(SUPPORT)
@@ -115,6 +115,8 @@ def main():
             assert page.locator("#ports tr").count()==2
             page.get_by_role("button", name="Включить TCP 1 на 2 минуты").click()
             page.get_by_text("Временное включение TCP 1 запрошено.").wait_for()
+            page.get_by_role("button",name="Показать журнал").click()
+            page.get_by_text("Прошлая загрузка", exact=False).wait_for()
             with page.expect_download() as download:
                 page.get_by_role("button",name="Скачать отчёт").click()
             assert download.value.suggested_filename=="ognivo-diagnostics.json"

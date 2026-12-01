@@ -1739,3 +1739,6 @@ components:
         port_id: { enum: [rs232, rs485] }
         utc: { type: [string, 'null'], format: date-time }
         monotonic_ms: { type: integer, minimum: 0 }
+        previous_boot:
+          type: boolean
+          description: Событие восстановлено из NVS. Монотонное время относится к прошлой загрузке.

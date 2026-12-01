@@ -387,7 +387,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
             <button type="button" disabled={busy} onClick={() => action(async () => downloadSupportReport(await api.supportReport()))}>Скачать отчёт</button>
             {events && (events.length > 0
               ? <ul className="events">{events.map((event, index) => (
-                  <li key={index}>{Math.floor(event.monotonic_ms / 1000)} с · {event.level} · {event.code}</li>
+                  <li key={index}>{event.previous_boot ? "Прошлая загрузка · " : ""}{Math.floor(event.monotonic_ms / 1000)} с · {event.level} · {event.code}</li>
                 ))}</ul>
               : <p>Журнал пуст.</p>)}
           </section>
