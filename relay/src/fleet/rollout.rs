@@ -304,6 +304,40 @@ fn matches_event(
     }
 }
 
+pub(super) fn may_dispatch(
+    f: &Fleet,
+    tx: &Transaction<'_>,
+    org: &str,
+    device: Uuid,
+    job: &str,
+) -> Result<bool, Denied> {
+    let membership: Option<(String, String, u8)> = tx
+        .query_row(
+            "SELECT organization,rollout,wave FROM rollout_members WHERE device=? AND job=?",
+            params![device.to_string(), job],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((owner, campaign, wave)) = membership else {
+        return Ok(true);
+    };
+    if owner != org {
+        return Ok(false);
+    }
+    let campaign = Uuid::parse_str(&campaign).map_err(|_| Denied(503, "storage"))?;
+    let record = rollout(tx, org, campaign)?;
+    if record.cancelled || record.active_wave != wave {
+        return Ok(false);
+    }
+    // Use the same state as the campaign view, inside the immediate dispatch
+    // transaction. A failure committed by another relay already holds this job.
+    match inspect(f, tx, org, campaign, &record) {
+        Ok(view) => Ok(view.state == RolloutState::Running),
+        Err(Denied(404, _)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 struct Operation<'a> {
     id: Uuid,
     kind: &'static str,

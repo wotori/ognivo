@@ -473,21 +473,39 @@ impl Fleet {
             "UPDATE jobs SET state='expired' WHERE device=? AND state='queued' AND expires<=?",
             params![id.to_string(), now()],
         )?;
-        let row: Option<(String, String, String, bool)> = tx
-            .query_row(
+        let row = {
+            let mut select = tx.prepare(
                 "SELECT id,wire,request,durable_dispatch FROM jobs
              WHERE device=? AND state='queued' AND (durable_dispatch=0 OR ?)
              AND (? OR coalesce(json_extract(request,'$.download_session_bound'),0)=0)
              AND (? OR wire<>'connection.wake')
              AND coalesce(unixepoch(json_extract(request,'$.not_before')),0)<=unixepoch()
-             AND NOT EXISTS (SELECT 1 FROM rollout_members m
-                JOIN rollouts r ON r.organization=m.organization AND r.id=m.rollout
-                WHERE m.device=jobs.device AND m.job=jobs.id AND (r.cancelled=1 OR m.organization<>?))
-             ORDER BY rowid LIMIT 1",
-                params![id.to_string(), durable, ota_rebind, connection_wake, organization],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
+             ORDER BY rowid",
+            )?;
+            let candidates = select.query_map(
+                params![id.to_string(), durable, ota_rebind, connection_wake],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
+            )?;
+            let mut ready = None;
+            for candidate in candidates {
+                let (key, wire, raw, previously_dispatched) = candidate?;
+                if wire != "ota.start"
+                    || rollout::may_dispatch(self, &tx, organization, id, &key)
+                        .map_err(|_| "could not check firmware rollout state")?
+                {
+                    ready = Some((key, wire, raw, previously_dispatched));
+                    break;
+                }
+            }
+            ready
+        };
         let Some((key, wire, raw, previously_dispatched)) = row else {
             tx.commit()?;
             return Ok(None);

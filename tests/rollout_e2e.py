@@ -126,7 +126,7 @@ async def exercise(tmp, binary):
         "releases": {release_id: {"image": str(image), "manifest": str(manifest)}},
     }))
     context = ssl.create_default_context(cafile=str(tmp / "ca.pem"))
-    operator = jwt(issuer, "bench", "gateway.read gateway.update")
+    operator = jwt(issuer, "bench", "gateway.read gateway.update gateway.diagnose")
     reader = jwt(issuer, "bench", "gateway.read")
     other = jwt(issuer, "other", "gateway.read gateway.update")
 
@@ -143,10 +143,10 @@ async def exercise(tmp, binary):
         with response:
             return response.status, json.loads(response.read())
 
-    async def start():
+    async def start(config=options):
         server = subprocess.Popen([binary, "127.0.0.1:0", cert, key, tmp / "ca.pem", registry],
                                   stderr=subprocess.PIPE, text=True,
-                                  env=os.environ | {"OGNIVO_FLEET_CONFIG": str(options), "OGNIVO_REQUIRE_CERT_PINS": "1"})
+                                  env=os.environ | {"OGNIVO_FLEET_CONFIG": str(config), "OGNIVO_REQUIRE_CERT_PINS": "1"})
         try:
             fleet = (await asyncio.wait_for(asyncio.to_thread(server.stderr.readline), 4)).split()
             relay = (await asyncio.wait_for(asyncio.to_thread(server.stderr.readline), 4)).split()
@@ -298,6 +298,52 @@ async def exercise(tmp, binary):
             completed_final = await held.receive("ota.start")
             await held.report(completed_final["id"], applied_version=version, active_slot="ota_1")
             assert http("GET", completed_path)[1]["state"] == "completed"
+
+            failed_wave_id = str(uuid.uuid4())
+            failed_wave_path = f"/rollouts/{failed_wave_id}"
+            assert create([[busy.id, held.id, pilot.id], [pending.id]], failed_wave_id)[0] == 202
+            await pilot.open(devices, wss)
+            await pilot.heartbeat()
+            already_sent = await pilot.receive("ota.start")
+            await busy.heartbeat()
+            failing_job = await busy.receive("ota.start")
+            await busy.report(failing_job["id"], state="rolled_back", reason="previous_slot")
+            _, stopped_wave = http("GET", failed_wave_path)
+            assert stopped_wave["state"] == "blocked" and stopped_wave["active_wave"] == 1
+            waiting = next(member for member in stopped_wave["waves"][0]["devices"]
+                           if member["device_id"] == held.id)
+            assert waiting["state"] == "queued" and waiting["job_id"]
+            assert stopped_wave["waves"][1]["devices"][0]["job_id"] is None
+
+            # The standby reads the failure from the shared database.
+            standby_options = tmp / "standby.json"
+            standby_options.write_text(json.dumps(json.loads(options.read_text()) | {"relay_node": "standby"}))
+            standby, _, standby_wss = await start(standby_options)
+            try:
+                await held.ws.close()
+                await held.open(devices, standby_wss)
+                await held.heartbeat()
+                await held.idle()
+                assert http("GET", f'/devices/{held.id}/jobs/{waiting["job_id"]}')[1]["state"] == "queued"
+
+                diagnostic_id = str(uuid.uuid4())
+                diagnostic = {"kind": "diagnostics.collect", "expires_at": expires}
+                assert http("POST", f"/devices/{held.id}/commands", diagnostic, diagnostic_id)[0] == 202
+                await held.heartbeat()
+                diag = await held.receive("diagnostics.collect")
+                assert diag["id"] == diagnostic_id
+            finally:
+                standby.terminate()
+                standby.wait(timeout=4)
+
+            await pilot.report(already_sent["id"], applied_version=version, active_slot="ota_1", applied_sha256=digest)
+            finished_job = http("GET", f'/devices/{pilot.id}/jobs/{already_sent["id"]}')[1]
+            assert finished_job["state"] == "succeeded" and finished_job["applied_sha256"] == digest
+            assert http("POST", failed_wave_path + "/advance", second_wave,
+                        str(uuid.uuid4()))[1]["code"] == "rollout_not_ready"
+            status, cancelled_wave = http("POST", failed_wave_path + "/cancel", operation=str(uuid.uuid4()))
+            assert status == 202 and cancelled_wave["state"] == "cancelled"
+            assert http("GET", f'/devices/{held.id}/jobs/{waiting["job_id"]}')[1]["state"] == "cancelled"
 
             transferred_id = str(uuid.uuid4())
             status, transferred = create([[pending.id], [held.id]], transferred_id)
