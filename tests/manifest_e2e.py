@@ -25,6 +25,10 @@ def run():
     public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
     version=(root/"VERSION").read_text().strip()
     token=sign(image,version,key)
+    next_key=ec.generate_private_key(ec.SECP256R1())
+    next_public=next_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    next_token=sign(image,version,next_key,release_id="next-key-release")
     with tempfile.TemporaryDirectory() as d:
         host=Path(d)
         (host/"src").mkdir()
@@ -46,6 +50,10 @@ def run():
         (host/"src/lib.rs").write_text(
             f'#[path = {json.dumps(str(root/"firmware/rust/src/crypto.rs"))}]\nmod crypto;\n'
             f'#[path = {json.dumps(str(root/"firmware/rust/src/manifest.rs"))}]\nmod manifest;\n'
+            'use core::ffi::c_char;\n'
+            'extern "C" { fn p256_public_key_distinct(a: *const c_char, b: *const c_char) -> bool; }\n'
+            '#[no_mangle] pub unsafe extern "C" fn compare_keys(a: *const c_char, b: *const c_char) -> bool {\n'
+            '    p256_public_key_distinct(a, b)\n}\n'
         )
         flags=["-C",f"link-arg={object_file}","-l","dylib=mbedcrypto"]
         for search in libraries:
@@ -53,16 +61,30 @@ def run():
         subprocess.run(["cargo","build","--release","--manifest-path",str(host/"Cargo.toml"),"--target-dir",str(host/"target")],
                        env=os.environ|{"CARGO_ENCODED_RUSTFLAGS":"\x1f".join(flags)},check=True)
         ext="dylib" if sys.platform=="darwin" else "so"
-        verify=C.CDLL(str(host/"target/release"/f"libognivo_manifest_test.{ext}")).manifest_verify
-        verify.argtypes=[C.c_char_p,C.c_char_p,C.c_char_p,C.POINTER(Manifest)];verify.restype=C.c_bool
-        def check(token,expected,release=None):
+        library=C.CDLL(str(host/"target/release"/f"libognivo_manifest_test.{ext}"))
+        verify=library.manifest_verify
+        verify.argtypes=[C.c_char_p,C.c_char_p,C.c_char_p,C.c_char_p,C.POINTER(Manifest)];verify.restype=C.c_bool
+        distinct=library.compare_keys
+        distinct.argtypes=[C.c_char_p,C.c_char_p];distinct.restype=C.c_bool
+        def check(token,expected,release=None,*,primary=public,next_pem=None):
             m=Manifest()
-            assert verify(token,public,release,C.byref(m))==expected
+            assert verify(token,primary,next_pem,release,C.byref(m))==expected
             if expected:
                 assert m.size==len(image) and bytes(m.sha)==hashlib.sha256(image).digest() and m.version.decode()==version
         check(token,True)
         check(token,True,f"ognivo-puls-g1-{version}".encode())
         check(token,False,b"another-release")
+        assert distinct(public, next_public)
+        assert distinct(public, b"")
+        assert not distinct(public, public.replace(b"\n", b"\r\n"))
+        assert not distinct(b"malformed key", next_public)
+        check(next_token,False)
+        check(next_token,True,next_pem=next_public)
+        check(next_token,True,b"next-key-release",next_pem=next_public)
+        check(token,True,next_pem=next_public)
+        check(next_token,False,b"another-release",next_pem=next_public)
+        check(token,False,primary=next_public)
+        check(next_token,True,primary=next_public)
         h,b,s=token.split(b".")
         def resign(header,body):
             msg=segment(json.dumps(header).encode())+b"."+segment(json.dumps(body).encode())
@@ -75,7 +97,7 @@ def run():
         check(h+b"."+b+b"."+segment(bytes(64)),False)
         check(sign(image,version,ec.generate_private_key(ec.SECP256R1())),False)
         check(b"junk",False)
-    print("Validated device JWS verifier against the built ESP32 image and 12 invalid manifests")
+    print("Validated device JWS verifier, invalid manifests, overlap and retired release key")
 
 if __name__=="__main__":
     run()

@@ -207,8 +207,8 @@ async def exercise(tmp):
         except urllib.error.HTTPError as e:
             r=e
         with r:return r.status,json.loads(r.read())
-    def fetch_image(token):
-        route = url.removesuffix("/api/v1/devices") + f"/device/v1/releases/{release_id}/image"
+    def fetch_image(token, artifact_id=release_id):
+        route = url.removesuffix("/api/v1/devices") + f"/device/v1/releases/{artifact_id}/image"
         req = urllib.request.Request(route, headers={"Authorization": "Bearer " + token})
         try:
             response = urllib.request.urlopen(req, context=context, timeout=4)
@@ -676,6 +676,64 @@ async def exercise(tmp):
                 await reply(reverted, "failed", 3)
                 await observe(2, another, last_trial=result)
                 assert job(reverted) == {"job_id": reverted, "kind": "config", "state": state, "config_revision": 3}
+
+        # During overlap both signed releases remain available, even with the same image digest.
+        next_key = ec.generate_private_key(ec.SECP256R1())
+        next_public = tmp/"next-release-public.pem"
+        next_public.write_bytes(next_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        next_release = "next-key-release"
+        next_manifest = tmp/"next-release.jws"
+        next_manifest.write_bytes(sign(image.read_bytes(), version, next_key, release_id=next_release))
+        fleet_options["releases"][next_release] = {"image": str(image), "manifest": str(next_manifest)}
+        fleet_options["release_next_public_pem"] = str(next_public)
+        p.terminate();p.wait(4)
+        options.write_text(json.dumps(fleet_options))
+        p,url,wsurl=start()
+
+        def catalogue_ids():
+            code, catalogue = http("GET", release_path, token=update_token)
+            assert code == 200
+            return {item["release_id"] for item in catalogue["items"]}
+
+        assert catalogue_ids() == {release_id, next_release}
+        old_job = str(uuid.uuid4())
+        assert http("POST", f"/{device}/updates", update_body, update_token,
+                    {"Idempotency-Key": old_job})[0] == 202
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
+            await ready(ws, durable=True, ota_rebind=True)
+            dispatch = json.loads(await ws.recv())
+            assert dispatch["id"] == old_job and fetch_image(dispatch["body"]["download_token"]) == 200
+
+        # The old manifest cannot be queued by ID or downloaded for an existing job after retirement.
+        fleet_options["release_public_pem"] = fleet_options.pop("release_next_public_pem")
+        p.terminate();p.wait(4)
+        options.write_text(json.dumps(fleet_options))
+        p,url,wsurl=start()
+        assert catalogue_ids() == {next_release}
+        status, problem = http("POST", f"/{device}/updates", update_body, update_token,
+                               {"Idempotency-Key": str(uuid.uuid4())})
+        assert (status, problem["code"]) == (422, "unverified_release")
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
+            sid = await ready(ws, durable=True, ota_rebind=True)
+            dispatch = json.loads(await ws.recv())
+            assert dispatch["id"] == old_job and fetch_image(dispatch["body"]["download_token"]) == 422
+            result = {"job_id": old_job, "state": "failed", "reason": "unverified_release"}
+            await ws.send(json.dumps(env("job.result", result) | {"session_id": sid, "reply_to": old_job}))
+            await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
+            assert json.loads(await ws.recv())["type"] == "status"
+            active = str(uuid.uuid4())
+            assert http("POST", f"/{device}/updates", update_body | {"release_id": next_release}, update_token,
+                        {"Idempotency-Key": active})[0] == 202
+            await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
+            assert json.loads(await ws.recv())["type"] == "status"
+            dispatch = json.loads(await ws.recv())
+            assert dispatch["id"] == active
+            assert fetch_image(dispatch["body"]["download_token"], next_release) == 200
+            await ws.send(json.dumps(env("job.result", {"job_id": active, "state": "failed"})
+                                     | {"session_id": sid, "reply_to": active}))
+            await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
+            assert json.loads(await ws.recv())["type"] == "status"
 
         # Existing deployments without the catalogue key can still request a known release by ID.
         p.terminate();p.wait(4)

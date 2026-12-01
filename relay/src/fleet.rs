@@ -72,16 +72,14 @@ impl ReleaseMetadata {
         jws: &str,
         size: usize,
         digest: &[u8],
-        key: &DecodingKey,
+        keys: &[DecodingKey],
     ) -> Option<Self> {
         let signed = manifest::verify(jws, Some(id), |message, signature| {
-            jsonwebtoken::crypto::verify(
-                &URL_SAFE_NO_PAD.encode(signature),
-                message,
-                key,
-                Algorithm::ES256,
-            )
-            .unwrap_or(false)
+            let signature = URL_SAFE_NO_PAD.encode(signature);
+            keys.iter().any(|key| {
+                jsonwebtoken::crypto::verify(&signature, message, key, Algorithm::ES256)
+                    .unwrap_or(false)
+            })
         })?;
         if signed.size as usize != size || digest != signed.sha {
             return None;
@@ -127,6 +125,7 @@ pub struct Options {
     audience: String,
     issuer_public_pem: String,
     release_public_pem: Option<String>,
+    release_next_public_pem: Option<String>,
     console: Option<crate::console::Options>,
     #[serde(default)]
     enrollment_enabled: bool,
@@ -169,6 +168,7 @@ impl From<rusqlite::Error> for Denied {
 type Reply = Result<Response, Denied>;
 pub struct Fleet {
     artifacts: HashMap<String, Artifact>,
+    require_signed_releases: bool,
     https_port: u16,
     pub(crate) sessions: crate::Sessions,
     pub(crate) ingress: crate::registry::Ingress,
@@ -830,6 +830,9 @@ fn enqueue(
             .artifacts
             .get(body["release_id"].as_str().unwrap_or(""))
             .ok_or(Denied(422, "unknown_release"))?;
+        if f.require_signed_releases && artifact.metadata.is_none() {
+            return Err(Denied(422, "unverified_release"));
+        }
         if let Some(expected) = body.get("expected_sha256") {
             require_release_digest(
                 artifact,
@@ -991,6 +994,9 @@ async fn download(
         .or_else(|| ReleaseMetadata::claims(&art.manifest).map(|release| release.sha256));
     if digest.is_some_and(|sha256| !sha256.eq_ignore_ascii_case(&art.sha256)) {
         return Err(Denied(409, "release_artifact_changed"));
+    }
+    if f.require_signed_releases && art.metadata.is_none() {
+        return Err(Denied(422, "unverified_release"));
     }
     Ok((
         [
@@ -1305,13 +1311,14 @@ pub async fn start(
     validation.validate_nbf = true;
     validation.leeway = 5;
     let listener = std::net::TcpListener::bind(opts.listen)?;
-    let release_key = opts
-        .release_public_pem
-        .map(fs::read)
-        .transpose()?
-        .as_deref()
-        .map(DecodingKey::from_ec_pem)
-        .transpose()?;
+    let release_keys = [opts.release_public_pem, opts.release_next_public_pem]
+        .into_iter()
+        .flatten()
+        .map(|path| -> Result<DecodingKey, Error> {
+            Ok(DecodingKey::from_ec_pem(&fs::read(path)?)?)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let require_signed_releases = !release_keys.is_empty();
     let mut artifacts = HashMap::new();
     for (id, paths) in opts.releases {
         let image = fs::read(paths.image)?;
@@ -1324,10 +1331,9 @@ pub async fn start(
             return Err("invalid release".into());
         }
         let digest = ring::digest::digest(&ring::digest::SHA256, &image);
-        let metadata = release_key.as_ref().and_then(|key| {
-            ReleaseMetadata::verified(&id, jws.trim(), image.len(), digest.as_ref(), key)
-        });
-        if release_key.is_some() && metadata.is_none() {
+        let metadata =
+            ReleaseMetadata::verified(&id, jws.trim(), image.len(), digest.as_ref(), &release_keys);
+        if require_signed_releases && metadata.is_none() {
             eprintln!("release {id} excluded from catalogue: invalid signed manifest or image");
         }
         artifacts.insert(
@@ -1342,6 +1348,7 @@ pub async fn start(
     }
     let f = Arc::new(Fleet {
         artifacts,
+        require_signed_releases,
         https_port: listener.local_addr()?.port(),
         sessions,
         ingress,

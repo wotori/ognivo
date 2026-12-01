@@ -1,4 +1,5 @@
 #include "identity.h"
+#include "manifest.h"
 #include "settings.h"
 #include "driver/uart.h"
 #include "esp_app_desc.h"
@@ -27,9 +28,25 @@ extern void ognivo_ota_download_task(void *);
 
 static SemaphoreHandle_t writers;
 static portMUX_TYPE report_lock = portMUX_INITIALIZER_UNLOCKED;
+static const char *release_pem = "";
+static char next_release_pem[sizeof(unit.release_pub)];
 
 bool ota_initialize_lock(void)
 {
+    // Identity is already loaded and the factory partition is only read here.
+    if (p256_public_key_distinct(unit.release_pub, unit.time_pub)) {
+        release_pem = unit.release_pub;
+        nvs_handle_t h;
+        if (nvs_open_from_partition("factory", "board", NVS_READONLY, &h) == ESP_OK) {
+            size_t length = sizeof(next_release_pem);
+            const esp_err_t result = nvs_get_str(h, "release_next", next_release_pem, &length);
+            nvs_close(h);
+            if (result != ESP_OK || !p256_public_key_distinct(next_release_pem, unit.time_pub)
+                || !p256_public_key_distinct(next_release_pem, release_pem)) {
+                next_release_pem[0] = '\0';
+            }
+        }
+    }
     writers = xSemaphoreCreateMutex();
     return writers != NULL;
 }
@@ -42,7 +59,8 @@ bool ota_lock(unsigned wait_ms)
 void ota_unlock(void) { xSemaphoreGive(writers); }
 void ota_report_lock(void) { portENTER_CRITICAL(&report_lock); }
 void ota_report_unlock(void) { portEXIT_CRITICAL(&report_lock); }
-const char *ota_release_pem(void) { return unit.release_pub; }
+const char *ota_release_pem(void) { return release_pem; }
+const char *ota_next_release_pem(void) { return next_release_pem; }
 
 bool ota_record_read(void *data, size_t size)
 {

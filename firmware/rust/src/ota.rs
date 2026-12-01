@@ -47,6 +47,7 @@ extern "C" {
     fn ota_report_lock();
     fn ota_report_unlock();
     fn ota_release_pem() -> *const c_char;
+    fn ota_next_release_pem() -> *const c_char;
     fn ota_record_read(data: *mut u8, size: usize) -> bool;
     fn ota_record_write(data: *const u8, size: usize) -> bool;
     fn ota_slot(running: bool, out: *mut Slot) -> bool;
@@ -163,7 +164,9 @@ impl Writer {
         let target = slot(false).ok_or(422)?;
         let running = image(ptr::null()).ok_or(422)?;
         let pem = unsafe { CStr::from_ptr(ota_release_pem()) };
-        let verified = manifest::verify(jws, pem, release).ok_or(422)?;
+        let next = unsafe { CStr::from_ptr(ota_next_release_pem()) };
+        let verified =
+            manifest::verify(jws, pem, (!next.is_empty()).then_some(next), release).ok_or(422)?;
         if verified.size > target.size || verified.epoch < running.epoch {
             return Err(422);
         }
