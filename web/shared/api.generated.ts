@@ -251,6 +251,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/diagnostics/report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getLocalSupportReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/console/session": {
         parameters: {
             query?: never;
@@ -731,8 +747,53 @@ export interface components {
             progress_percent?: number;
             /** @description Результат диагностики. Fleet возвращает события при наличии прав чтения и диагностики. */
             events?: components["schemas"]["DiagnosticEvent"][];
+            /** @description Снимок состояния для работ диагностики. Fleet возвращает его при наличии прав чтения и диагностики. */
+            diagnostics?: components["schemas"]["SupportDiagnostics"];
             /** Format: date-time */
             updated_at?: string | null;
+        };
+        SupportReport: {
+            diagnostics: components["schemas"]["SupportDiagnostics"];
+            events: components["schemas"]["DiagnosticEvent"][];
+        };
+        SupportDiagnostics: {
+            /** @constant */
+            schema_version: 1;
+            /** Format: uint64 */
+            uptime_ms: number;
+            ethernet_up: boolean;
+            relay_online: boolean;
+            time_trusted: boolean;
+            task_count: number;
+            free_internal_bytes: number;
+            minimum_internal_bytes: number;
+            free_psram_bytes: number;
+            effective_config_revision: number;
+            /** @enum {unknown} */
+            config_trial?: "applying" | "awaiting_confirmation" | "reverting";
+            /** @enum {unknown} */
+            active_slot: "ota_0" | "ota_1" | "unknown";
+            /** @enum {unknown} */
+            ota_state?: "awaiting_image" | "receiving" | "staged" | "rebooting" | "succeeded" | "failed" | "rolled_back";
+            telemetry_capacity: number;
+            telemetry_queued?: number;
+            dropped_measurements: number;
+            rs232: components["schemas"]["SupportPort"];
+            rs485: components["schemas"]["SupportPort"];
+        };
+        SupportPort: {
+            /** @enum {unknown} */
+            state: "disabled" | "idle" | "leased" | "exchanging" | "fault";
+            /** Format: uint64 */
+            rx_bytes: number;
+            /** Format: uint64 */
+            tx_bytes: number;
+            /** Format: uint64 */
+            timeouts: number;
+            /** Format: uint64 */
+            crc_errors: number;
+            /** Format: uint64 */
+            overruns: number;
         };
         DiagnosticEvent: {
             code: string;
@@ -1126,6 +1187,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DiagnosticEvent"][];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getLocalSupportReport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Снимок состояния и последние события для передачи в поддержку. Идентификаторы устройства, сетевые адреса и содержимое кадров исключены. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SupportReport"];
                 };
             };
             default: components["responses"]["Error"];

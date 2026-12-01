@@ -1,6 +1,8 @@
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "identity.h"
 #include "ports.h"
 #include "settings.h"
@@ -16,9 +18,9 @@ typedef struct {
 typedef struct {
     const char *id, *serial, *boot, *version, *slot;
     port_snapshot_t ports[2];
-    uint32_t revision, dropped, internal_free, internal_minimum, psram_free;
+    uint32_t revision, dropped, internal_free, internal_minimum, psram_free, task_count;
     uint8_t build[8];
-    bool online, time_trusted;
+    bool online, time_trusted, ethernet_up;
 } device_snapshot_t;
 
 void device_snapshot(device_snapshot_t *out)
@@ -34,8 +36,10 @@ void device_snapshot(device_snapshot_t *out)
         .internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         .internal_minimum = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         .psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        .task_count = uxTaskGetNumberOfTasks(),
         .online = __atomic_load_n(&relay_online, __ATOMIC_ACQUIRE),
         .time_trusted = trusted_time(),
+        .ethernet_up = ethernet && esp_netif_is_netif_up(ethernet),
     };
     memcpy(out->build, app->app_elf_sha256, sizeof(out->build));
     for (int i = 0; i < 2; ++i) {

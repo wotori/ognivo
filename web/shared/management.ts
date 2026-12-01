@@ -14,7 +14,18 @@ export type ConfigSnapshot = Schemas["ConfigSnapshot"];
 export type FleetConfigSnapshot = Schemas["FleetConfigSnapshot"];
 export type DeviceStatus = Schemas["DeviceStatus"];
 export type DiagnosticEvent = Schemas["DiagnosticEvent"];
+export type SupportReport = Schemas["SupportReport"];
 export type FirmwareManifest = Schemas["FirmwareManifest"];
 export type Job = Schemas["Job"];
 export type LocalSession = Schemas["Session"];
 export type ConsoleSession = Schemas["ConsoleSession"];
+
+export function downloadSupportReport(report: SupportReport) {
+  const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "ognivo-diagnostics.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

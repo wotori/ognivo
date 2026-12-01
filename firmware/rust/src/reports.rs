@@ -6,7 +6,10 @@ use core::{
 };
 use gateway_protocol::{
     wss::{
-        report::{DeviceStatus, Link, PortState, PortStatus, PortStatuses, TimeQuality},
+        report::{
+            DeviceStatus, Link, PortState, PortStatus, PortStatuses, SupportDiagnostics,
+            SupportPort, SupportSlot, TimeQuality,
+        },
         Hello, Port, CAP_CONFIG_TRIAL_REPORT, CAP_DURABLE_JOBS, VERSION,
     },
     MODEL,
@@ -39,24 +42,42 @@ pub struct DeviceSnapshot {
     internal_free: u32,
     internal_minimum: u32,
     psram_free: u32,
+    task_count: u32,
     build: [u8; 8],
     online: bool,
     time_trusted: bool,
+    ethernet_up: bool,
 }
 
 extern "C" {
     fn device_snapshot(out: *mut DeviceSnapshot);
 }
 
-impl From<PortSnapshot> for PortStatus {
-    fn from(port: PortSnapshot) -> Self {
-        let state = match (port.enabled, port.busy) {
+impl PortSnapshot {
+    fn state(self) -> PortState {
+        match (self.enabled, self.busy) {
             (false, _) => PortState::Disabled,
             (true, false) => PortState::Idle,
             (true, true) => PortState::Leased,
-        };
+        }
+    }
+
+    fn support(self) -> SupportPort {
+        SupportPort {
+            state: self.state(),
+            rx_bytes: self.rx,
+            tx_bytes: self.tx,
+            timeouts: self.timeouts,
+            crc_errors: self.errors,
+            overruns: self.overruns,
+        }
+    }
+}
+
+impl From<PortSnapshot> for PortStatus {
+    fn from(port: PortSnapshot) -> Self {
         Self {
-            state,
+            state: port.state(),
             rx_bytes: port.rx,
             tx_bytes: port.tx,
             timeouts: port.timeouts,
@@ -68,6 +89,35 @@ impl From<PortSnapshot> for PortStatus {
 }
 
 impl DeviceSnapshot {
+    pub fn support(&self) -> SupportDiagnostics {
+        let [rs232, rs485] = self.ports.map(PortSnapshot::support);
+        let (telemetry_capacity, telemetry_queued) = crate::telemetry::queue_usage();
+        SupportDiagnostics {
+            schema_version: 1,
+            uptime_ms: (crate::tcp::now() / 1000) as u64,
+            ethernet_up: self.ethernet_up,
+            relay_online: self.online,
+            time_trusted: self.time_trusted,
+            task_count: self.task_count,
+            free_internal_bytes: self.internal_free,
+            minimum_internal_bytes: self.internal_minimum,
+            free_psram_bytes: self.psram_free,
+            effective_config_revision: self.revision,
+            config_trial: crate::settings::diagnostic_trial_state(),
+            active_slot: match unsafe { CStr::from_ptr(self.slot) }.to_bytes() {
+                b"ota_0" => SupportSlot::Ota0,
+                b"ota_1" => SupportSlot::Ota1,
+                _ => SupportSlot::Unknown,
+            },
+            ota_state: crate::ota::diagnostic_state(),
+            telemetry_capacity,
+            telemetry_queued,
+            dropped_measurements: self.dropped,
+            rs232,
+            rs485,
+        }
+    }
+
     pub fn read() -> Self {
         let mut snapshot = MaybeUninit::uninit();
         // The SDK adapter initializes every field. Its strings are owned by the

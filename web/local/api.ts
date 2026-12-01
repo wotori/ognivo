@@ -1,4 +1,4 @@
-import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, GatewayConfig, Job, LocalSession } from "../shared/management";
+import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, GatewayConfig, Job, LocalSession, SupportReport } from "../shared/management";
 
 export type Session = LocalSession;
 
@@ -94,6 +94,10 @@ export class LocalApi {
 
   diagnostics() {
     return this.read<DiagnosticEvent[]>("diagnostics");
+  }
+
+  supportReport() {
+    return this.read<SupportReport>("diagnostics/report");
   }
 
   async startTrial(config: GatewayConfig, revision: number, key: string): Promise<Job> {

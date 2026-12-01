@@ -133,7 +133,16 @@ fn record_id(bytes: &[u8; 37]) -> Option<&str> {
 }
 
 fn lose() {
-    DROPPED.fetch_add(1, Ordering::Relaxed);
+    let _ = DROPPED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        Some(count.saturating_add(1))
+    });
+}
+
+pub fn queue_usage() -> (u16, Option<u16>) {
+    (
+        SLOTS as u16,
+        Access::take(0).map(|mut access| access.queue().occupied() as u16),
+    )
 }
 
 #[no_mangle]

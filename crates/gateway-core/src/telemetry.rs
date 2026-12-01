@@ -15,10 +15,14 @@ impl<T: Copy, const SLOTS: usize, const BATCH: usize> Queue<T, SLOTS, BATCH> {
     }
 
     pub fn slot_for(&self, reserved: usize) -> Option<usize> {
-        if self.entries.iter().filter(|x| x.is_none()).count() <= reserved {
+        if SLOTS - self.occupied() <= reserved {
             return None;
         }
         self.entries.iter().position(Option::is_none)
+    }
+
+    pub fn occupied(&self) -> usize {
+        self.entries.iter().flatten().count()
     }
 
     pub fn store(&mut self, slot: usize, entry: T) {

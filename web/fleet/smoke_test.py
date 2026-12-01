@@ -12,6 +12,7 @@ from uuid import UUID
 from playwright.sync_api import sync_playwright
 
 ASSETS = Path(__file__).resolve().parents[1] / "dist-fleet"
+SUPPORT = json.loads((ASSETS.parents[1] / "tests" / "fixtures" / "support-report.json").read_text())
 ID = "12345678-0000-4000-8000-000000000001"
 SECOND_ID = "12345678-0000-4000-8000-000000000002"
 OLD_ID = "12345678-0000-4000-8000-000000000003"
@@ -128,6 +129,12 @@ def main():
             reply(job, 202)
         elif path == "/commands":
             body = request.post_data_json
+            if body["kind"] == "diagnostics.collect":
+                assert "gateway.diagnose" in state["scopes"]
+                job = {"job_id": request.headers["idempotency-key"], "kind": "diagnostics", "state": "succeeded"}
+                jobs.insert(0, job | SUPPORT)
+                reply(job, 202)
+                return
             assert "gateway.configure" in state["scopes"]
             assert state["online"] and state["trial"]["state"] == "awaiting_confirmation"
             assert body["kind"] == "config.confirm"
@@ -216,6 +223,12 @@ def main():
             page.get_by_role("button", name="Работы", exact=True).click()
             page.get_by_role("button", name="Ещё работы").click()
             page.get_by_role("button", name="Диагностика · Завершено").wait_for()
+            page.get_by_role("button", name="Состояние", exact=True).click()
+            page.get_by_role("button", name="Собрать диагностику").click()
+            with page.expect_download() as download:
+                page.get_by_role("button", name="Скачать отчёт").click()
+            assert download.value.suggested_filename == "ognivo-diagnostics.json"
+            assert json.loads(download.value.path().read_text()) == SUPPORT
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
 

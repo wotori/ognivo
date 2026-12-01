@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
-import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, Ethernet, EthernetReconnect, GatewayConfig, Job } from "../shared/management";
+import { downloadSupportReport, type ConfigSnapshot, type DeviceStatus, type DiagnosticEvent, type Ethernet, type EthernetReconnect, type GatewayConfig, type Job } from "../shared/management";
 import { ApiError, errorMessage, LocalApi, type Session } from "./api";
 
 const tabs = [
@@ -337,6 +337,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
           <section hidden={tab !== "diagnostics"} aria-labelledby="heading-diagnostics">
             <h1 id="heading-diagnostics">Диагностика</h1>
             <button type="button" disabled={busy} onClick={() => action(async () => setEvents(await api.diagnostics()))}>Показать журнал</button>
+            <button type="button" disabled={busy} onClick={() => action(async () => downloadSupportReport(await api.supportReport()))}>Скачать отчёт</button>
             {events && (events.length > 0
               ? <ul className="events">{events.map((event, index) => (
                   <li key={index}>{Math.floor(event.monotonic_ms / 1000)} с · {event.level} · {event.code}</li>

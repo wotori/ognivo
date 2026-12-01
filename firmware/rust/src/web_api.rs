@@ -3,7 +3,10 @@ mod password;
 use alloc::{ffi::CString, format, vec::Vec};
 use core::ffi::{c_char, c_int, c_void, CStr};
 use gateway_core::web_access::{self as access, Session};
-use gateway_protocol::{deadline, wss::uuid};
+use gateway_protocol::{
+    deadline,
+    wss::{report::SupportReport, uuid},
+};
 use serde_json::{json, Value};
 
 use crate::{diagnostics, identity, ota, reports::DeviceSnapshot, settings, web_access};
@@ -352,6 +355,13 @@ fn route(request: &Request, path: &str) -> Response {
         (Method::Get, "/api/v1/diagnostics") => {
             request.json(200, serde_json::to_vec(&diagnostics::events()))
         }
+        (Method::Get, "/api/v1/diagnostics/report") => request.json(
+            200,
+            serde_json::to_vec(&SupportReport {
+                diagnostics: DeviceSnapshot::read().support(),
+                events: diagnostics::events(),
+            }),
+        ),
         (Method::Get, "/api/v1/status") => {
             request.json(200, serde_json::to_vec(&DeviceSnapshot::read().status()))
         }

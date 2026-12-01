@@ -508,8 +508,8 @@ pub fn boot_health(local_management_ready: bool) {
     BOOT_CHECKED.store(true, Ordering::Release);
 }
 
-fn job_report(record: Record) -> JobReport {
-    let state = match record.state {
+fn report_state(state: State) -> JobState {
+    match state {
         State::Empty | State::Failed => JobState::Failed,
         State::Waiting => JobState::AwaitingImage,
         State::Receiving => JobState::Receiving,
@@ -517,7 +517,15 @@ fn job_report(record: Record) -> JobReport {
         State::Rebooting => JobState::Rebooting,
         State::Succeeded => JobState::Succeeded,
         State::RolledBack => JobState::RolledBack,
-    };
+    }
+}
+
+pub fn diagnostic_state() -> Option<JobState> {
+    current().map(|record| report_state(record.state))
+}
+
+fn job_report(record: Record) -> JobReport {
+    let state = report_state(record.state);
     let mut report = JobReport::new(record.id().into(), state);
     report.kind = Some(JobKind::FirmwareUpdate);
     report.reason = (!record.reason().is_empty()).then(|| record.reason().into());

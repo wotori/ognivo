@@ -149,6 +149,16 @@ el("configure").addEventListener("input",event=>{
   try{updateJson();}catch(e){notice(e.message);}
 });
 handler(el("events"),"click",async()=>{const events=await api("diagnostics");el("eventlog").textContent=events.map(e=>Math.floor(e.monotonic_ms/1000)+" с · "+e.level+" · "+e.code).join("\n")||"Журнал пуст";});
+handler(el("supportReport"), "click", async () => {
+  const report = await api("diagnostics/report");
+  const blob = new Blob([JSON.stringify(report, null, 2)], {type: "application/json"});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "ognivo-diagnostics.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 const configSubmit=el("configure").querySelector("button");
 const trialMessages={
   applying:"Устройство применяет пробные настройки.",

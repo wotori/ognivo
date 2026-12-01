@@ -7,7 +7,7 @@ use gateway_core::{
 use gateway_protocol::{
     deadline,
     wss::{
-        report::{ConfigReport, JobReport, JobState},
+        report::{ConfigReport, JobReport, JobState, SUPPORT_JOB_EVENTS},
         Frame, RemoteCommand, RemoteJob,
     },
 };
@@ -124,9 +124,60 @@ fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr) -> JobReport {
             .unwrap_or_else(|| rejected(id, JobState::Failed, "release_rejected")),
         RemoteCommand::Diagnostics => {
             let mut response = JobReport::new(id.into(), JobState::Succeeded);
-            response.events = Some(diagnostics::events());
+            response.events = Some(diagnostics::latest_events(SUPPORT_JOB_EVENTS));
+            response.diagnostics = Some(crate::reports::DeviceSnapshot::read().support());
             response
         }
         RemoteCommand::Reboot => rejected(id, JobState::Failed, "unsupported_command"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_protocol::wss::report::{Diagnostic, Level, DIAGNOSTIC_CODES};
+
+    #[test]
+    fn support_job_fits_the_durable_command_journal() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/support-report.json"))
+                .unwrap();
+        let mut report = JobReport::new(
+            "12345678-0000-4000-8000-000000000001".into(),
+            JobState::Succeeded,
+        );
+        let mut diagnostics: gateway_protocol::wss::report::SupportDiagnostics =
+            serde_json::from_value(fixture["diagnostics"].clone()).unwrap();
+        diagnostics.uptime_ms = u64::MAX;
+        diagnostics.task_count = u32::MAX;
+        diagnostics.free_internal_bytes = u32::MAX;
+        diagnostics.minimum_internal_bytes = u32::MAX;
+        diagnostics.free_psram_bytes = u32::MAX;
+        diagnostics.effective_config_revision = u32::MAX;
+        diagnostics.telemetry_queued = Some(u16::MAX);
+        diagnostics.telemetry_capacity = u16::MAX;
+        diagnostics.dropped_measurements = u32::MAX;
+        for port in [&mut diagnostics.rs232, &mut diagnostics.rs485] {
+            port.rx_bytes = u64::MAX;
+            port.tx_bytes = u64::MAX;
+            port.timeouts = u64::MAX;
+            port.crc_errors = u64::MAX;
+            port.overruns = u64::MAX;
+        }
+        let longest = DIAGNOSTIC_CODES
+            .iter()
+            .max_by_key(|code| code.len())
+            .unwrap();
+        report.diagnostics = Some(diagnostics);
+        report.events = Some(
+            (0..SUPPORT_JOB_EVENTS)
+                .map(|_| Diagnostic {
+                    code: (*longest).into(),
+                    level: Level::Warning,
+                    monotonic_ms: u64::MAX,
+                })
+                .collect(),
+        );
+        assert!(serde_json::to_vec(&report).unwrap().len() <= command_journal::MAX_RESULT);
     }
 }

@@ -9,6 +9,7 @@ from threading import Thread
 from playwright.sync_api import sync_playwright
 
 ASSETS = Path(__file__).resolve().parents[1] / "dist-local"
+SUPPORT = json.loads((ASSETS.parents[1] / "tests" / "fixtures" / "support-report.json").read_text())
 FILES = {"index.html", "app.js", "style.css"}
 CSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
 PORT = {"state": "idle", "rx_bytes": 8, "tx_bytes": 9, "timeouts": 0}
@@ -128,6 +129,9 @@ def main():
             reply(state["job"], 202)
         elif path == "diagnostics":
             reply([])
+        elif path == "diagnostics/report":
+            assert req.method == "GET"
+            reply(SUPPORT)
         else:
             raise AssertionError(path)
 
@@ -153,6 +157,11 @@ def main():
 
             login("admin")
             assert page.locator("tbody tr").count() == 2
+            page.get_by_role("button", name="Диагностика", exact=True).click()
+            with page.expect_download() as download:
+                page.get_by_role("button", name="Скачать отчёт").click()
+            assert download.value.suggested_filename == "ognivo-diagnostics.json"
+            assert json.loads(download.value.path().read_text()) == SUPPORT
             page.get_by_role("button", name="Настройки", exact=True).click()
             page.locator('[name="ethernet.mode"]').select_option("static")
             page.locator('[name="ethernet.address"]').fill("192.0.2.20")

@@ -275,16 +275,21 @@ fn program(value: Applied, previous: Option<Applied>) -> bool {
 }
 
 impl Runtime {
+    fn trial_state(&self, now: i64) -> Option<(ConfigTrialState, u32)> {
+        let remaining = self.schedule.remaining_seconds(now)?;
+        let state = if remaining == 0 {
+            ConfigTrialState::Reverting
+        } else if self.healthy && self.schedule.can_confirm(now) {
+            ConfigTrialState::AwaitingConfirmation
+        } else {
+            ConfigTrialState::Applying
+        };
+        Some((state, remaining))
+    }
+
     fn report(&self, snapshot: Snapshot, now: i64) -> ConfigReport<Config> {
         let trial = snapshot.pending.as_ref().and_then(|candidate| {
-            let remaining_seconds = self.schedule.remaining_seconds(now)?;
-            let state = if remaining_seconds == 0 {
-                ConfigTrialState::Reverting
-            } else if self.healthy && self.schedule.can_confirm(now) {
-                ConfigTrialState::AwaitingConfirmation
-            } else {
-                ConfigTrialState::Applying
-            };
+            let (state, remaining_seconds) = self.trial_state(now)?;
             let ethernet_reconnect = match (
                 &snapshot.active.network.ethernet,
                 &candidate.config.network.ethernet,
@@ -584,6 +589,13 @@ pub fn action(op: &str, id: &str, base: u32, data: &[u8]) -> Result<Value, (i32,
         };
         (status, error)
     })
+}
+
+pub fn diagnostic_trial_state() -> Option<ConfigTrialState> {
+    Access::take(0)?
+        .runtime()
+        .trial_state(now())
+        .map(|(state, _)| state)
 }
 
 pub fn settings_permit(unit: u8, function: u8, first: u16, last: u16) -> bool {

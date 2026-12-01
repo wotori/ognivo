@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::{cell::UnsafeCell, ffi::c_int};
 use gateway_core::diagnostics::Journal;
-use gateway_protocol::wss::report::{Diagnostic, Level};
+use gateway_protocol::wss::report::{Diagnostic, Level, DIAGNOSTIC_CODES};
 
 #[derive(Clone, Copy)]
 struct Event {
@@ -24,17 +24,7 @@ extern "C" {
 
 #[no_mangle]
 pub extern "C" fn diag_event(code: c_int, success: bool) {
-    let codes = [
-        "boot",
-        "ethernet.address",
-        "relay.connected",
-        "relay.disconnected",
-        "config.apply",
-        "service.ap",
-        "sensor.reply",
-        "ota",
-    ];
-    let Some(code) = codes.get(code as usize) else {
+    let Some(code) = DIAGNOSTIC_CODES.get(code as usize) else {
         return;
     };
     unsafe {
@@ -49,6 +39,10 @@ pub extern "C" fn diag_event(code: c_int, success: bool) {
 }
 
 pub fn events() -> Vec<Diagnostic> {
+    latest_events(DEPTH)
+}
+
+pub fn latest_events(limit: usize) -> Vec<Diagnostic> {
     let mut snapshot = [None; DEPTH];
     unsafe {
         diagnostics_lock();
@@ -57,9 +51,11 @@ pub fn events() -> Vec<Diagnostic> {
         }
         diagnostics_unlock();
     }
+    let skip = snapshot.iter().flatten().count().saturating_sub(limit);
     snapshot
         .into_iter()
         .flatten()
+        .skip(skip)
         .map(|event| Diagnostic {
             code: event.code.into(),
             level: if event.success {

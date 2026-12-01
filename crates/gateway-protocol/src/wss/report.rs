@@ -168,6 +168,69 @@ pub struct Diagnostic {
     pub monotonic_ms: u64,
 }
 
+pub const DIAGNOSTIC_CODES: [&str; 8] = [
+    "boot",
+    "ethernet.address",
+    "relay.connected",
+    "relay.disconnected",
+    "config.apply",
+    "service.ap",
+    "sensor.reply",
+    "ota",
+];
+pub const SUPPORT_JOB_EVENTS: usize = 20;
+
+#[derive(Debug, Serialize)]
+pub struct SupportReport {
+    pub diagnostics: SupportDiagnostics,
+    pub events: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SupportDiagnostics {
+    pub schema_version: u8,
+    pub uptime_ms: u64,
+    pub ethernet_up: bool,
+    pub relay_online: bool,
+    pub time_trusted: bool,
+    pub task_count: u32,
+    pub free_internal_bytes: u32,
+    pub minimum_internal_bytes: u32,
+    pub free_psram_bytes: u32,
+    pub effective_config_revision: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_trial: Option<ConfigTrialState>,
+    pub active_slot: SupportSlot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ota_state: Option<JobState>,
+    pub telemetry_capacity: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry_queued: Option<u16>,
+    pub dropped_measurements: u32,
+    pub rs232: SupportPort,
+    pub rs485: SupportPort,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportSlot {
+    #[serde(rename = "ota_0")]
+    Ota0,
+    #[serde(rename = "ota_1")]
+    Ota1,
+    Unknown,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SupportPort {
+    pub state: PortState,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub timeouts: u64,
+    pub crc_errors: u64,
+    pub overruns: u64,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct JobReport {
     pub job_id: String,
@@ -186,6 +249,8 @@ pub struct JobReport {
     pub applied_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<Diagnostic>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<SupportDiagnostics>,
 }
 
 impl JobReport {
@@ -200,6 +265,7 @@ impl JobReport {
             active_slot: None,
             applied_version: None,
             events: None,
+            diagnostics: None,
         }
     }
 }

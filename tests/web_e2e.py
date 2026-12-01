@@ -8,6 +8,7 @@ import threading
 from playwright.sync_api import sync_playwright
 
 ROOT=Path(__file__).resolve().parents[1]
+SUPPORT=json.loads((ROOT/"tests"/"fixtures"/"support-report.json").read_text())
 CFG={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy":"mtls","endpoints":["wss://relay.test/device/v1/connect"]},
      "ports":{p:{"mode":mode,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p, mode in [("rs232","raw"),("rs485","modbus_gateway")]}}
 port={"state":"idle","rx_bytes":8,"tx_bytes":9,"timeouts":0}
@@ -77,6 +78,9 @@ def mocked(route):
         assert req.headers["x-csrf-token"]=="token" and req.headers["idempotency-key"]
         state["ota"]={**state["ota"],"state":"rebooting"};reply(state["ota"],202)
     elif path=="diagnostics":reply([])
+    elif path=="diagnostics/report":
+        assert state["valid"] and req.method=="GET"
+        reply(SUPPORT)
     else:raise AssertionError(path)
 def main():
     server=ThreadingHTTPServer(("127.0.0.1",0),partial(Quiet,directory=str(ROOT/"web")))
@@ -91,6 +95,10 @@ def main():
             page.get_by_role("button",name="Войти").click()
             page.get_by_text("G1-TEST").wait_for()
             assert page.locator("#ports tr").count()==2
+            with page.expect_download() as download:
+                page.get_by_role("button",name="Скачать отчёт").click()
+            assert download.value.suggested_filename=="ognivo-diagnostics.json"
+            assert json.loads(download.value.path().read_text())==SUPPORT
             page.locator("#netmode").select_option("static")
             page.locator("#ip").fill("192.0.2.20")
             page.locator("#sht30interval").fill("0")

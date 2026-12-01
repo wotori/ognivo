@@ -264,8 +264,21 @@ paths:
             application/json:
               schema:
                 type: array
-                maxItems: 200
+                maxItems: 32
                 items: { $ref: '#/components/schemas/DiagnosticEvent' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/diagnostics/report:
+    servers: *local
+    get:
+      tags: [Local]
+      operationId: getLocalSupportReport
+      security: *localRead
+      responses:
+        '200':
+          description: Снимок состояния и последние события для передачи в поддержку. Идентификаторы устройства, сетевые адреса и содержимое кадров исключены.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupportReport' }
         default: { $ref: '#/components/responses/Error' }
   /api/v1/console/session:
     get:
@@ -978,7 +991,54 @@ components:
           type: array
           description: Результат диагностики. Fleet возвращает события при наличии прав чтения и диагностики.
           items: { $ref: '#/components/schemas/DiagnosticEvent' }
+        diagnostics:
+          description: Снимок состояния для работ диагностики. Fleet возвращает его при наличии прав чтения и диагностики.
+          $ref: '#/components/schemas/SupportDiagnostics'
         updated_at: { type: [string, 'null'], format: date-time }
+    SupportReport:
+      type: object
+      required: [diagnostics, events]
+      additionalProperties: false
+      properties:
+        diagnostics: { $ref: '#/components/schemas/SupportDiagnostics' }
+        events:
+          type: array
+          maxItems: 32
+          items: { $ref: '#/components/schemas/DiagnosticEvent' }
+    SupportDiagnostics:
+      type: object
+      additionalProperties: false
+      required: [schema_version, uptime_ms, ethernet_up, relay_online, time_trusted, task_count, free_internal_bytes, minimum_internal_bytes, free_psram_bytes, effective_config_revision, active_slot, telemetry_capacity, dropped_measurements, rs232, rs485]
+      properties:
+        schema_version: { type: integer, const: 1 }
+        uptime_ms: { type: integer, format: uint64, minimum: 0 }
+        ethernet_up: { type: boolean }
+        relay_online: { type: boolean }
+        time_trusted: { type: boolean }
+        task_count: { type: integer, minimum: 0 }
+        free_internal_bytes: { type: integer, minimum: 0 }
+        minimum_internal_bytes: { type: integer, minimum: 0 }
+        free_psram_bytes: { type: integer, minimum: 0 }
+        effective_config_revision: { type: integer, minimum: 0 }
+        config_trial: { enum: [applying, awaiting_confirmation, reverting] }
+        active_slot: { enum: [ota_0, ota_1, unknown] }
+        ota_state: { enum: [awaiting_image, receiving, staged, rebooting, succeeded, failed, rolled_back] }
+        telemetry_capacity: { type: integer, minimum: 0 }
+        telemetry_queued: { type: integer, minimum: 0 }
+        dropped_measurements: { type: integer, minimum: 0 }
+        rs232: { $ref: '#/components/schemas/SupportPort' }
+        rs485: { $ref: '#/components/schemas/SupportPort' }
+    SupportPort:
+      type: object
+      additionalProperties: false
+      required: [state, rx_bytes, tx_bytes, timeouts, crc_errors, overruns]
+      properties:
+        state: { enum: [disabled, idle, leased, exchanging, fault] }
+        rx_bytes: { type: integer, format: uint64, minimum: 0 }
+        tx_bytes: { type: integer, format: uint64, minimum: 0 }
+        timeouts: { type: integer, format: uint64, minimum: 0 }
+        crc_errors: { type: integer, format: uint64, minimum: 0 }
+        overruns: { type: integer, format: uint64, minimum: 0 }
     DiagnosticEvent:
       type: object
       required: [code, level, monotonic_ms]

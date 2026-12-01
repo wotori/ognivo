@@ -298,14 +298,17 @@ async def exercise(tmp):
             await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
             assert json.loads(await ws.recv())["type"] == "status"
             assert json.loads(await ws.recv())["id"] == diagnostic_job
-            events = [{"code": "ota_rollback", "level": "warning", "monotonic_ms": 250}]
-            result = env("job.result", {"job_id": diagnostic_job, "state": "succeeded", "events": events})
+            support = json.loads((Path(__file__).parent / "fixtures" / "support-report.json").read_text())
+            events = support["events"]
+            result = env("job.result", {"job_id": diagnostic_job, "state": "succeeded",
+                "diagnostics": support["diagnostics"] | {"hostname": "private.test"},
+                "events": events + [{"code": "private.test", "level": "info", "monotonic_ms": 300}]})
             await ws.send(json.dumps(result | {"session_id": sid, "reply_to": diagnostic_job}))
             await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
             assert json.loads(await ws.recv())["type"] == "status"
             job_path = f"/{device}/jobs/{diagnostic_job}"
             reported_job = {"job_id": diagnostic_job, "kind": "diagnostics", "state": "succeeded"}
-            assert http("GET", job_path) == (200, reported_job | {"events": events})
+            assert http("GET", job_path) == (200, reported_job | support)
             assert http("GET", job_path, token=jwt(issuer, "bench", "gateway.read")) == (
                 200, reported_job)
 
@@ -319,8 +322,9 @@ async def exercise(tmp):
             assert status == 200 and page["next_cursor"] == failed_update
             assert [item["job_id"] for item in page["items"]] == [diagnostic_job, failed_update]
             assert page["items"][0]["events"] == events
+            assert page["items"][0]["diagnostics"] == support["diagnostics"]
             status, page = http("GET", f"{jobs_path}?limit=2", token=read_token)
-            assert status == 200 and "events" not in page["items"][0]
+            assert status == 200 and not {"events", "diagnostics"}.intersection(page["items"][0])
             status, page = http("GET", f"{jobs_path}?limit=2&cursor={failed_update}")
             assert status == 200 and page["next_cursor"] is None
             assert [item["job_id"] for item in page["items"]] == [update, key]
@@ -356,7 +360,7 @@ async def exercise(tmp):
         assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"
         assert http("GET",path)[1]["desired_revision"]==1
         assert http("GET", f"/{device}/jobs/{update}") == completed
-        assert http("GET", job_path) == (200, reported_job | {"events": events})
+        assert http("GET", job_path) == (200, reported_job | support)
         assert http("GET", f"/{device}/jobs/{legacy_job}")[1]["state"] == "unknown_outcome"
 
         durable_job = str(uuid.uuid4())

@@ -768,6 +768,7 @@ fn job_view(
         .unwrap_or_default();
     if kind != "diagnostics" || !claims.has_scope("gateway.diagnose") {
         response.remove("events");
+        response.remove("diagnostics");
     }
     response.insert("job_id".into(), json!(id));
     response.insert("kind".into(), json!(kind));

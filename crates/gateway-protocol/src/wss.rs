@@ -435,9 +435,15 @@ impl<'a> Frame<'a> {
         if self.kind != "job.result" {
             return Err(WireError::Envelope);
         }
-        let report: report::JobReport = body(self.body)?;
+        let mut report: report::JobReport = body(self.body)?;
         if self.reply_to != Some(report.job_id.as_str()) {
             return Err(WireError::Payload);
+        }
+        if report.diagnostics.is_some() {
+            if let Some(events) = &mut report.events {
+                events.retain(|event| report::DIAGNOSTIC_CODES.contains(&event.code.as_str()));
+                events.drain(..events.len().saturating_sub(report::SUPPORT_JOB_EVENTS));
+            }
         }
         Ok(report)
     }

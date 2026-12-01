@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
-import type { ConfigSnapshot, GatewayConfig, Job } from "../shared/management";
+import { downloadSupportReport, type ConfigSnapshot, type GatewayConfig, type Job } from "../shared/management";
 import { describeError, FleetApi, FleetError, type FleetConfig, type FleetDevice, type FleetJob, type Release, type Session } from "./api";
 
 export const linkNames: Record<string, string> = {
@@ -349,6 +349,7 @@ function ConfigSummary({ config, reported }: { config: FleetConfig; reported: Co
 }
 
 function JobDetails({ job }: { job: FleetJob }) {
+  const diagnostics = job.kind === "diagnostics" ? job.diagnostics : undefined;
   return (
     <div className="operation" role="status">
       <strong>{kindNames[job.kind] ?? job.kind} · {jobNames[job.state] ?? job.state}</strong>
@@ -360,6 +361,7 @@ function JobDetails({ job }: { job: FleetJob }) {
         {job.updated_at && <><dt>Обновлена</dt><dd>{timeLabel(job.updated_at)}</dd></>}
       </dl>
       {job.events?.length ? <ul>{job.events.map((item, index) => <li key={index}>{item.level} · {item.code}</li>)}</ul> : null}
+      {diagnostics && <button type="button" onClick={() => downloadSupportReport({ diagnostics, events: job.events ?? [] })}>Скачать отчёт</button>}
     </div>
   );
 }
