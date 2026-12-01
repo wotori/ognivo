@@ -266,6 +266,23 @@ async def exercise(tmp):
             assert http("GET", job_path, token=jwt(issuer, "bench", "gateway.read")) == (
                 200, reported_job)
 
+            jobs_path = f"/{device}/jobs"
+            read_token = jwt(issuer, "bench", "gateway.read")
+            assert http("GET", jobs_path, token=jwt(issuer, "other", "gateway.read"))[0] == 404
+            assert http("GET", jobs_path, token=jwt(issuer, "bench", "gateway.diagnose"))[0] == 403
+            assert http("GET", f"{jobs_path}?limit=101")[0] == 400
+            assert http("GET", f"{jobs_path}?cursor={uuid.uuid4()}")[0] == 400
+            status, page = http("GET", f"{jobs_path}?limit=2")
+            assert status == 200 and page["next_cursor"] == failed_update
+            assert [item["job_id"] for item in page["items"]] == [diagnostic_job, failed_update]
+            assert page["items"][0]["events"] == events
+            status, page = http("GET", f"{jobs_path}?limit=2", token=read_token)
+            assert status == 200 and "events" not in page["items"][0]
+            status, page = http("GET", f"{jobs_path}?limit=2&cursor={failed_update}")
+            assert status == 200 and page["next_cursor"] is None
+            assert [item["job_id"] for item in page["items"]] == [update, key]
+            assert all("download_token" not in item and "request" not in item for item in page["items"])
+
             legacy_job = str(uuid.uuid4())
             assert http("POST", f"/{device}/commands", diagnose,
                         extra={"Idempotency-Key": legacy_job})[0] == 202

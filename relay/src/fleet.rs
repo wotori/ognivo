@@ -17,7 +17,7 @@ use gateway_protocol::wss::{
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -395,6 +395,15 @@ struct Page {
     limit: Option<usize>,
     cursor: Option<Uuid>,
 }
+impl Page {
+    fn limit(&self) -> Result<usize, Denied> {
+        let limit = self.limit.unwrap_or(50);
+        if !(1..=100).contains(&limit) {
+            return Err(Denied(400, "invalid_page"));
+        }
+        Ok(limit)
+    }
+}
 fn same_measurement(saved: &str, record: &Value) -> Result<bool, serde_json::Error> {
     let mut before: Value = serde_json::from_str(saved)?;
     let mut after = record.clone();
@@ -414,10 +423,7 @@ fn same_measurement(saved: &str, record: &Value) -> Result<bool, serde_json::Err
 
 async fn list(State(f): State<Shared>, h: HeaderMap, Query(p): Query<Page>) -> Reply {
     let c = f.claims(&h, "gateway.read")?;
-    let limit = p.limit.unwrap_or(50);
-    if !(1..=100).contains(&limit) {
-        return Err(Denied(400, "invalid_page"));
-    }
+    let limit = p.limit()?;
     let mut ids = f
         .devices
         .iter()
@@ -643,6 +649,21 @@ async fn lookup(
         )
         .optional()?
         .ok_or(Denied(404, "unknown_job"))?;
+    let response = job_view(key.to_string(), kind, state, result, &claims)?;
+    Ok(private_json(response))
+}
+
+fn private_json(response: impl Serialize) -> Response {
+    ([("cache-control", "private, no-store")], Json(response)).into_response()
+}
+
+fn job_view(
+    id: String,
+    kind: String,
+    state: String,
+    result: Option<String>,
+    claims: &Claims,
+) -> Result<serde_json::Map<String, Value>, Denied> {
     let mut response = result
         .as_deref()
         .map(serde_json::from_str::<serde_json::Map<String, Value>>)
@@ -652,11 +673,63 @@ async fn lookup(
     if kind != "diagnostics" || !claims.has_scope("gateway.diagnose") {
         response.remove("events");
     }
-    response.insert("job_id".into(), json!(key));
+    response.insert("job_id".into(), json!(id));
     response.insert("kind".into(), json!(kind));
     response.insert("state".into(), json!(state));
-    Ok(([("cache-control", "private, no-store")], Json(response)).into_response())
+    Ok(response)
 }
+
+async fn list_jobs(
+    State(f): State<Shared>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Query(page): Query<Page>,
+) -> Reply {
+    let claims = f.authorize(&h, id, "gateway.read")?;
+    let limit = page.limit()?;
+    let id = id.to_string();
+    let db = f.db.lock().unwrap();
+    let before: Option<i64> = match page.cursor {
+        Some(cursor) => Some(
+            db.query_row(
+                "SELECT rowid FROM jobs WHERE device=? AND id=?",
+                params![&id, cursor.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Denied(400, "invalid_cursor"))?,
+        ),
+        None => None,
+    };
+    let mut statement = db.prepare_cached(
+        "SELECT id,kind,CASE WHEN state='queued' AND expires<=?2 THEN 'expired' ELSE state END,result
+         FROM jobs WHERE device=?1 AND (?3 IS NULL OR rowid < ?3)
+         ORDER BY rowid DESC LIMIT ?4",
+    )?;
+    let mut rows = statement.query(params![id, now(), before, limit + 1])?;
+    let mut items = Vec::new();
+    let mut last_id = None;
+    let mut next_cursor = None;
+    while let Some(row) = rows.next()? {
+        if items.len() == limit {
+            next_cursor = last_id;
+            break;
+        }
+        let job_id: String = row.get(0)?;
+        last_id = Some(job_id.clone());
+        items.push(job_view(
+            job_id,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            &claims,
+        )?);
+    }
+    Ok(private_json(
+        json!({"items":items,"next_cursor":next_cursor}),
+    ))
+}
+
 pub async fn start(
     path: &str,
     cert: &str,
@@ -670,6 +743,7 @@ pub async fn start(
        CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,status TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,desired TEXT,report TEXT);
        CREATE TABLE IF NOT EXISTS measurements(device TEXT,record TEXT,payload TEXT NOT NULL,PRIMARY KEY(device,record));
        CREATE TABLE IF NOT EXISTS jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,result TEXT,durable_dispatch INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(device,id));
+       CREATE INDEX IF NOT EXISTS job_history_device ON jobs(device);
        UPDATE devices SET status=json_set(status,'$.link','offline');
        UPDATE jobs SET state='unknown_outcome' WHERE state='applying';")?;
     let has_durable_dispatch: bool = db.query_row(
@@ -748,6 +822,7 @@ pub async fn start(
         .route("/api/v1/devices/{id}", get(device))
         .route("/api/v1/devices/{id}/config", get(config).put(put_config))
         .route("/api/v1/devices/{id}/commands", post(command))
+        .route("/api/v1/devices/{id}/jobs", get(list_jobs))
         .route("/api/v1/devices/{id}/jobs/{job}", get(lookup))
         .layer(DefaultBodyLimit::max(16384))
         .with_state(f.clone());
