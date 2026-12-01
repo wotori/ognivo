@@ -81,6 +81,41 @@ pub struct ConfigReport<Config> {
     pub active_revision: u32,
     pub active_config: Config,
     pub trial_job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trial: Option<ConfigTrial>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_trial: Option<ConfigTrialOutcome>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ConfigTrial {
+    pub job_id: String,
+    pub config_revision: u32,
+    pub state: ConfigTrialState,
+    pub remaining_seconds: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigTrialState {
+    Applying,
+    AwaitingConfirmation,
+    Reverting,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ConfigTrialOutcome {
+    pub job_id: String,
+    pub config_revision: u32,
+    pub state: ConfigTrialOutcomeState,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigTrialOutcomeState {
+    Succeeded,
+    Cancelled,
+    RolledBack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

@@ -1,6 +1,7 @@
 //! Общие правила конверта и согласования параметров WSS v1.
 pub use crate::PROTOCOL_VERSION as VERSION;
 pub const CAP_DURABLE_JOBS: &str = "durable_jobs";
+pub const CAP_CONFIG_TRIAL_REPORT: &str = "config_trial_report";
 pub const MAX_MESSAGE_BYTES: usize = 16_384;
 pub const MAX_CHUNK_BYTES: usize = 4096;
 pub const MAX_OPEN_CHANNELS: usize = 2;

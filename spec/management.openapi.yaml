@@ -566,6 +566,26 @@ components:
         active_revision: { type: integer, minimum: 0 }
         active_config: { $ref: '#/components/schemas/GatewayConfig' }
         trial_job_id: { type: [string, 'null'], format: uuid }
+        trial: { $ref: '#/components/schemas/ConfigTrialStatus' }
+        last_trial: { $ref: '#/components/schemas/ConfigTrialOutcome' }
+    ConfigTrialStatus:
+      type: object
+      required: [job_id, config_revision, state, remaining_seconds]
+      properties:
+        job_id: { type: string, format: uuid }
+        config_revision: { type: integer, minimum: 1 }
+        state: { enum: [applying, awaiting_confirmation, reverting] }
+        remaining_seconds: { type: integer, minimum: 0, maximum: 90 }
+    ConfigTrialOutcome:
+      type: object
+      required: [job_id, config_revision, state]
+      properties:
+        job_id: { type: string, format: uuid }
+        config_revision:
+          type: integer
+          minimum: 1
+          description: Ревизия кандидата, в том числе при возврате к прежней ревизии.
+        state: { enum: [succeeded, cancelled, rolled_back] }
     FleetConfigSnapshot:
       type: object
       required: [desired_revision, desired_config, reported]
@@ -578,16 +598,10 @@ components:
             - type: 'null'
     ConfigChange:
       type: object
+      additionalProperties: false
       required: [config]
       properties:
         config: { $ref: '#/components/schemas/GatewayConfig' }
-        wifi_passphrase:
-          type: string
-          format: password
-          writeOnly: true
-          minLength: 8
-          maxLength: 63
-          description: Значение для кандидата. Отсутствие поля сохраняет текущий секрет.
     FleetConfigChange:
       type: object
       required: [base_revision, config, expires_at]
@@ -803,7 +817,7 @@ components:
       type: object
       required: [kind, expires_at]
       properties:
-        kind: { enum: [reboot, diagnostics.collect, config.confirm, config.cancel] }
+        kind: { enum: [diagnostics.collect, config.confirm, config.cancel] }
         expires_at: { type: string, format: date-time }
         target_job_id: { type: string, format: uuid }
         config_revision: { type: integer, minimum: 1 }

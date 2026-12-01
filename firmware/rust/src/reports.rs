@@ -7,7 +7,7 @@ use core::{
 use gateway_protocol::{
     wss::{
         report::{DeviceStatus, Link, PortState, PortStatus, PortStatuses, TimeQuality},
-        Hello, Port, CAP_DURABLE_JOBS, VERSION,
+        Hello, Port, CAP_CONFIG_TRIAL_REPORT, CAP_DURABLE_JOBS, VERSION,
     },
     MODEL,
 };
@@ -116,6 +116,7 @@ impl DeviceSnapshot {
                 "modbus_gateway",
                 "telemetry",
                 CAP_DURABLE_JOBS,
+                CAP_CONFIG_TRIAL_REPORT,
             ]
             .into_iter()
             .map(String::from)

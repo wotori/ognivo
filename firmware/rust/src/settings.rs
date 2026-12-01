@@ -14,7 +14,9 @@ use gateway_core::{
     modbus_access::ModbusAccess,
     settings_schedule::{Schedule, Tick},
 };
-use gateway_protocol::wss::report::ConfigReport;
+use gateway_protocol::wss::report::{
+    ConfigReport, ConfigTrial, ConfigTrialOutcome, ConfigTrialOutcomeState, ConfigTrialState,
+};
 use serde_json::{json, Value};
 
 #[repr(C)]
@@ -244,6 +246,50 @@ fn program(value: Applied, previous: Option<Applied>) -> bool {
 }
 
 impl Runtime {
+    fn report(&self, snapshot: Snapshot, now: i64) -> ConfigReport<Config> {
+        let trial = snapshot.pending.as_ref().and_then(|candidate| {
+            let remaining_seconds = self.schedule.remaining_seconds(now)?;
+            let state = if remaining_seconds == 0 {
+                ConfigTrialState::Reverting
+            } else if self.healthy && self.schedule.can_confirm(now) {
+                ConfigTrialState::AwaitingConfirmation
+            } else {
+                ConfigTrialState::Applying
+            };
+            Some(ConfigTrial {
+                job_id: candidate.id.clone(),
+                config_revision: candidate.base.checked_add(1)?,
+                state,
+                remaining_seconds,
+            })
+        });
+        // Report a terminal outcome after the effective configuration has reached the board.
+        // While the next trial is active, this outcome still describes the preceding trial.
+        let last_trial = snapshot.last.and_then(|outcome| {
+            if !self.healthy || (snapshot.pending.is_none() && self.schedule.has_queued()) {
+                return None;
+            }
+            let state = match outcome.state.as_str() {
+                "succeeded" => ConfigTrialOutcomeState::Succeeded,
+                "cancelled" => ConfigTrialOutcomeState::Cancelled,
+                "rolled_back" => ConfigTrialOutcomeState::RolledBack,
+                _ => return None,
+            };
+            Some(ConfigTrialOutcome {
+                job_id: outcome.id,
+                config_revision: outcome.base.checked_add(1)?,
+                state,
+            })
+        });
+        ConfigReport {
+            active_revision: snapshot.revision,
+            active_config: snapshot.active,
+            trial_job_id: snapshot.pending.map(|candidate| candidate.id),
+            trial,
+            last_trial,
+        }
+    }
+
     fn queue(&mut self, snapshot: &Snapshot, now: i64) {
         self.confirmed = Some(Plan::new(&snapshot.active, snapshot.revision));
         self.restored_expired = false;
@@ -416,12 +462,7 @@ fn execute(
             runtime.queue(&s, time);
             Ok(Value::Null)
         }
-        "config" => serde_json::to_value(ConfigReport {
-            active_revision: s.revision,
-            active_config: s.active,
-            trial_job_id: s.pending.map(|p| p.id),
-        })
-        .map_err(|_| "storage"),
+        "config" => serde_json::to_value(runtime.report(s, time)).map_err(|_| "storage"),
         "job" => job(&s, id),
         "start" => {
             let mut obj: Value = serde_json::from_slice(data).map_err(|_| "invalid_config")?;
@@ -504,8 +545,10 @@ pub fn settings_permit(unit: u8, function: u8, first: u16, last: u16) -> bool {
 }
 
 #[cfg(test)]
-mod lock_tests {
-    use super::Access;
+mod tests {
+    use super::{
+        Access, Config, ConfigTrialOutcomeState, ConfigTrialState, Runtime, Schedule, Snapshot,
+    };
     use core::sync::atomic::{AtomicBool, Ordering};
 
     static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -518,6 +561,50 @@ mod lock_tests {
     #[no_mangle]
     extern "C" fn settings_unlock() {
         assert!(LOCKED.swap(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn reports_only_applied_candidates_and_completed_rollbacks() {
+        let active = Config::bench("relay.test", 443);
+        let mut snapshot = Snapshot::new(active.clone());
+        let mut runtime = Runtime {
+            schedule: Schedule::new(),
+            installed: None,
+            healthy: true,
+            trial: None,
+            confirmed: None,
+            restored_expired: false,
+        };
+        snapshot.start(0, "trial", active).unwrap();
+        runtime.queue(&snapshot, 0);
+        let trial = runtime.report(snapshot.clone(), 0).trial.unwrap();
+        assert_eq!(trial.config_revision, 1);
+        assert_eq!(trial.remaining_seconds, 90);
+        assert!(matches!(trial.state, ConfigTrialState::Applying));
+
+        runtime.schedule.applied();
+        let trial = runtime.report(snapshot.clone(), 500_000).trial.unwrap();
+        assert!(matches!(
+            trial.state,
+            ConfigTrialState::AwaitingConfirmation
+        ));
+        let trial = runtime.report(snapshot.clone(), 90_000_000).trial.unwrap();
+        assert_eq!(trial.remaining_seconds, 0);
+        assert!(matches!(trial.state, ConfigTrialState::Reverting));
+
+        snapshot.finish("trial", "rolled_back").unwrap();
+        runtime.queue(&snapshot, 90_000_000);
+        assert!(runtime
+            .report(snapshot.clone(), 90_000_000)
+            .last_trial
+            .is_none());
+        runtime.schedule.applied();
+        let report = runtime.report(snapshot, 91_000_000);
+        assert_eq!(report.active_revision, 0);
+        let outcome = report.last_trial.unwrap();
+        assert_eq!(outcome.job_id, "trial");
+        assert_eq!(outcome.config_revision, 1);
+        assert!(matches!(outcome.state, ConfigTrialOutcomeState::RolledBack));
     }
 
     #[test]
