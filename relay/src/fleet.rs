@@ -1,4 +1,4 @@
-use crate::{registry::Registry, Error};
+use crate::{ClientTrust, Error, Registry};
 use axum::{
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -32,6 +32,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio_rustls::rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use uuid::Uuid;
 
+mod enrollment;
 mod rollout;
 
 #[derive(Clone)]
@@ -91,6 +92,8 @@ pub struct Options {
     release_public_pem: Option<String>,
     console: Option<crate::console::Options>,
     #[serde(default)]
+    enrollment_enabled: bool,
+    #[serde(default)]
     releases: HashMap<String, ArtifactPath>,
 }
 #[derive(Deserialize)]
@@ -134,6 +137,7 @@ pub struct Fleet {
     key: DecodingKey,
     validation: Validation,
     devices: HashMap<Uuid, (String, String)>,
+    enrollment: Option<enrollment::Enrollment>,
 }
 type Shared = Arc<Fleet>;
 
@@ -961,8 +965,9 @@ pub async fn start(
     path: &str,
     cert: &str,
     key: &str,
-    units: &Registry,
+    registry: Registry,
     sessions: crate::Sessions,
+    verifier: ClientTrust,
 ) -> Result<Shared, Error> {
     let opts: Options = serde_json::from_slice(&fs::read(path)?)?;
     let db = Connection::open(&opts.database)?;
@@ -974,6 +979,9 @@ pub async fn start(
        UPDATE devices SET status=json_set(status,'$.link','offline');
        UPDATE jobs SET state='unknown_outcome' WHERE state='applying';")?;
     rollout::init(&db)?;
+    if opts.enrollment_enabled {
+        enrollment::init(&db)?;
+    }
     let has_durable_dispatch: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='durable_dispatch')",
         [],
@@ -986,13 +994,16 @@ pub async fn start(
         )?;
     }
     let mut devices = HashMap::new();
-    for u in units.entries() {
-        devices.insert(u.device_id, (u.organization.clone(), u.serial.clone()));
-        let status = json!({"device_id":u.device_id,"serial":u.serial,"fw_version":"unknown","hw_revision":"unknown","link":"offline","observed_at":null,"time_quality":"unknown","ports":{"rs232":empty_port(),"rs485":empty_port()}});
-        db.execute(
-            "INSERT OR IGNORE INTO devices(id,status) VALUES(?,?)",
-            params![u.device_id.to_string(), status.to_string()],
-        )?;
+    {
+        let units = registry.lock().unwrap();
+        for u in units.entries() {
+            devices.insert(u.device_id, (u.organization.clone(), u.serial.clone()));
+            let status = json!({"device_id":u.device_id,"serial":u.serial,"fw_version":"unknown","hw_revision":"unknown","link":"offline","observed_at":null,"time_quality":"unknown","ports":{"rs232":empty_port(),"rs485":empty_port()}});
+            db.execute(
+                "INSERT OR IGNORE INTO devices(id,status) VALUES(?,?)",
+                params![u.device_id.to_string(), status.to_string()],
+            )?;
+        }
     }
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
@@ -1039,6 +1050,9 @@ pub async fn start(
         https_port: listener.local_addr()?.port(),
         sessions,
         devices,
+        enrollment: opts
+            .enrollment_enabled
+            .then_some(enrollment::Enrollment { registry, verifier }),
         db: Mutex::new(db),
         validation,
         key: DecodingKey::from_rsa_pem(&fs::read(opts.issuer_public_pem)?)?,
@@ -1053,6 +1067,11 @@ pub async fn start(
         .route("/api/v1/devices/{id}/jobs", get(list_jobs))
         .route("/api/v1/devices/{id}/jobs/{job}", get(lookup))
         .merge(rollout::routes())
+        .merge(if f.enrollment.is_some() {
+            enrollment::operator_routes()
+        } else {
+            Router::new()
+        })
         .layer(DefaultBodyLimit::max(16384))
         .with_state(f.clone());
     let fleet_api = match opts.console {
@@ -1075,6 +1094,11 @@ pub async fn start(
             post(crate::meter::exchange),
         )
         .route("/device/v1/releases/{release}/image", get(download))
+        .merge(if f.enrollment.is_some() {
+            enrollment::device_routes()
+        } else {
+            Router::new()
+        })
         .layer(DefaultBodyLimit::max(16384))
         .with_state(f.clone());
     let routes = fleet_api.merge(device_api);

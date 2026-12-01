@@ -46,6 +46,7 @@ struct Session {
 }
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
 type Registry = Arc<Mutex<registry::Registry>>;
+type ClientTrust = Arc<dyn rustls::server::danger::ClientCertVerifier>;
 
 fn read_certs(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, Error> {
     Ok(
@@ -54,12 +55,15 @@ fn read_certs(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'stati
     )
 }
 
-fn tls(cert: &str, key: &str, ca: &str) -> Result<TlsAcceptor, Error> {
+fn client_trust(ca: &str) -> Result<ClientTrust, Error> {
     let mut roots = RootCertStore::empty();
     for cert in read_certs(ca)? {
         roots.add(cert)?;
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    Ok(rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?)
+}
+
+fn tls(cert: &str, key: &str, verifier: ClientTrust) -> Result<TlsAcceptor, Error> {
     let key = rustls_pemfile::private_key(&mut BufReader::new(fs::File::open(key)?))?
         .ok_or("missing TLS key")?;
     Ok(Arc::new(
@@ -356,17 +360,30 @@ async fn main() -> Result<(), Error> {
         Err(env::VarError::NotPresent) => false,
         _ => return Err("OGNIVO_REQUIRE_CERT_PINS must be 0 or 1".into()),
     };
-    let units = registry::Registry::load(registry, require_pins)?;
+    #[cfg(unix)]
+    let registry_path = registry;
+    let registry = Arc::new(Mutex::new(registry::Registry::load(
+        registry,
+        require_pins,
+    )?));
     let sessions = Sessions::default();
-    let tls = tls(cert, key, ca)?;
+    let verifier = client_trust(ca)?;
+    let tls = tls(cert, key, verifier.clone())?;
     let fleet = match env::var("OGNIVO_FLEET_CONFIG") {
-        Ok(path) => Some(fleet::start(&path, cert, key, &units, sessions.clone()).await?),
+        Ok(path) => Some(
+            fleet::start(
+                &path,
+                cert,
+                key,
+                registry.clone(),
+                sessions.clone(),
+                verifier,
+            )
+            .await?,
+        ),
         Err(_) => None,
     };
     let listener = TcpListener::bind(listen).await?;
-    #[cfg(unix)]
-    let registry_path = registry;
-    let registry = Arc::new(Mutex::new(units));
     #[cfg(unix)]
     watch_credentials(
         registry_path.clone(),

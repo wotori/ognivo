@@ -442,6 +442,132 @@ paths:
       responses:
         '202': { $ref: '#/components/responses/JobAccepted' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/enrollments:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    get:
+      tags: [Fleet]
+      operationId: listDeviceEnrollments
+      description: До 20 последних заявок устройства. Требует gateway.enroll и включённый сервер зачисления.
+      security: *fleetAccess
+      responses:
+        '200':
+          description: Заявки устройства.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 20
+                    items: { $ref: '#/components/schemas/EnrollmentStatus' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Fleet]
+      operationId: createDeviceEnrollment
+      description: Выдаёт одноразовый код устройства на срок до одного часа. Требует gateway.enroll. Код выдаётся при создании, потерянный код заменяется после отмены текущей заявки.
+      security: *fleetAccess
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expires_at]
+              properties:
+                expires_at: { type: string, format: date-time }
+      responses:
+        '201':
+          description: Одноразовый код для передачи шлюзу.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enrollment_id, claim_token, expires_at]
+                properties:
+                  enrollment_id: { type: string, format: uuid }
+                  claim_token: { type: string, minLength: 43, maxLength: 43 }
+                  expires_at: { type: string, format: date-time }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/enrollments/{enrollmentId}:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+      - $ref: '#/components/parameters/EnrollmentId'
+    get:
+      tags: [Fleet]
+      operationId: getDeviceEnrollment
+      description: Читает состояние, связанный CSR и данные аудита заявки. Требует gateway.enroll.
+      security: *fleetAccess
+      responses:
+        '200': { $ref: '#/components/responses/Enrollment' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Fleet]
+      operationId: revokeDeviceEnrollmentClaim
+      description: Отзывает одноразовый код. Допуск выпущенного сертификата управляется реестром relay. Требует gateway.enroll.
+      security: *fleetAccess
+      responses:
+        '204': { description: Код отозван. }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/enrollments/{enrollmentId}/certificate:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+      - $ref: '#/components/parameters/EnrollmentId'
+    put:
+      tags: [Fleet]
+      operationId: publishDeviceEnrollmentCertificate
+      description: Публикует сертификат после подтверждения его ключа, SAN, доверенной цепочки и допуска в реестре relay. Требует gateway.enroll.
+      security: *fleetAccess
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EnrollmentCertificate' }
+      responses:
+        '200': { $ref: '#/components/responses/Enrollment' }
+        default: { $ref: '#/components/responses/Error' }
+  /device/v1/enroll:
+    servers: *fleet
+    post:
+      tags: [Fleet]
+      operationId: submitDeviceEnrollment
+      description: Принимает одноразовый код и подписанный PKCS#10 для ключа P-256. Повтор тому же ключу возвращает результат до истечения или отзыва кода.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [device_id, claim_token, csr_pem]
+              properties:
+                device_id: { type: string, format: uuid }
+                claim_token: { type: string, minLength: 43, maxLength: 43 }
+                csr_pem: { type: string, maxLength: 4096 }
+      responses:
+        '202':
+          description: Ключ привязан к заявке, ожидается публикация сертификата.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enrollment_id, state]
+                properties:
+                  enrollment_id: { type: string, format: uuid }
+                  state: { const: pending }
+        '200':
+          description: Сертификат устройства и цепочка для клиентского mTLS.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EnrollmentCertificate' }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/rollouts:
     servers: *fleet
     get:
@@ -639,6 +765,11 @@ components:
       type: openIdConnect
       openIdConnectUrl: https://id.example.invalid/.well-known/openid-configuration
   parameters:
+    EnrollmentId:
+      name: enrollmentId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
     RolloutId:
       name: rolloutId
       in: path
@@ -666,6 +797,11 @@ components:
       description: ID запроса в рамках актора и операции. Повтор с другим телом отклоняется.
       schema: { type: string, format: uuid }
   responses:
+    Enrollment:
+      description: Состояние заявки и данные аудита.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/EnrollmentStatus' }
     Rollout:
       description: Кампания, дочерние задания и журнал решений оператора.
       content:
@@ -709,6 +845,27 @@ components:
               code: { type: string }
               detail: { type: string }
   schemas:
+    EnrollmentStatus:
+      type: object
+      required: [enrollment_id, state, expires_at, created_at, created_by, issued_at, issued_by, revoked_at, revoked_by]
+      properties:
+        enrollment_id: { type: string, format: uuid }
+        state: { enum: [unclaimed, pending, issued, expired, revoked] }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string }
+        issued_at: { type: [string, 'null'], format: date-time }
+        issued_by: { type: [string, 'null'] }
+        revoked_at: { type: [string, 'null'], format: date-time }
+        revoked_by: { type: [string, 'null'] }
+        csr_pem: { type: [string, 'null'] }
+    EnrollmentCertificate:
+      type: object
+      additionalProperties: false
+      required: [client_certificate_pem, issuer_chain_pem]
+      properties:
+        client_certificate_pem: { type: string, description: Один открытый сертификат шлюза. }
+        issuer_chain_pem: { type: string, description: Необязательные по составу промежуточные сертификаты для клиентского mTLS. Пустая строка допустима. }
     CreateFirmwareRollout:
       type: object
       additionalProperties: false

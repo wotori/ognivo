@@ -86,6 +86,13 @@ impl Registry {
         Ok(&unit.serial)
     }
 
+    pub fn has_pin(&self, id: Uuid, fingerprint: &Fingerprint) -> bool {
+        self.0
+            .get(&id)
+            .and_then(|unit| unit.client_certificate_sha256.as_ref())
+            .is_some_and(|pins| pins.contains(fingerprint))
+    }
+
     #[cfg(unix)]
     pub fn replace_credentials(&mut self, updated: Self) -> Result<(), Error> {
         if self.0.len() != updated.0.len() {

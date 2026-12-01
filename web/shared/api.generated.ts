@@ -413,6 +413,84 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/devices/{deviceId}/enrollments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+            };
+            cookie?: never;
+        };
+        /** @description До 20 последних заявок устройства. Требует gateway.enroll и включённый сервер зачисления. */
+        get: operations["listDeviceEnrollments"];
+        put?: never;
+        /** @description Выдаёт одноразовый код устройства на срок до одного часа. Требует gateway.enroll. Код выдаётся при создании, потерянный код заменяется после отмены текущей заявки. */
+        post: operations["createDeviceEnrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/devices/{deviceId}/enrollments/{enrollmentId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                enrollmentId: components["parameters"]["EnrollmentId"];
+            };
+            cookie?: never;
+        };
+        /** @description Читает состояние, связанный CSR и данные аудита заявки. Требует gateway.enroll. */
+        get: operations["getDeviceEnrollment"];
+        put?: never;
+        post?: never;
+        /** @description Отзывает одноразовый код. Допуск выпущенного сертификата управляется реестром relay. Требует gateway.enroll. */
+        delete: operations["revokeDeviceEnrollmentClaim"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/devices/{deviceId}/enrollments/{enrollmentId}/certificate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                enrollmentId: components["parameters"]["EnrollmentId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** @description Публикует сертификат после подтверждения его ключа, SAN, доверенной цепочки и допуска в реестре relay. Требует gateway.enroll. */
+        put: operations["publishDeviceEnrollmentCertificate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/device/v1/enroll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Принимает одноразовый код и подписанный PKCS#10 для ключа P-256. Повтор тому же ключу возвращает результат до истечения или отзыва кода. */
+        post: operations["submitDeviceEnrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/rollouts": {
         parameters: {
             query?: never;
@@ -576,6 +654,30 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        EnrollmentStatus: {
+            /** Format: uuid */
+            enrollment_id: string;
+            /** @enum {unknown} */
+            state: "unclaimed" | "pending" | "issued" | "expired" | "revoked";
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: date-time */
+            created_at: string;
+            created_by: string;
+            /** Format: date-time */
+            issued_at: string | null;
+            issued_by: string | null;
+            /** Format: date-time */
+            revoked_at: string | null;
+            revoked_by: string | null;
+            csr_pem?: string | null;
+        };
+        EnrollmentCertificate: {
+            /** @description Один открытый сертификат шлюза. */
+            client_certificate_pem: string;
+            /** @description Необязательные по составу промежуточные сертификаты для клиентского mTLS. Пустая строка допустима. */
+            issuer_chain_pem: string;
+        };
         CreateFirmwareRollout: {
             release_id: string;
             /**
@@ -946,6 +1048,15 @@ export interface components {
         };
     };
     responses: {
+        /** @description Состояние заявки и данные аудита. */
+        Enrollment: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["EnrollmentStatus"];
+            };
+        };
         /** @description Кампания, дочерние задания и журнал решений оператора. */
         Rollout: {
             headers: {
@@ -1002,6 +1113,7 @@ export interface components {
         };
     };
     parameters: {
+        EnrollmentId: string;
         RolloutId: string;
         JobId: string;
         DeviceId: string;
@@ -1557,6 +1669,169 @@ export interface operations {
         };
         responses: {
             202: components["responses"]["JobAccepted"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listDeviceEnrollments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Заявки устройства. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["EnrollmentStatus"][];
+                    };
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    createDeviceEnrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: date-time */
+                    expires_at: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Одноразовый код для передачи шлюзу. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uuid */
+                        enrollment_id: string;
+                        claim_token: string;
+                        /** Format: date-time */
+                        expires_at: string;
+                    };
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getDeviceEnrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                enrollmentId: components["parameters"]["EnrollmentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["Enrollment"];
+            default: components["responses"]["Error"];
+        };
+    };
+    revokeDeviceEnrollmentClaim: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                enrollmentId: components["parameters"]["EnrollmentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Код отозван. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    publishDeviceEnrollmentCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                deviceId: components["parameters"]["DeviceId"];
+                enrollmentId: components["parameters"]["EnrollmentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollmentCertificate"];
+            };
+        };
+        responses: {
+            200: components["responses"]["Enrollment"];
+            default: components["responses"]["Error"];
+        };
+    };
+    submitDeviceEnrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    device_id: string;
+                    claim_token: string;
+                    csr_pem: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Сертификат устройства и цепочка для клиентского mTLS. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollmentCertificate"];
+                };
+            };
+            /** @description Ключ привязан к заявке, ожидается публикация сертификата. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uuid */
+                        enrollment_id: string;
+                        /** @constant */
+                        state: "pending";
+                    };
+                };
+            };
             default: components["responses"]["Error"];
         };
     };
