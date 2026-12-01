@@ -335,10 +335,14 @@ pub(crate) mod tests {
         })
     }
 
-    pub(crate) fn stream_burst(input: &[u8], test: impl FnOnce(&Socket)) -> Vec<u8> {
+    pub(crate) fn stream_burst(
+        input: &[u8],
+        read_limit: usize,
+        test: impl FnOnce(&Socket),
+    ) -> Vec<u8> {
         SOCKET.with_borrow_mut(|socket| {
             socket.incoming.extend(input);
-            socket.read_limit = Some(input.len());
+            socket.read_limit = Some(read_limit);
         });
         test(&Socket(1));
         SOCKET.with_borrow_mut(|socket| {

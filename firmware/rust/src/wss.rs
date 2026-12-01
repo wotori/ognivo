@@ -14,8 +14,10 @@ use gateway_protocol::wss::{
 };
 
 use crate::{
-    channels::Channels, commands, identity, ota, reports::DeviceSnapshot, rotation, serial_io,
-    settings, telemetry, time_bootstrap,
+    channels::{Channels, Sample},
+    commands, identity, ota,
+    reports::DeviceSnapshot,
+    rotation, serial_io, settings, telemetry, time_bootstrap,
 };
 use transport::Transport;
 
@@ -258,6 +260,10 @@ impl ActiveSession<'_> {
             }
             if !(0..2).all(|index| {
                 self.channels.sample(index).is_none_or(|sample| {
+                    if matches!(sample, Sample::Interrupted(_)) && !self.config.serial_interruptions
+                    {
+                        return true;
+                    }
                     self.transport
                         .send(sample.encode(PacketId::new().as_str(), &self.id, limit))
                 })

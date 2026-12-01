@@ -44,7 +44,7 @@ struct Session {
     serial_chunk_bytes: usize,
     stop: watch::Sender<bool>,
     work: tokio::sync::mpsc::Sender<meter::Operation>,
-    samples: tokio::sync::broadcast::Sender<Value>,
+    samples: tokio::sync::broadcast::Sender<meter::StreamEvent>,
     download: Option<fleet::DownloadGrant>,
 }
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
@@ -203,6 +203,7 @@ async fn serve(
         desired_config_revision: revision,
         telemetry: fleet.is_some(),
         router_vpn: vpn,
+        serial_interruptions: true,
     };
     let session_id = generation.to_string();
     let welcome = wss::encode(
@@ -302,7 +303,13 @@ async fn serve(
                             }
                             "serial.data"=>{
                                 frame.validate_relay_input(serial_chunk_bytes).map_err(|_|"invalid serial data")?;
-                                let _=samples.send(serde_json::from_str(frame.body.get())?);
+                                let _=samples.send(meter::StreamEvent::Data(serde_json::from_str(frame.body.get())?));
+                                vec![]
+                            },
+                            "serial.interrupted"=>{
+                                frame.validate_relay_input(serial_chunk_bytes).map_err(|_|"invalid serial interruption")?;
+                                let channel: wss::serial::Channel<'_>=serde_json::from_str(frame.body.get())?;
+                                let _=samples.send(meter::StreamEvent::Interrupted(Uuid::parse_str(channel.channel_id)?));
                                 vec![]
                             },
                             "serial.opened"|"serial.result"|"serial.closed"|"error"=>{

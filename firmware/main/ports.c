@@ -57,15 +57,6 @@ void port_modbus_reply(int p)
     portEXIT_CRITICAL(&stats_lock);
 }
 
-static void count_read(int p, int received)
-{
-    uint64_t stamp = diagnostic_stamp();
-    portENTER_CRITICAL(&stats_lock);
-    stats[p].rx += received;
-    stats[p].last_rx = stamp;
-    portEXIT_CRITICAL(&stats_lock);
-}
-
 bool port_busy(int p){return lock[p] && xSemaphoreGetMutexHolder(lock[p])!=NULL;}
 port_stats_t port_stats(int p)
 {
@@ -91,10 +82,49 @@ typedef struct {
     line_t line;
     int result;
 } port_request_t;
-typedef struct { QueueHandle_t requests; SemaphoreHandle_t completed; line_t line; } port_worker_t;
+typedef struct {
+    QueueHandle_t requests;
+    SemaphoreHandle_t completed;
+    line_t line;
+    uint64_t flushed_overruns;
+} port_worker_t;
 static port_worker_t workers[3];
 
 extern bool ognivo_port_write_fits(const line_t *line, size_t len);
+
+static bool flush_uart(int p, port_worker_t *worker)
+{
+    portENTER_CRITICAL(&stats_lock);
+    uint64_t overruns = stats[p].overruns;
+    portEXIT_CRITICAL(&stats_lock);
+    if (uart_flush_input(p) != ESP_OK) return false;
+    // A new event during the flush is still pending for the next read.
+    worker->flushed_overruns = overruns;
+    return true;
+}
+
+static int read_uart(int p, port_worker_t *worker, const port_request_t *request)
+{
+    portENTER_CRITICAL(&stats_lock);
+    bool clean = worker->flushed_overruns == stats[p].overruns;
+    portEXIT_CRITICAL(&stats_lock);
+    int received = clean
+        ? uart_read_bytes(p, request->read, request->size, pdMS_TO_TICKS(request->wait_ms))
+        : -1;
+    uint64_t stamp = received > 0 ? diagnostic_stamp() : 0;
+    portENTER_CRITICAL(&stats_lock);
+    clean = worker->flushed_overruns == stats[p].overruns;
+    if (clean && received > 0) {
+        stats[p].rx += received;
+        stats[p].last_rx = stamp;
+    }
+    portEXIT_CRITICAL(&stats_lock);
+    if (!clean) {
+        flush_uart(p, worker);
+        return -1;
+    }
+    return received;
+}
 
 static int write_uart(int p, const uint8_t *data, size_t size, const line_t *line)
 {
@@ -134,14 +164,13 @@ static void uart_worker(void *arg)
         int result=0;
         switch(request->operation) {
             case IO_READ:
-                result=uart_read_bytes(p,request->read,request->size,pdMS_TO_TICKS(request->wait_ms));
-                if (result > 0) count_read(p, result);
+                result=read_uart(p,worker,request);
                 break;
             case IO_WRITE:
                 result=write_uart(p,request->write,request->size,&worker->line);
                 break;
             case IO_FLUSH:
-                result=uart_flush_input(p)==ESP_OK ? 0 : -1;
+                result=flush_uart(p,worker) ? 0 : -1;
                 break;
             case IO_CONFIGURE:
                 result=configure_uart(p,worker,&request->line);
@@ -384,5 +413,6 @@ void ports_init(void)
         ESP_ERROR_CHECK(worker->requests&&worker->completed ? ESP_OK : ESP_ERR_NO_MEM);
         ESP_ERROR_CHECK(xTaskCreate(uart_worker,p==1?"uart1-io":"uart2-io",4096,(void *)(intptr_t)p,5,NULL)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     }
-    for(int p=1;p<=2;p++)ESP_ERROR_CHECK(xTaskCreate(monitor_uart,p==1?"uart1-events":"uart2-events",2048,(void*)(intptr_t)p,5,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
+    // Prioritize draining driver events ahead of handing reads back to callers.
+    for(int p=1;p<=2;p++)ESP_ERROR_CHECK(xTaskCreate(monitor_uart,p==1?"uart1-events":"uart2-events",2048,(void*)(intptr_t)p,6,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
 }

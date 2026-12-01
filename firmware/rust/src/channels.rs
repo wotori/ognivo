@@ -65,10 +65,13 @@ impl Reply<'_> {
     }
 }
 
-pub struct Sample {
-    channel: [u8; 36],
-    seq: u32,
-    data: String,
+pub enum Sample {
+    Data {
+        channel: [u8; 36],
+        seq: u32,
+        data: String,
+    },
+    Interrupted([u8; 36]),
 }
 
 impl Sample {
@@ -78,20 +81,33 @@ impl Sample {
         session: &str,
         limit: usize,
     ) -> Result<alloc::vec::Vec<u8>, WireError> {
-        let channel_id = core::str::from_utf8(&self.channel).map_err(|_| WireError::Payload)?;
-        wss::encode(
-            "serial.data",
-            id,
-            Some(session),
-            None,
-            Data {
-                channel_id,
-                seq: self.seq,
-                data_b64: &self.data,
-                profile_id: None,
-            },
-            limit,
-        )
+        let channel = match self {
+            Self::Data { channel, .. } | Self::Interrupted(channel) => channel,
+        };
+        let channel_id = core::str::from_utf8(channel).map_err(|_| WireError::Payload)?;
+        match self {
+            Self::Data { seq, data, .. } => wss::encode(
+                "serial.data",
+                id,
+                Some(session),
+                None,
+                Data {
+                    channel_id,
+                    seq: *seq,
+                    data_b64: data,
+                    profile_id: None,
+                },
+                limit,
+            ),
+            Self::Interrupted(_) => wss::encode(
+                "serial.interrupted",
+                id,
+                Some(session),
+                None,
+                Channel { channel_id },
+                limit,
+            ),
+        }
     }
 }
 
@@ -108,10 +124,6 @@ fn now() -> u64 {
 
 fn port(index: usize) -> c_int {
     index as c_int + 1
-}
-
-fn read(index: usize, data: &mut [u8], wait_ms: u32) -> usize {
-    serial_io::read(port(index), data, wait_ms).unwrap_or(0)
 }
 
 fn write(index: usize, data: &[u8]) -> bool {
@@ -327,14 +339,17 @@ impl Channels {
             .filter(|owner| owner.mode == Mode::Raw)?;
         let mut buffer = [0; 512];
         let capacity = self.chunk_limit.min(buffer.len());
-        let count = read(index, &mut buffer[..capacity], 0);
+        let Some(count) = serial_io::read(port(index), &mut buffer[..capacity], 0) else {
+            self.close(index);
+            return Some(Sample::Interrupted(channel.id));
+        };
         self.expire();
         let data = serial::encode_data(&buffer[..count])?;
         let seq = self.ports[index]
             .next_outgoing_seq()
             .and_then(|seq| u32::try_from(seq).ok());
         match seq {
-            Some(seq) if seq != u32::MAX => Some(Sample {
+            Some(seq) if seq != u32::MAX => Some(Sample::Data {
                 channel: channel.id,
                 seq,
                 data,

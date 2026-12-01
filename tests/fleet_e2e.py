@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives import hashes,serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from websockets.asyncio.client import connect
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 from bench_fleet import Fleet, https_host
 from bench_fleet_ota import start as start_bench_ota
@@ -41,11 +41,12 @@ def jwt(key,org,scope,expiry=300):
     return (msg+b"."+segment(key.sign(msg,padding.PKCS1v15(),hashes.SHA256()))).decode()
 
 async def exercise_raw_stream(url, device, context, issuer, simulator, session_id, envelope):
-    stream_url = url.replace("https://", "wss://", 1) + f"/{device}/ports/rs232/stream"
+    stream_base = url.replace("https://", "wss://", 1) + f"/{device}/ports"
 
-    def stream(token=None):
+    def stream(token=None, port="rs232"):
         headers = {"Authorization": "Bearer " + token} if token else None
-        return connect(stream_url, ssl=context, additional_headers=headers, proxy=None, open_timeout=5)
+        return connect(f"{stream_base}/{port}/stream", ssl=context, additional_headers=headers,
+                       proxy=None, open_timeout=5)
 
     for token, status in [
         (None, 401),
@@ -110,6 +111,44 @@ async def exercise_raw_stream(url, device, context, issuer, simulator, session_i
         if not fleet_client.done():
             fleet_client.cancel()
         await asyncio.gather(fleet_client, return_exceptions=True)
+
+    async def interrupted_port():
+        async with stream(jwt(issuer, "bench", "gateway.serial.raw")) as socket:
+            try:
+                await asyncio.wait_for(socket.recv(), 5)
+                raise AssertionError("UART fault was delivered as data")
+            except ConnectionClosedError as error:
+                assert error.rcvd and (error.rcvd.code, error.rcvd.reason) == (1011, "uart_read_failed")
+
+    async def unaffected_port():
+        async with stream(jwt(issuer, "bench", "gateway.serial.raw"), "rs485") as socket:
+            assert await asyncio.wait_for(socket.recv(), 5) == b"\x00\xcc"
+
+    faulted = asyncio.create_task(interrupted_port())
+    healthy = None
+    try:
+        opened = await expect_operation("serial.open")
+        assert opened["body"]["port_id"] == "rs232"
+        faulted_channel = opened["body"]["channel_id"]
+        await send("serial.opened", {"channel_id": faulted_channel}, opened)
+        healthy = asyncio.create_task(unaffected_port())
+        opened = await expect_operation("serial.open")
+        assert opened["body"]["port_id"] == "rs485"
+        healthy_channel = opened["body"]["channel_id"]
+        await send("serial.opened", {"channel_id": healthy_channel}, opened)
+
+        await send("serial.interrupted", {"channel_id": faulted_channel})
+        await asyncio.wait_for(faulted, 5)
+        await send("serial.data", {"channel_id": healthy_channel, "seq": 0, "data_b64": "AMw="})
+        closed = await expect_operation("serial.close")
+        assert closed["body"]["channel_id"] == healthy_channel
+        await send("serial.closed", {"channel_id": healthy_channel}, closed)
+        await asyncio.wait_for(healthy, 5)
+    finally:
+        clients = [task for task in (faulted, healthy) if task is not None]
+        for task in clients:
+            task.cancel()
+        await asyncio.gather(*clients, return_exceptions=True)
 
 async def exercise(tmp):
     d=tmp/"unit";device,serial=build(d,"127.0.0.1",8443)
@@ -219,6 +258,7 @@ async def exercise(tmp):
             await ws.send(json.dumps(hello))
             welcome = json.loads(await ws.recv())
             assert welcome["body"]["max_data_chunk_bytes"] == 256
+            assert welcome["body"]["serial_interruptions"] is True
             sid = welcome["session_id"]
             reported=http("GET","/"+device)[1] | {"hw_revision": "bench-1"}
             await ws.send(json.dumps(env("heartbeat",{"status":reported,"config":{"active_revision":0,"active_config":config}})|{"session_id":sid}))

@@ -135,6 +135,8 @@ pub struct Welcome {
     pub telemetry: bool,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub router_vpn: bool,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub serial_interruptions: bool,
     #[serde(default)]
     pub desired_config_revision: u32,
 }
@@ -506,10 +508,10 @@ impl<'a> Frame<'a> {
                     serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
                 data.valid(chunk_limit.min(MAX_CHUNK_BYTES))
             }
-            "serial.opened" | "serial.closed" => {
+            "serial.opened" | "serial.closed" | "serial.interrupted" => {
                 let b: serial::Channel<'_> =
                     serde_json::from_str(raw).map_err(|_| WireError::Payload)?;
-                self.reply_to.is_some() && uuid(b.channel_id)
+                self.reply_to.is_some() == (self.kind != "serial.interrupted") && uuid(b.channel_id)
             }
             "serial.result" => {
                 let b: serial::ResultBody<'_> =
@@ -623,6 +625,31 @@ mod message_tests {
             .is_err());
         assert!(!serial::bounded_base64("AAAAAR==", 4));
     }
+    #[test]
+    fn serial_interruption_is_an_unsolicited_event_for_a_valid_channel() {
+        let id = "90d6dcd0-45d6-45a8-9d84-2ce106341bda";
+        let sid = "42e8aed0-d636-47c5-86a6-497dc8b4f503";
+        let channel_id = "810fc64f-c28c-4a06-97e1-a5eafbe35965";
+        for (reply_to, channel_id, valid) in [
+            (None, channel_id, true),
+            (Some(id), channel_id, false),
+            (None, "not-a-channel", false),
+        ] {
+            let input = encode(
+                "serial.interrupted",
+                id,
+                Some(sid),
+                reply_to,
+                serial::Channel { channel_id },
+                MAX_MESSAGE_BYTES,
+            )
+            .unwrap();
+            let frame = Frame::decode(&input, MAX_MESSAGE_BYTES).unwrap();
+            assert_eq!(frame.validate_relay_input(256).is_ok(), valid);
+            assert!(frame.validate_device_input(256).is_err());
+        }
+    }
+
     #[test]
     fn roundtrips_typed_reports_and_preserves_reply_correlation() {
         use report::{CredentialMode, Heartbeat, JobReport, JobState};

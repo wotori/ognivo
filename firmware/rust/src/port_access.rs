@@ -240,6 +240,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn wss_uart_read_failure_releases_only_the_interrupted_port() {
+        use crate::channels::Sample;
+        use serial_io::tests::{input, Input};
+
+        let _scenario = SCENARIO.lock().unwrap();
+        crate::settings::with_bench_config(|| {
+            let mut channels = Channels::new(2, 256);
+            assert!(matches!(
+                open(&mut channels, LINE_ONE, Port::Rs232, Mode::Raw),
+                Reply::Opened(_)
+            ));
+            assert!(matches!(
+                open(&mut channels, LINE_TWO, Port::Rs485, Mode::Exchange),
+                Reply::Opened(_)
+            ));
+            input([Input::Quiet, Input::Fault]);
+            assert!(channels.sample(0).is_none());
+            assert_eq!(LOCKS.load(Ordering::Relaxed), 0b110);
+            let interrupted = channels.sample(0).unwrap();
+            assert!(
+                matches!(interrupted, Sample::Interrupted(channel) if channel == LINE_ONE.as_bytes())
+            );
+            assert!(channels.sample(0).is_none());
+            assert_eq!(LOCKS.load(Ordering::Relaxed), 0b100);
+            assert!(matches!(
+                channels.handle(Command::Write(raw_write(0))),
+                Reply::Error(ErrorBody { code: "expired" })
+            ));
+            assert!(matches!(
+                open(&mut channels, LINE_ONE, Port::Rs232, Mode::Raw),
+                Reply::Opened(_)
+            ));
+            input([Input::Byte(0x44)]);
+            assert!(matches!(
+                channels.sample(0),
+                Some(Sample::Data { seq: 0, .. })
+            ));
+        });
+        assert_eq!(LOCKS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn wss_rs232_exchange_rejects_partial_and_oversized_replies() {
         use serial_io::tests::{events, input, Event, Input};
 

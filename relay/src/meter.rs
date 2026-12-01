@@ -1,7 +1,7 @@
 //! Разовый обмен опросчика с зарегистрированной линией через действующую сессию.
 use crate::fleet::{Denied, Fleet};
 use axum::{
-    extract::{Path, State},
+    extract::{ws::CloseFrame, Path, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
     Json,
@@ -23,6 +23,13 @@ pub struct Operation {
     pub body: Value,
     pub response: oneshot::Sender<Value>,
 }
+
+#[derive(Clone)]
+pub(crate) enum StreamEvent {
+    Data(Value),
+    Interrupted(Uuid),
+}
+
 async fn request(
     tx: &mpsc::Sender<Operation>,
     kind: &'static str,
@@ -186,7 +193,8 @@ pub async fn stream(
         }
         (s.work.clone(), s.samples.subscribe(), s.serial_chunk_bytes)
     };
-    let channel = Uuid::new_v4().to_string();
+    let channel = Uuid::new_v4();
+    let channel_text = channel.to_string();
     let ttl = (claims.exp - time::OffsetDateTime::now_utc().unix_timestamp()).clamp(0, 60) as u64;
     if ttl < 1 {
         return Err(Denied(401, "token_expired"));
@@ -197,7 +205,7 @@ pub async fn stream(
         json!({"port_id":port,"mode":"raw","channel_id":channel,"lease_ms":ttl*1000}),
     )
     .await?;
-    if opened["type"] != "serial.opened" || opened["body"]["channel_id"] != channel {
+    if opened["type"] != "serial.opened" || opened["body"]["channel_id"] != channel_text {
         return Err(Denied(502, "invalid_channel"));
     }
     let limit = tokio::time::Instant::now() + Duration::from_secs(ttl);
@@ -209,15 +217,26 @@ pub async fn stream(
             message=socket.recv()=>match message{
                 Some(Ok(Message::Binary(bytes))) if !bytes.is_empty() && bytes.len()<=chunk_bytes=>{
                     let sent=request(&tx,"serial.data",json!({"channel_id":channel,"seq":outgoing,"data_b64":STANDARD.encode(&bytes)})).await;
-                    if !sent.is_ok_and(|m|m["type"]=="serial.result"&&m["body"]["status"]=="ok"&&m["body"]["channel_id"]==channel){break;}
+                    if !sent.is_ok_and(|m|m["type"]=="serial.result"&&m["body"]["status"]=="ok"&&m["body"]["channel_id"]==channel_text){break;}
                     outgoing+=1;
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,
                 _=>break,
             },
             sample=samples.recv()=>{
-                let Ok(row)=sample else{break};
-                if row["channel_id"]!=channel{continue;}
+                let row = match sample {
+                    Ok(StreamEvent::Data(row)) if row["channel_id"] == channel_text => row,
+                    Ok(StreamEvent::Interrupted(id)) if id == channel => {
+                        let close = Message::Close(Some(CloseFrame {
+                            code: axum::extract::ws::close_code::ERROR,
+                            reason: "uart_read_failed".into(),
+                        }));
+                        let _ = tokio::time::timeout(Duration::from_secs(3), socket.send(close)).await;
+                        return;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                };
                 if row["seq"].as_u64()!=Some(incoming){break;}
                 let Ok(data)=STANDARD.decode(row["data_b64"].as_str().unwrap_or(""))else{break};
                 if data.is_empty()||data.len()>chunk_bytes{break;}

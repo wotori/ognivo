@@ -462,7 +462,7 @@ mod tests {
         let mut first = feed.subscribe().unwrap();
         let mut second = feed.subscribe().unwrap();
         let mut frame_sizes = Vec::new();
-        let outgoing = crate::tcp::tests::stream_burst(&incoming, |socket| {
+        let outgoing = crate::tcp::tests::stream_burst(&incoming, incoming.len(), |socket| {
             raw_stream(
                 1,
                 socket,
@@ -492,6 +492,36 @@ mod tests {
                 Err(gateway_core::mirror::Gap::Ended)
             );
         }
+    }
+
+    #[test]
+    fn uart_read_fault_discards_the_unfinished_tcp_frame() {
+        let packetizer = Packetizer::new(&RawFrame {
+            max_bytes: 4,
+            ..RawFrame::default()
+        })
+        .unwrap();
+        input([Input::Chunk(vec![1, 2, 3, 4, 5, 6]), Input::Fault]);
+        let outgoing = crate::tcp::tests::stream_burst(&[0, 1], 1, |socket| {
+            raw_stream(
+                1,
+                socket,
+                None,
+                packetizer,
+                |frame| socket.send_all(frame),
+                || true,
+            );
+        });
+        assert_eq!(outgoing, [1, 2, 3, 4]);
+        assert_eq!(
+            events(),
+            [
+                Event::Write(vec![0]),
+                Event::Read(0),
+                Event::Write(vec![1]),
+                Event::Read(0)
+            ]
+        );
     }
 
     #[test]
