@@ -1,5 +1,6 @@
 use crate::{registry::Registry, Error};
 use axum::{
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    fs,
+    fs, io,
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
@@ -133,6 +134,17 @@ pub struct Fleet {
     devices: HashMap<Uuid, (String, String)>,
 }
 type Shared = Arc<Fleet>;
+
+pub(crate) struct DownloadGrant {
+    job: String,
+    release: String,
+    token: Uuid,
+}
+
+pub(crate) struct Dispatch {
+    pub message: Value,
+    pub download: Option<DownloadGrant>,
+}
 fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -302,35 +314,86 @@ impl Fleet {
         tx.commit()?;
         Ok(())
     }
-    pub fn resume_unanswered(&self, id: Uuid) -> Result<(), Error> {
+    pub fn resume_unanswered(&self, id: Uuid, ota_rebind: bool) -> Result<(), Error> {
         self.db.lock().unwrap().execute(
             "UPDATE jobs SET state='queued' WHERE device=? AND durable_dispatch=1
-             AND result IS NULL AND expires>? AND state IN ('applying','unknown_outcome')",
-            params![id.to_string(), now()],
+             AND result IS NULL AND expires>? AND state IN ('applying','unknown_outcome')
+             AND (? OR coalesce(json_extract(request,'$.download_session_bound'),0)=0)",
+            params![id.to_string(), now(), ota_rebind],
         )?;
         Ok(())
     }
 
-    pub fn next(&self, id: Uuid, durable: bool) -> Result<Option<Value>, Error> {
+    pub fn next(
+        &self,
+        id: Uuid,
+        durable: bool,
+        ota_rebind: bool,
+    ) -> Result<Option<Dispatch>, Error> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         tx.execute(
             "UPDATE jobs SET state='expired' WHERE device=? AND state='queued' AND expires<=?",
             params![id.to_string(), now()],
         )?;
-        let row:Option<(String,String,String)>=tx.query_row("SELECT id,wire,request FROM jobs WHERE device=? AND state='queued' AND (durable_dispatch=0 OR ?) AND coalesce(unixepoch(json_extract(request,'$.not_before')),0)<=unixepoch() ORDER BY rowid LIMIT 1",params![id.to_string(),durable],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        let Some((key, wire, raw)) = row else {
+        let row: Option<(String, String, String, bool)> = tx
+            .query_row(
+                "SELECT id,wire,request,durable_dispatch FROM jobs
+             WHERE device=? AND state='queued' AND (durable_dispatch=0 OR ?)
+             AND (? OR coalesce(json_extract(request,'$.download_session_bound'),0)=0)
+             AND coalesce(unixepoch(json_extract(request,'$.not_before')),0)<=unixepoch()
+             ORDER BY rowid LIMIT 1",
+                params![id.to_string(), durable, ota_rebind],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((key, wire, raw, previously_dispatched)) = row else {
             tx.commit()?;
             return Ok(None);
         };
         let mut body: Value = serde_json::from_str(&raw)?;
+        let mut saved = None;
+        let mut download = None;
+        if wire == "ota.start" {
+            let bound = body["download_session_bound"].as_bool() == Some(true)
+                || (!previously_dispatched && ota_rebind);
+            if bound || !previously_dispatched {
+                let release = body["release_id"]
+                    .as_str()
+                    .ok_or("missing queued release")?
+                    .to_owned();
+                let token = Uuid::new_v4();
+                if bound {
+                    let fields = body.as_object_mut().ok_or("invalid queued update")?;
+                    fields.remove("download_token");
+                    fields.remove("https_port");
+                    body["download_session_bound"] = json!(true);
+                    saved = Some(body.to_string());
+                }
+                body["download_token"] = json!(token);
+                body["https_port"] = json!(self.https_port);
+                if !bound {
+                    // Older firmware fingerprints the full body. A replay
+                    // retains its original transport fields and grants no access.
+                    saved = Some(body.to_string());
+                }
+                download = Some(DownloadGrant {
+                    job: key.clone(),
+                    release,
+                    token,
+                });
+            }
+        }
         body["job_id"] = json!(key);
         tx.execute(
-            "UPDATE jobs SET state='applying',durable_dispatch=? WHERE device=? AND id=?",
-            params![durable, id.to_string(), key],
+            "UPDATE jobs SET state='applying',durable_dispatch=?,request=coalesce(?,request) WHERE device=? AND id=?",
+            params![durable, saved, id.to_string(), key],
         )?;
         tx.commit()?;
-        Ok(Some(json!({"v":1,"type":wire,"id":key,"body":body})))
+        Ok(Some(Dispatch {
+            message: json!({"v":1,"type":wire,"id":key,"body":body}),
+            download,
+        }))
     }
     pub fn result(
         &self,
@@ -586,9 +649,11 @@ fn enqueue(
         if unresolved {
             return Err(Denied(409, "update_in_progress"));
         }
-        cmd["manifest_jws"] = json!(artifact.manifest);
-        cmd["https_port"] = json!(f.https_port);
-        cmd["download_token"] = json!(Uuid::new_v4());
+        cmd = json!({"release_id": body["release_id"], "expires_at": body["expires_at"],
+                     "manifest_jws": artifact.manifest});
+        if let Some(not_before) = body.get("not_before") {
+            cmd["not_before"] = not_before.clone();
+        }
     }
     if let Some(tag) = base {
         let rev: u32 = tx.query_row(
@@ -668,23 +733,64 @@ async fn download(State(f): State<Shared>, Path(release): Path<String>, h: Heade
         .and_then(|s| s.strip_prefix("Bearer "))
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or(Denied(401, "release_token_required"))?;
-    let allowed:bool=f.db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE wire='ota.start' AND expires>? AND json_extract(request,'$.release_id')=? AND json_extract(request,'$.download_token')=? AND state IN ('applying','awaiting_image','receiving','unknown_outcome'))",
-        params![now(),release,token.to_string()],|r|r.get(0))?;
-    if !allowed {
-        return Err(Denied(403, "release_denied"));
-    }
+    let (stopped, expires) = {
+        let owners = f.sessions.lock().unwrap();
+        let (device, session, grant) = owners
+            .iter()
+            .find_map(|(id, session)| {
+                let grant = session.download.as_ref()?;
+                (grant.token == token && grant.release == release).then_some((id, session, grant))
+            })
+            .ok_or(Denied(403, "release_denied"))?;
+        let expires: i64 = f.db.lock().unwrap().query_row(
+            "SELECT expires FROM jobs WHERE device=? AND id=? AND wire='ota.start'
+             AND expires>? AND state IN ('applying','awaiting_image','receiving','unknown_outcome')",
+            params![device.to_string(), grant.job, now()], |r| r.get(0),
+        ).optional()?.ok_or(Denied(403, "release_denied"))?;
+        (session.stop.subscribe(), expires)
+    };
     let art = f
         .artifacts
         .get(&release)
         .ok_or(Denied(404, "unknown_release"))?;
     Ok((
         [
-            ("content-type", "application/octet-stream"),
-            ("cache-control", "private, no-store"),
+            ("content-type", "application/octet-stream".to_owned()),
+            ("cache-control", "private, no-store".to_owned()),
+            ("content-length", art.image.len().to_string()),
         ],
-        art.image.clone(),
+        Body::from_stream(release_chunks(art.image.clone(), stopped, expires)),
     )
         .into_response())
+}
+
+fn release_chunks(
+    image: Bytes,
+    stopped: tokio::sync::watch::Receiver<bool>,
+    expires: i64,
+) -> impl futures_util::Stream<Item = io::Result<Bytes>> {
+    // Keep ESP-IDF's fixed content length. If the controlling session ends,
+    // stop generating chunks and let the device reject the incomplete image.
+    futures_util::stream::unfold(
+        (image, 0, stopped),
+        move |(image, start, stopped)| async move {
+            let len = image.len();
+            if start == len {
+                return None;
+            }
+            if *stopped.borrow() || stopped.has_changed().is_err() || now() >= expires {
+                return Some((
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "OTA download authorization ended",
+                    )),
+                    (image, len, stopped),
+                ));
+            }
+            let end = (start + 16 * 1024).min(len);
+            Some((Ok(image.slice(start..end)), (image, end, stopped)))
+        },
+    )
 }
 async fn put_config(
     State(f): State<Shared>,
@@ -956,4 +1062,43 @@ pub async fn start(
         }
     });
     Ok(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use tokio::sync::watch;
+
+    #[tokio::test]
+    async fn image_stream_interrupts_on_revocation_and_disconnect() {
+        for revoked in [true, false] {
+            let (stop, open) = watch::channel(false);
+            let stream = release_chunks(Bytes::from(vec![0; 32 * 1024]), open, i64::MAX);
+            tokio::pin!(stream);
+            assert_eq!(stream.next().await.unwrap().unwrap().len(), 16 * 1024);
+            if revoked {
+                stop.send(true).unwrap();
+            } else {
+                drop(stop);
+            }
+            assert_eq!(
+                stream.next().await.unwrap().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn image_stream_yields_no_bytes_after_deadline() {
+        let (_stop, open) = watch::channel(false);
+        let stream = release_chunks(Bytes::from_static(b"image"), open, now());
+        tokio::pin!(stream);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(stream.next().await.is_none());
+    }
 }

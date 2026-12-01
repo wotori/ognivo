@@ -42,6 +42,7 @@ struct Session {
     stop: watch::Sender<bool>,
     work: tokio::sync::mpsc::Sender<meter::Operation>,
     samples: tokio::sync::broadcast::Sender<Value>,
+    download: Option<fleet::DownloadGrant>,
 }
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
 type Registry = Arc<Mutex<registry::Registry>>;
@@ -153,6 +154,11 @@ async fn serve(
         .capabilities
         .iter()
         .any(|cap| cap == wss::CAP_DURABLE_JOBS);
+    let ota_rebind = durable_jobs
+        && info
+            .capabilities
+            .iter()
+            .any(|cap| cap == wss::CAP_OTA_DOWNLOAD_REBIND);
     let config_trial_report = info
         .capabilities
         .iter()
@@ -201,6 +207,7 @@ async fn serve(
                 stop,
                 work,
                 samples: samples.clone(),
+                download: None,
             },
         ) {
             let _ = old.stop.send(true);
@@ -228,8 +235,8 @@ async fn serve(
                     Some(Message::Text(txt))=>{
                         let frame=wss::Frame::decode(txt.as_bytes(),MAX).map_err(|_|"invalid session envelope")?;
                         frame.in_session(&session_id).map_err(|_|"invalid session id")?;
-                        let response={let owners=sessions.lock().unwrap();
-                        if owners.get(&id).is_none_or(|s|s.generation!=generation){return Err("superseded session".into());}
+                        let response={let mut owners=sessions.lock().unwrap();
+                        let owner = owners.get_mut(&id).filter(|s|s.generation==generation).ok_or("superseded session")?;
                         match frame.kind {
                             "heartbeat"|"status"=>{
                                 let heartbeat=frame.heartbeat::<Value>().map_err(|_|"invalid heartbeat")?;
@@ -243,10 +250,14 @@ async fn serve(
                                         f.observe(id,status,heartbeat.config)?;
                                     }
                                     if resume_jobs {
-                                        f.resume_unanswered(id)?;
+                                        f.resume_unanswered(id,ota_rebind)?;
                                         resume_jobs = false;
                                     }
-                                    if let Some(mut cmd)=f.next(id,durable_jobs)?{cmd["session_id"]=json!(generation);messages.push(cmd);}
+                                    if let Some(mut delivery)=f.next(id,durable_jobs,ota_rebind)?{
+                                        if delivery.message["type"]=="ota.start"{owner.download=delivery.download;}
+                                        delivery.message["session_id"]=json!(generation);
+                                        messages.push(delivery.message);
+                                    }
                                 }
                                 messages
                             }

@@ -165,6 +165,17 @@ async def exercise(tmp):
         except urllib.error.HTTPError as e:
             r=e
         with r:return r.status,json.loads(r.read())
+    def fetch_image(token):
+        route = url.removesuffix("/api/v1/devices") + f"/device/v1/releases/{release_id}/image"
+        req = urllib.request.Request(route, headers={"Authorization": "Bearer " + token})
+        try:
+            response = urllib.request.urlopen(req, context=context, timeout=4)
+        except urllib.error.HTTPError as error:
+            return error.code
+        with response:
+            assert int(response.headers["Content-Length"]) == image.stat().st_size
+            assert response.read() == image.read_bytes()
+            return response.status
     try:
         assert http("GET","")[0]==200 and len(http("GET","")[1]["items"])==1
         assert http("GET","",token=jwt(issuer,"other","gateway.read"))[1]["items"]==[]
@@ -256,16 +267,9 @@ async def exercise(tmp):
             await ws.send(json.dumps(env("heartbeat",{"status":reported})|{"session_id":sid}))
             assert json.loads(await ws.recv())["type"]=="status"
             job=json.loads(await ws.recv());assert job["type"]=="ota.start" and job["id"]==update
-            route=url.removesuffix("/api/v1/devices")+"/device/v1/releases/"+release_id+"/image"
-            for access,expect in [(str(uuid.uuid4()),403),(job["body"]["download_token"],200)]:
-                req=urllib.request.Request(route,headers={"Authorization":"Bearer "+access})
-                try:
-                    result=urllib.request.urlopen(req,context=context,timeout=4)
-                except urllib.error.HTTPError as e:
-                    result=e
-                with result:
-                    assert result.status==expect
-                    if expect==200: assert result.read()==image.read_bytes()
+            assert fetch_image(str(uuid.uuid4())) == 403
+            legacy_download = job["body"]["download_token"]
+            assert fetch_image(legacy_download) == 200
             async def report_ota(job_id, **status):
                 report = {"job_id": job_id, **status}
                 await ws.send(json.dumps(env("heartbeat", {"firmware_job": report}) | {"session_id": sid}))
@@ -279,6 +283,7 @@ async def exercise(tmp):
                        "active_slot": "ota_1", "applied_version": version}
             completed = 200, {"job_id": update, "kind": "firmware_update", **success}
             assert await report_ota(update, **success) == completed
+            assert fetch_image(legacy_download) == 403
             assert await report_ota(update, state="receiving", progress_percent=82) == completed
 
             failed_update = str(uuid.uuid4())
@@ -338,10 +343,12 @@ async def exercise(tmp):
             assert json.loads(await ws.recv())["type"] == "status"
             assert json.loads(await ws.recv())["id"] == legacy_job
 
-        async def ready(ws, durable, trial_report=False):
+        async def ready(ws, durable, trial_report=False, ota_rebind=False):
             capabilities = ["remote_config", "durable_jobs"] if durable else ["remote_config"]
             if trial_report:
                 capabilities.append("config_trial_report")
+            if ota_rebind:
+                capabilities.append("ota_download_rebind")
             handshake = hello | {"id": str(uuid.uuid4()),
                                  "body": hello["body"] | {"capabilities": capabilities}}
             await ws.send(json.dumps(handshake))
@@ -487,12 +494,35 @@ async def exercise(tmp):
         options.write_text(json.dumps(fleet_options))
         p,url,wsurl=start()
         assert http("GET", release_path, token=update_token) == (200, {"items": []})
+        revoked_update = str(uuid.uuid4())
         assert http("POST", f"/{device}/updates", update_body, update_token,
-                    {"Idempotency-Key": str(uuid.uuid4())})[0] == 202
+                    {"Idempotency-Key": revoked_update})[0] == 202
+
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as current:
+            await ready(current, durable=True, ota_rebind=True)
+            first = json.loads(await current.recv())
+            assert first["type"] == "ota.start" and first["id"] == revoked_update
+            assert first["body"]["download_session_bound"] is True
+            old_token = first["body"]["download_token"]
+            assert fetch_image(old_token) == 200
+
+            # A downgraded client cannot receive or reauthorize this update.
+            async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as legacy:
+                await ready(legacy, durable=True)
+                await asyncio.wait_for(current.wait_closed(), 3)
+                await expect_idle(legacy)
+                assert fetch_image(old_token) == 403
 
         async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
-            await ws.send(json.dumps(hello | {"id": str(uuid.uuid4())}))
-            sid = json.loads(await ws.recv())["session_id"]
+            sid = await ready(ws, durable=True, ota_rebind=True)
+            redelivered = json.loads(await ws.recv())
+            new_token = redelivered["body"]["download_token"]
+            assert new_token != old_token
+            assert redelivered == first | {
+                "session_id": sid, "body": first["body"] | {"download_token": new_token},
+            }
+            assert fetch_image(old_token) == 403
+            assert fetch_image(new_token) == 200
             await ws.send(json.dumps(env("heartbeat", {"status": reported}) | {"session_id": sid}))
             assert json.loads(await ws.recv())["type"] == "status"
             assert http("GET", f"/{device}")[1]["link"] == "online"
@@ -504,6 +534,7 @@ async def exercise(tmp):
             candidate.replace(registry)
             p.send_signal(signal.SIGHUP)
             await asyncio.wait_for(ws.wait_closed(), 3)
+            assert fetch_image(new_token) == 403
             for _ in range(20):
                 if http("GET", f"/{device}")[1]["link"] == "offline":
                     break
@@ -515,4 +546,4 @@ async def exercise(tmp):
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as d:asyncio.run(exercise(Path(d)))
-    print("Fleet HTTPS/WSS, JWT, tenant permissions, raw stream, config trials, OTA, diagnostics, job history, release catalogue and durable replay passed")
+    print("Fleet HTTPS/WSS, JWT, tenant permissions, raw stream, config trials, session-bound OTA, diagnostics, job history, release catalogue and durable replay passed")

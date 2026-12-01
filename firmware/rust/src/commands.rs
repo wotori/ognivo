@@ -50,7 +50,7 @@ pub fn run(frame: &Frame<'_>, job: RemoteJob<'_>, relay_host: &CStr) -> JobRepor
     else {
         return rejected(id, JobState::Expired, "deadline");
     };
-    let Some(request) = journal_request(frame, expires) else {
+    let Some(request) = journal_request(frame, expires, job.download_session_bound) else {
         return rejected(id, JobState::Failed, "invalid_job");
     };
     // The relay task serializes dispatch and commits the reservation before
@@ -79,10 +79,25 @@ pub fn run(frame: &Frame<'_>, job: RemoteJob<'_>, relay_host: &CStr) -> JobRepor
     }
 }
 
-fn journal_request(frame: &Frame<'_>, expires: i64) -> Option<Request> {
+fn journal_payload(frame: &Frame<'_>, download_session_bound: bool) -> Option<alloc::vec::Vec<u8>> {
     let mut body: Value = serde_json::from_str(frame.body.get()).ok()?;
+    if download_session_bound {
+        // A retry carries a fresh transport grant. The release, signed manifest
+        // and deadline still belong to the immutable application command.
+        let fields = body.as_object_mut()?;
+        fields.remove("download_token");
+        fields.remove("https_port");
+    }
     body.sort_all_objects();
-    let encoded = serde_json::to_vec(&(frame.kind, body)).ok()?;
+    serde_json::to_vec(&(frame.kind, body)).ok()
+}
+
+fn journal_request(
+    frame: &Frame<'_>,
+    expires: i64,
+    download_session_bound: bool,
+) -> Option<Request> {
+    let encoded = journal_payload(frame, download_session_bound)?;
     let mut fingerprint = [0; 32];
     if unsafe { mbedtls_sha256(encoded.as_ptr(), encoded.len(), fingerprint.as_mut_ptr(), 0) } != 0
     {
@@ -136,6 +151,40 @@ fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr) -> JobReport {
 mod tests {
     use super::*;
     use gateway_protocol::wss::report::{Diagnostic, Level, DIAGNOSTIC_CODES};
+
+    #[test]
+    fn session_bound_ota_replays_with_new_transport_and_same_signed_release() {
+        fn payload(token: &str, port: u16, manifest: &str, bound: bool) -> alloc::vec::Vec<u8> {
+            let id = "12345678-0000-4000-8000-000000000001";
+            let mut body = serde_json::json!({
+                "job_id": id, "release_id": "pilot", "manifest_jws": manifest,
+                "expires_at": "2027-01-01T00:00:00Z", "download_token": token, "https_port": port,
+            });
+            if bound {
+                body["download_session_bound"] = serde_json::json!(true);
+            }
+            let wire = serde_json::json!({"v": 1, "id": id, "type": "ota.start", "body": body});
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            let frame = Frame::decode(&bytes, gateway_protocol::wss::MAX_MESSAGE_BYTES).unwrap();
+            let command = frame.remote_job().unwrap();
+            journal_payload(&frame, command.download_session_bound).unwrap()
+        }
+
+        const FIRST: &str = "12345678-0000-4000-8000-000000000002";
+        const NEXT: &str = "12345678-0000-4000-8000-000000000003";
+        assert_eq!(
+            payload(FIRST, 443, "signed-a", true),
+            payload(NEXT, 8443, "signed-a", true)
+        );
+        assert_ne!(
+            payload(FIRST, 443, "signed-a", true),
+            payload(NEXT, 8443, "signed-b", true)
+        );
+        assert_ne!(
+            payload(FIRST, 443, "signed-a", false),
+            payload(NEXT, 8443, "signed-a", false)
+        );
+    }
 
     #[test]
     fn support_job_fits_the_durable_command_journal() {

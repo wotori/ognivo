@@ -2,6 +2,7 @@
 pub use crate::PROTOCOL_VERSION as VERSION;
 pub const CAP_DURABLE_JOBS: &str = "durable_jobs";
 pub const CAP_CONFIG_TRIAL_REPORT: &str = "config_trial_report";
+pub const CAP_OTA_DOWNLOAD_REBIND: &str = "ota_download_rebind";
 pub const MAX_MESSAGE_BYTES: usize = 16_384;
 pub const MAX_CHUNK_BYTES: usize = 4096;
 pub const MAX_OPEN_CHANNELS: usize = 2;
@@ -136,6 +137,7 @@ pub enum Port {
 pub struct RemoteJob<'a> {
     pub expires_at: &'a str,
     pub command: RemoteCommand<'a>,
+    pub download_session_bound: bool,
 }
 
 pub enum RemoteCommand<'a> {
@@ -170,6 +172,8 @@ struct Job<'a> {
     release_id: Option<&'a str>,
     manifest_jws: Option<&'a str>,
     download_token: Option<&'a str>,
+    #[serde(default)]
+    download_session_bound: bool,
     https_port: Option<u16>,
 }
 
@@ -347,6 +351,7 @@ impl<'a> Frame<'a> {
         };
         Ok(RemoteJob {
             expires_at: job.expires_at,
+            download_session_bound: self.kind == "ota.start" && job.download_session_bound,
             command,
         })
     }

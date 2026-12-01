@@ -10,7 +10,7 @@ use gateway_protocol::{
             DeviceStatus, Link, PortState, PortStatus, PortStatuses, SupportDiagnostics,
             SupportPort, SupportSlot, TimeQuality,
         },
-        Hello, Port, CAP_CONFIG_TRIAL_REPORT, CAP_DURABLE_JOBS, VERSION,
+        Hello, Port, CAP_CONFIG_TRIAL_REPORT, CAP_DURABLE_JOBS, CAP_OTA_DOWNLOAD_REBIND, VERSION,
     },
     MODEL,
 };
@@ -179,6 +179,7 @@ impl DeviceSnapshot {
                 "telemetry",
                 CAP_DURABLE_JOBS,
                 CAP_CONFIG_TRIAL_REPORT,
+                CAP_OTA_DOWNLOAD_REBIND,
             ]
             .into_iter()
             .map(String::from)
