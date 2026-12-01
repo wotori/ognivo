@@ -48,6 +48,12 @@ def read_image(path):
     }
 
 
+class HttpStatus(ValueError):
+    def __init__(self, method, path, status):
+        super().__init__(f"{method} {path} returned HTTP {status}")
+        self.status = status
+
+
 class Gateway:
     def __init__(self, host, ca):
         context = ssl.create_default_context(cafile=str(ca))
@@ -71,7 +77,7 @@ class Gateway:
         response = self.connection.getresponse()
         value = response.read(16385)
         if response.status != status:
-            raise ValueError(f"{method} {path} returned HTTP {response.status}")
+            raise HttpStatus(method, path, response.status)
         if len(value) > 16384:
             raise ValueError(f"{path} returned an oversized response")
         return (json.loads(value) if value else None), response.headers
@@ -122,12 +128,22 @@ def raw(transaction, connection):
         raise ValueError("RS-232 loopback returned different bytes")
 
 
+class ModbusException(ValueError):
+    def __init__(self, code):
+        super().__init__(f"SHT30 returned Modbus exception 0x{code:02x}")
+        self.code = code
+
+
 def sht30(transaction, connection):
     connection.sendall(struct.pack(">HHHBBHH", transaction, 0, 6, 1, 4, 0, 2))
     header = read_exact(connection, 6)
-    if struct.unpack(">HHH", header) != (transaction, 0, 7):
+    received_transaction, protocol, length = struct.unpack(">HHH", header)
+    if (received_transaction, protocol) != (transaction, 0) or length not in (3, 7):
         raise ValueError("Modbus TCP reply has the wrong transaction, protocol or length")
-    if read_exact(connection, 7)[:3] != b"\x01\x04\x04":
+    body = read_exact(connection, length)
+    if length == 3 and body[:2] == b"\x01\x84":
+        raise ModbusException(body[2])
+    if length != 7 or body[:3] != b"\x01\x04\x04":
         raise ValueError("SHT30 reply must contain two input registers from Unit ID 1")
 
 
@@ -171,6 +187,7 @@ def snapshot(gateway, expected):
         raise ValueError("configuration must be confirmed and stable")
     return {
         "device": fingerprint(uuid.UUID(status["device_id"]).bytes),
+        "hw_revision": status["hw_revision"],
         "slot": status["active_slot"],
         "revision": revision,
         "config": fingerprint(json.dumps(config["active_config"], sort_keys=True).encode()),

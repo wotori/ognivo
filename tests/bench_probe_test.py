@@ -71,6 +71,11 @@ class BenchProbeTest(unittest.TestCase):
         bench_probe.sht30(5, socket)
         socket.sendall.assert_called_once_with(struct.pack(">HHHBBHH", 5, 0, 6, 1, 4, 0, 2))
 
+        socket.recv.side_effect = [struct.pack(">HHH", 5, 0, 3), b"\x01\x84\x0a"]
+        with self.assertRaises(bench_probe.ModbusException) as result:
+            bench_probe.sht30(5, socket)
+        self.assertEqual(result.exception.code, 0x0a)
+
         socket.recv.side_effect = [struct.pack(">HHH", 6, 0, 7)]
         with self.assertRaisesRegex(ValueError, "wrong transaction"):
             bench_probe.sht30(5, socket)
