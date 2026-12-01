@@ -5,7 +5,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use gateway_protocol::wss::Port;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_CONNECTIONS: usize = 8;
+pub const MAX_CONNECTIONS: usize = gateway_protocol::wss::MAX_TCP_PROFILES;
+pub const MAX_WAKE_SECONDS: i64 = 300;
 pub const MAX_DIRECT_SOCKETS: u8 = 8;
 pub const MAX_ADDRESSES: usize = 8;
 pub const MAX_RAW_FRAME: usize = 1024;
@@ -292,6 +293,102 @@ pub(crate) fn fits_socket_budget(profiles: &[Connection]) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+struct Wake {
+    utc_until: i64,
+    tick_until_us: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WakeError {
+    Unavailable,
+    Deadline,
+    Busy,
+}
+
+pub struct Wakes([Option<Wake>; MAX_CONNECTIONS]);
+
+impl Default for Wakes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Wakes {
+    pub const fn new() -> Self {
+        Self([None; MAX_CONNECTIONS])
+    }
+
+    pub fn active(&self, index: usize, utc: i64, tick_us: i64) -> bool {
+        self.0
+            .get(index)
+            .copied()
+            .flatten()
+            .is_some_and(|wake| utc < wake.utc_until && tick_us < wake.tick_until_us)
+    }
+
+    pub fn accept(
+        &mut self,
+        profiles: &[Connection],
+        index: usize,
+        utc: i64,
+        tick_us: i64,
+        until: i64,
+    ) -> Result<(), WakeError> {
+        if profiles.len() > MAX_CONNECTIONS || !profiles.get(index).is_some_and(|p| p.enabled) {
+            return Err(WakeError::Unavailable);
+        }
+        let seconds = until.saturating_sub(utc);
+        if !(1..=MAX_WAKE_SECONDS).contains(&seconds) {
+            return Err(WakeError::Deadline);
+        }
+        let next = Wake {
+            utc_until: until,
+            tick_until_us: tick_us.saturating_add(seconds * 1_000_000),
+        };
+        if self.0[index].is_some_and(|previous| previous.utc_until >= until) {
+            return if self.active(index, utc, tick_us) {
+                Ok(())
+            } else {
+                Err(WakeError::Deadline)
+            };
+        }
+
+        // Over the requested interval a schedule can only add connections at a UTC hour boundary.
+        let next_hour = utc.saturating_add(3600 - utc.rem_euclid(3600));
+        for time in [utc, next_hour].into_iter().filter(|time| *time < until) {
+            let mut sockets = 0usize;
+            let mut raw_ports = 0u8;
+            for (slot, profile) in profiles.iter().enumerate() {
+                let requested_here = slot == index;
+                let was_awake = self.active(slot, utc, tick_us)
+                    && self.0[slot].is_some_and(|wake| wake.utc_until > time);
+                if !profile.enabled
+                    || !(requested_here || was_awake || profile.scheduled(Some(time)))
+                {
+                    continue;
+                }
+                sockets += usize::from(profile.socket_cost());
+                if profile.protocol == Protocol::Raw {
+                    let bit = match profile.port {
+                        Port::Rs232 => 1,
+                        Port::Rs485 => 2,
+                    };
+                    if raw_ports & bit != 0 {
+                        return Err(WakeError::Busy);
+                    }
+                    raw_ports |= bit;
+                }
+            }
+            if sockets > usize::from(MAX_DIRECT_SOCKETS) {
+                return Err(WakeError::Busy);
+            }
+        }
+        self.0[index] = Some(next);
+        Ok(())
+    }
+}
+
 /// Covers the overlap while profiles from the old schedule or revision close.
 #[derive(Default)]
 pub struct SocketBudget(AtomicU8);
@@ -534,6 +631,70 @@ mod tests {
         assert!(config.valid());
         config.connections.push(profile);
         assert!(!config.valid());
+    }
+
+    #[test]
+    fn wake_is_bounded_and_respects_the_next_scheduled_uart_owner() {
+        let mut on_demand = raw();
+        on_demand.utc_hours = alloc::vec![10];
+        let mut scheduled = raw();
+        scheduled.utc_hours = alloc::vec![8];
+        let profiles = [on_demand, scheduled];
+        let utc = 8 * 3600 - 60;
+        let mut wakes = Wakes::new();
+        assert_eq!(
+            wakes.accept(&profiles, 0, utc, 0, utc + 61),
+            Err(WakeError::Busy)
+        );
+        assert_eq!(wakes.accept(&profiles, 0, utc, 0, utc + 60), Ok(()));
+        assert!(wakes.active(0, utc + 1, 59_000_000));
+        assert_eq!(
+            wakes.accept(&profiles, 0, utc + 1, 59_000_000, utc + 60),
+            Ok(())
+        );
+        assert!(!wakes.active(0, utc + 1, 60_000_000));
+        assert_eq!(
+            wakes.accept(&profiles, 0, utc + 1, 60_000_000, utc + 60),
+            Err(WakeError::Deadline),
+        );
+        assert!(!wakes.active(0, utc + 60, 1_000_000));
+        assert_eq!(
+            wakes.accept(&profiles, 1, utc, 0, utc + 40),
+            Err(WakeError::Busy)
+        );
+        assert_eq!(
+            wakes.accept(&profiles, 0, utc, 0, utc + 301),
+            Err(WakeError::Deadline)
+        );
+        assert_eq!(
+            wakes.accept(&profiles, 4, utc, 0, utc + 1),
+            Err(WakeError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn waking_a_tcp_server_accounts_for_two_sockets() {
+        let mut client = raw();
+        client.port = Port::Rs485;
+        client.protocol = Protocol::ModbusTcp;
+        client.utc_hours.clear();
+        client.frame = None;
+        client.identification_hex = None;
+        let mut profiles = alloc::vec![client.clone(); 7];
+        client.utc_hours = alloc::vec![8];
+        client.transport = Transport::Server {
+            tcp_port: 4502,
+            allowed_sources: alloc::vec![Ipv4Addr::new(192, 0, 2, 9)],
+        };
+        profiles.push(client);
+        let mut wakes = Wakes::new();
+        assert_eq!(wakes.accept(&profiles, 7, 0, 0, 120), Err(WakeError::Busy));
+        profiles[0].enabled = false;
+        assert_eq!(wakes.accept(&profiles, 7, 0, 0, 120), Ok(()));
+        assert_eq!(
+            wakes.accept(&profiles, 0, 0, 0, 120),
+            Err(WakeError::Unavailable)
+        );
     }
 
     #[test]

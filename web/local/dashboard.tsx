@@ -263,7 +263,18 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
               <dt>Время</dt><dd>{stateNames[snapshot.status.time_quality] ?? snapshot.status.time_quality}</dd>
               <dt>Ревизия</dt><dd>{snapshot.config.active_revision}</dd>
               {snapshot.status.tcp_connections?.map((state, index) => <div className="fact-pair" key={index}>
-                <dt>TCP {index + 1}</dt><dd>{stateNames[state] ?? state}</dd>
+                <dt>TCP {index + 1}</dt>
+                <dd>{stateNames[state] ?? state} {admin && snapshot.status.tcp_wake_supported && state !== "disabled" && (
+                  <button type="button" className="secondary"
+                    disabled={busy || Boolean(snapshot.config.trial_job_id) || snapshot.status.time_quality !== "trusted"}
+                    onClick={() => action(async () => {
+                      await api.wakeConnection(index + 1, snapshot.config.active_revision);
+                      await refresh();
+                      setNotice(`Временное включение TCP ${index + 1} запрошено.`);
+                    })}>
+                    Включить TCP {index + 1} на 2 минуты
+                  </button>
+                )}</dd>
               </div>)}
             </dl>
             <div className="toolbar toolbar-start">

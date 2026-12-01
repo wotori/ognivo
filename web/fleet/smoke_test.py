@@ -64,6 +64,7 @@ def main():
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "link": "online" if state["online"] else "offline",
             "time_quality": "trusted", "ports": {"rs232": PORT, "rs485": PORT},
+            "tcp_connections": ["waiting"], "tcp_wake_supported": True,
         }
 
     def mock(route):
@@ -259,6 +260,13 @@ def main():
             reply(job, 202)
         elif path == "/commands":
             body = request.post_data_json
+            if body["kind"] == "connection.wake":
+                assert "gateway.configure" in state["scopes"] and state["online"]
+                assert body["profile"] == 1 and body["config_revision"] == state["active"] and body["expires_at"]
+                job = {"job_id": request.headers["idempotency-key"], "kind": "connection", "state": "succeeded"}
+                jobs.insert(0, job)
+                reply(job, 202)
+                return
             if body["kind"] == "diagnostics.collect":
                 assert "gateway.diagnose" in state["scopes"]
                 job = {"job_id": request.headers["idempotency-key"], "kind": "diagnostics", "state": "succeeded"}
@@ -422,6 +430,9 @@ def main():
             state["online"] = True
             confirm.click()
             page.get_by_text("Завершено · кандидат 3").wait_for()
+            page.get_by_role("button", name="Состояние", exact=True).click()
+            page.get_by_role("button", name="Включить TCP 1 на 2 минуты").click()
+            page.get_by_role("button", name="TCP-профиль · Завершено").wait_for()
 
             page.get_by_role("button", name="Прошивка", exact=True).click()
             firmware = page.get_by_role("region", name="Прошивка", exact=True)

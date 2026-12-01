@@ -4,6 +4,13 @@ pub const CAP_DURABLE_JOBS: &str = "durable_jobs";
 pub const CAP_CONFIG_TRIAL_REPORT: &str = "config_trial_report";
 pub const CAP_OTA_DOWNLOAD_REBIND: &str = "ota_download_rebind";
 pub const CAP_ROUTER_VPN: &str = "router_vpn";
+pub const CAP_CONNECTION_WAKE: &str = "connection_wake";
+pub const MAX_TCP_PROFILES: usize = 8;
+
+pub fn connection_index(profile: u8) -> Option<usize> {
+    let index = usize::from(profile.checked_sub(1)?);
+    (index < MAX_TCP_PROFILES).then_some(index)
+}
 pub const MAX_MESSAGE_BYTES: usize = 16_384;
 pub const MAX_CHUNK_BYTES: usize = 4096;
 pub const MAX_OPEN_CHANNELS: usize = 2;
@@ -161,6 +168,10 @@ pub enum RemoteCommand<'a> {
         port: u16,
     },
     Diagnostics,
+    WakeConnection {
+        index: usize,
+        revision: u32,
+    },
     Reboot,
 }
 
@@ -171,6 +182,7 @@ struct Job<'a> {
     base_revision: Option<u32>,
     target_job_id: Option<&'a str>,
     config_revision: Option<u32>,
+    profile: Option<u8>,
     #[serde(borrow)]
     config: Option<&'a RawValue>,
     release_id: Option<&'a str>,
@@ -351,6 +363,13 @@ impl<'a> Frame<'a> {
             },
             "device.reboot" => RemoteCommand::Reboot,
             "diagnostics.collect" => RemoteCommand::Diagnostics,
+            "connection.wake" => RemoteCommand::WakeConnection {
+                index: job
+                    .profile
+                    .and_then(connection_index)
+                    .ok_or(WireError::Payload)?,
+                revision: job.config_revision.ok_or(WireError::Payload)?,
+            },
             _ => return Err(WireError::Payload),
         };
         Ok(RemoteJob {
@@ -422,7 +441,8 @@ impl<'a> Frame<'a> {
             | "config.cancel"
             | "ota.start"
             | "device.reboot"
-            | "diagnostics.collect" => self.remote_job().map(|_| ()),
+            | "diagnostics.collect"
+            | "connection.wake" => self.remote_job().map(|_| ()),
             _ => Err(WireError::Payload),
         }
     }

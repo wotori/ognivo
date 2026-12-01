@@ -198,6 +198,7 @@ impl DeviceSnapshot {
         let connections = crate::connections::status();
         if !connections.is_empty() {
             additional.insert("tcp_connections".into(), serde_json::json!(connections));
+            additional.insert("tcp_wake_supported".into(), serde_json::Value::Bool(true));
         }
         DeviceStatus {
             device_id: self.string(self.id),

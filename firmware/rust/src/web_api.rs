@@ -8,7 +8,7 @@ use gateway_core::{
 };
 use gateway_protocol::{
     deadline,
-    wss::{report::SupportReport, uuid},
+    wss::{connection_index, report::SupportReport, uuid},
 };
 use serde_json::{json, Value};
 
@@ -372,6 +372,34 @@ fn change_trial(request: &Request, tail: &str) -> Response {
     }
 }
 
+fn wake_profile(request: &Request) -> Response {
+    let body = request.body(512).ok_or((422, "invalid_request"))?;
+    let fields: Value = serde_json::from_slice(&body).map_err(|_| (422, "invalid_request"))?;
+    let index = fields["profile"]
+        .as_u64()
+        .and_then(|value| u8::try_from(value).ok())
+        .and_then(connection_index)
+        .ok_or((422, "connection_unavailable"))?;
+    let revision = fields["config_revision"]
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or((422, "invalid_target"))?;
+    let until = fields["expires_at"]
+        .as_str()
+        .and_then(deadline::parse)
+        .ok_or((422, "invalid_deadline"))?;
+    settings::wake_profile(index, revision, until).map_err(|reason| {
+        let status = match reason {
+            "stale_revision" => 412,
+            "connection_busy" | "busy" => 409,
+            "time_untrusted" => 503,
+            _ => 422,
+        };
+        (status, reason)
+    })?;
+    Ok(request.send(204, c"application/json", &[]))
+}
+
 fn route(request: &Request, path: &str) -> Response {
     let host = unsafe { CStr::from_ptr(web_host()) }.to_bytes();
     let mut value = [0; 160];
@@ -435,6 +463,7 @@ fn route(request: &Request, path: &str) -> Response {
         (Method::Post, "/api/v1/enrollment/restart") => restart_after_enrollment(request),
         (Method::Get, "/api/v1/config") => config(request),
         (Method::Post, "/api/v1/config/trials") => start_trial(request),
+        (Method::Post, "/api/v1/connections/wake") => wake_profile(request),
         (_, path) if path.starts_with("/api/v1/config/trials/") => {
             change_trial(request, &path["/api/v1/config/trials/".len()..])
         }

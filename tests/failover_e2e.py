@@ -318,6 +318,29 @@ async def scenario(root, binary):
             else:
                 raise AssertionError(f"Completed work was sent again: {unexpected}")
 
+            # A client without the wake capability must not receive the new command.
+            wake_id = str(uuid4())
+            request = {
+                "kind": "connection.wake", "profile": 8, "config_revision": 1,
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat(),
+            }
+            code, wake = http(primary, "POST", f"{operator}/commands", request,
+                              {"Idempotency-Key": wake_id})
+            assert code == 202 and wake["kind"] == "connection"
+            await heartbeat(ws, sid, initial)
+            assert job(primary, wake_id)["state"] == "queued"
+            async with connect_device(primary, [*modern, "connection_wake"]) as (updated, updated_sid):
+                await heartbeat(updated, updated_sid, initial)
+                dispatch = await receive(updated)
+                assert dispatch["id"] == wake_id and dispatch["type"] == "connection.wake"
+                assert all(dispatch["body"][key] == request[key] for key in request)
+                await updated.send(json.dumps(packet("job.result", {
+                    "job_id": wake_id, "state": "succeeded",
+                }, updated_sid, wake_id)))
+                await heartbeat(updated, updated_sid, initial)
+                assert job(primary, wake_id)["state"] == "succeeded"
+
+        async with connect_device(primary, modern) as (ws, sid):
             # Reusing an ID with changed data rolls back all inserts in that batch.
             conflict = [
                 measurement | {"record_id": str(uuid4())},

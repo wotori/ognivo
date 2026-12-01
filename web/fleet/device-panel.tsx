@@ -29,7 +29,7 @@ export const jobNames: Record<Job["state"], string> = {
 };
 
 const kindNames: Record<Job["kind"], string> = {
-  config: "Настройки", firmware_update: "Прошивка", diagnostics: "Диагностика",
+  config: "Настройки", firmware_update: "Прошивка", diagnostics: "Диагностика", connection: "TCP-профиль",
 };
 
 const ongoing = new Set<Job["state"]>([
@@ -245,7 +245,17 @@ export function DevicePanel({ id, api, session, onExpired }: DeviceProps) {
           <dt>Последний отчёт</dt><dd>{timeLabel(core.device.observed_at)}</dd>
           <dt>Активный слот</dt><dd>{core.device.active_slot ?? "—"}</dd>
           {core.device.tcp_connections?.map((state, index) =>
-            <div className="fact-pair" key={index}><dt>TCP {index + 1}</dt><dd>{linkNames[state] ?? state}</dd></div>)}
+            <div className="fact-pair" key={index}>
+              <dt>TCP {index + 1}</dt>
+              <dd>{linkNames[state] ?? state} {core.device.tcp_wake_supported && canConfigure
+                && reported && state !== "disabled" && (
+                  <button type="button" className="secondary"
+                    disabled={busy || !available || trialInProgress || configPending || updatePending}
+                    onClick={() => run(async () => note(await api.wakeConnection(id, index + 1, reported.active_revision), "jobs"))}>
+                    Включить TCP {index + 1} на 2 минуты
+                  </button>
+              )}</dd>
+            </div>)}
         </dl>
         <div className="table-scroll"><table>
           <thead><tr><th>Порт</th><th>Состояние</th><th>RX, байт</th><th>TX, байт</th><th>Тайм-ауты</th></tr></thead>

@@ -131,6 +131,7 @@ fn session(
     let mut hello = snapshot.hello();
     hello.identification_hex = relay.identification_hex.clone();
     hello.serial_chunk_bytes = relay.serial_chunk_bytes;
+    hello.capabilities.push(wss::CAP_CONNECTION_WAKE.into());
     let vpn = relay.requires_vpn();
     if vpn {
         hello.capabilities.push(wss::CAP_ROUTER_VPN.into());

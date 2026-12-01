@@ -35,6 +35,7 @@ RESERVE_PROFILES = [
 STATUS = {
     "serial": "G1-REACT", "fw_version": "0.1.12", "active_slot": "ota_0",
     "link": "online", "time_quality": "trusted", "ports": {"rs232": PORT, "rs485": PORT},
+    "tcp_connections": ["waiting"], "tcp_wake_supported": True,
 }
 
 
@@ -89,6 +90,12 @@ def main():
             reply({"code": "login_required"}, 401)
         elif path == "status":
             reply(STATUS)
+        elif path == "connections/wake":
+            assert req.method == "POST" and state["role"] == "admin" and req.headers["x-csrf-token"]
+            assert req.post_data_json["profile"] == 1
+            assert req.post_data_json["config_revision"] == state["revision"]
+            assert req.post_data_json["expires_at"]
+            reply(code=204)
         elif path == "enrollment":
             if req.method == "POST":
                 assert req.post_data_json == {"claim_token": "dUXn_lK-H69X6d8_QflFos5I3hNAN-Qi7dpzA8yVrJ0"}
@@ -202,6 +209,8 @@ def main():
             page.get_by_text("Шлюз перезапускается.", exact=False).wait_for()
             login("admin")
             assert not page.get_by_label("Код регистрации").count()
+            page.get_by_role("button", name="Включить TCP 1 на 2 минуты").click()
+            page.get_by_text("Временное включение TCP 1 запрошено.").wait_for()
             assert page.locator("tbody tr").count() == 2
             page.get_by_role("button", name="Диагностика", exact=True).click()
             with page.expect_download() as download:

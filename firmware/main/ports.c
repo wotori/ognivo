@@ -17,6 +17,10 @@
 _Static_assert(CONFIG_LWIP_MAX_SOCKETS >= 16, "Reserve eight lwIP sockets for management and system traffic");
 
 static SemaphoreHandle_t lock[3];
+static portMUX_TYPE wake_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void ports_wake_lock(void) { portENTER_CRITICAL(&wake_mux); }
+void ports_wake_unlock(void) { portEXIT_CRITICAL(&wake_mux); }
 static port_stats_t stats[3];
 static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
 #define COUNT(p, field, n) do { portENTER_CRITICAL(&stats_lock); stats[p].field += (n); portEXIT_CRITICAL(&stats_lock); } while (0)

@@ -319,7 +319,29 @@ async function refresh(){
   }
   const profileStates={disabled:"Отключено",waiting:"Ожидание",connecting:"Подключение",listening:"Ожидает клиента",online:"Подключено"};
   (status.tcp_connections||[]).forEach((state,index)=>{
-    entries(facts,"dt",["TCP "+(index+1)]);entries(facts,"dd",[profileStates[state]||state]);
+    const profile=index+1;
+    entries(facts,"dt",["TCP "+profile]);
+    const detail=document.createElement("dd");
+    detail.textContent=profileStates[state]||state;
+    if(status.tcp_wake_supported && currentSession?.role==="admin" && state!=="disabled") {
+      const button=document.createElement("button");
+      button.type="button";
+      button.textContent="Включить TCP "+profile+" на 2 минуты";
+      button.disabled=!!cfg.trial_job_id||status.time_quality!=="trusted";
+      handler(button,"click",async()=>{
+        button.disabled=true;
+        try {
+          await api("connections/wake","POST",{profile,config_revision:cfg.active_revision,
+            expires_at:new Date(Date.now()+120000).toISOString()});
+          await refresh();
+          notice("Временное включение TCP "+profile+" запрошено.");
+        } finally {
+          button.disabled=false;
+        }
+      });
+      detail.append(" ",button);
+    }
+    facts.append(detail);
   });
   el("ports").replaceChildren();
   for(const [port,v] of Object.entries(status.ports)){const row=document.createElement("tr");entries(row,"td",[port,v.state,v.rx_bytes,v.tx_bytes,v.timeouts]);el("ports").append(row);}

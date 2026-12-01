@@ -60,7 +60,7 @@ pub fn run(frame: &Frame<'_>, job: RemoteJob<'_>, relay_host: &CStr) -> JobRepor
     };
     match command_journal::reserve(&mut store, request, now) {
         Ok(Decision::Execute(reservation)) => {
-            let response = execute(id, job.command, relay_host);
+            let response = execute(id, job.command, relay_host, expires);
             if persist_result(reservation, &mut store, &response) {
                 response
             } else {
@@ -110,7 +110,7 @@ fn persist_result(reservation: Reservation, store: &mut CommandStore, result: &J
     serde_json::to_vec(result).is_ok_and(|data| reservation.finish(store, &data).is_ok())
 }
 
-fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr) -> JobReport {
+fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr, expires: i64) -> JobReport {
     match command {
         RemoteCommand::Apply {
             revision,
@@ -142,6 +142,11 @@ fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr) -> JobReport {
             response.events = Some(diagnostics::latest_events(SUPPORT_JOB_EVENTS));
             response.diagnostics = Some(crate::reports::DeviceSnapshot::read().support());
             response
+        }
+        RemoteCommand::WakeConnection { index, revision } => {
+            settings::wake_profile(index, revision, expires)
+                .map(|()| JobReport::new(id.into(), JobState::Succeeded))
+                .unwrap_or_else(|reason| rejected(id, JobState::Failed, reason))
         }
         RemoteCommand::Reboot => rejected(id, JobState::Failed, "unsupported_command"),
     }

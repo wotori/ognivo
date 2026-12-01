@@ -37,7 +37,13 @@ def mocked(route):
         reply({"role":state["role"],"csrf_token":"token","password_change_required":False} if state["valid"] else {"code":"login_required"},200 if state["valid"] else 401)
     elif path=="status":
         state["status_reads"]+=1
-        reply({"serial":"G1-TEST","fw_version":"0.1.0","active_slot":"ota_0","link":"online","time_quality":"trusted","ports":{"rs232":port,"rs485":port}})
+        reply({"serial":"G1-TEST","fw_version":"0.1.0","active_slot":"ota_0","link":"online","time_quality":"trusted","ports":{"rs232":port,"rs485":port},
+               "tcp_connections":["waiting"],"tcp_wake_supported":True})
+    elif path=="connections/wake":
+        assert req.method=="POST" and state["role"]=="admin" and req.headers["x-csrf-token"]=="token"
+        payload=req.post_data_json
+        assert payload["profile"]==1 and payload["config_revision"]==state["revision"] and payload["expires_at"]
+        route.fulfill(status=204)
     elif path=="enrollment":
         reply({"state":"disabled"})
     elif path=="config":
@@ -106,6 +112,8 @@ def main():
             page.get_by_role("button",name="Войти").click()
             page.get_by_text("G1-TEST").wait_for()
             assert page.locator("#ports tr").count()==2
+            page.get_by_role("button", name="Включить TCP 1 на 2 минуты").click()
+            page.get_by_text("Временное включение TCP 1 запрошено.").wait_for()
             with page.expect_download() as download:
                 page.get_by_role("button",name="Скачать отчёт").click()
             assert download.value.suggested_filename=="ognivo-diagnostics.json"

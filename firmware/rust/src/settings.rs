@@ -439,6 +439,23 @@ pub extern "C" fn settings_ready() -> bool {
     published().is_some()
 }
 
+pub fn wake_profile(index: usize, revision: u32, until: i64) -> Result<(), &'static str> {
+    let mut guard = Access::take(50).ok_or("busy")?;
+    let runtime = guard.runtime();
+    if runtime.schedule.is_trial() || runtime.schedule.has_queued() {
+        return Err("busy");
+    }
+    let installed = runtime
+        .installed
+        .as_ref()
+        .filter(|_| runtime.healthy)
+        .ok_or("connection_unavailable")?;
+    if installed.board.revision != revision {
+        return Err("stale_revision");
+    }
+    crate::connections::wake(&installed.links.profiles, settings_epoch(), index, until)
+}
+
 pub fn settings_epoch() -> u32 {
     EPOCH.load(Ordering::Acquire)
 }

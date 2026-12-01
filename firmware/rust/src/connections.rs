@@ -2,12 +2,14 @@
 use crate::{identity, port_access, serial_io, settings, tcp};
 use alloc::{ffi::CString, vec::Vec};
 use core::{
+    cell::UnsafeCell,
     ffi::c_void,
     net::Ipv4Addr,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
 use gateway_core::connection::{
-    Address, Connection, Protocol, SocketBudget, Transport, MAX_CONNECTIONS, MAX_RAW_FRAME,
+    Address, Connection, Protocol, SocketBudget, Transport, WakeError, Wakes, MAX_CONNECTIONS,
+    MAX_RAW_FRAME,
 };
 use gateway_protocol::wss::Port;
 
@@ -16,6 +18,11 @@ static WORKERS: AtomicU32 = AtomicU32::new(0);
 static LAST_LAUNCH_SECOND: AtomicU32 = AtomicU32::new(u32::MAX);
 static STATES: [AtomicU8; MAX_CONNECTIONS] = [const { AtomicU8::new(0) }; MAX_CONNECTIONS];
 static SOCKETS: SocketBudget = SocketBudget::new();
+
+struct WakeState(UnsafeCell<(u32, Wakes)>);
+// Every read and write is protected by the ESP-IDF wake spinlock.
+unsafe impl Sync for WakeState {}
+static WAKE: WakeState = WakeState(UnsafeCell::new((0, Wakes::new())));
 
 #[derive(Clone, Copy)]
 enum State {
@@ -54,6 +61,43 @@ fn set_state(index: usize, state: State) {
 extern "C" {
     fn ports_launch_profile(index: usize) -> bool;
     fn relay_ethernet_ready() -> bool;
+    fn ports_wake_lock();
+    fn ports_wake_unlock();
+}
+
+fn wakes<T>(epoch: u32, access: impl FnOnce(&mut Wakes) -> T) -> Option<T> {
+    unsafe {
+        ports_wake_lock();
+        let result = (settings::settings_epoch() == epoch).then(|| {
+            let (current, windows) = &mut *WAKE.0.get();
+            if *current != epoch {
+                *current = epoch;
+                *windows = Wakes::new();
+            }
+            access(windows)
+        });
+        ports_wake_unlock();
+        result
+    }
+}
+
+pub fn wake(
+    profiles: &[Connection],
+    epoch: u32,
+    index: usize,
+    until: i64,
+) -> Result<(), &'static str> {
+    let utc = identity::utc().ok_or("time_untrusted")?;
+    let tick = tcp::now();
+    wakes(epoch, |windows| {
+        windows.accept(profiles, index, utc, tick, until)
+    })
+    .ok_or("stale_revision")?
+    .map_err(|error| match error {
+        WakeError::Busy => "connection_busy",
+        WakeError::Deadline => "deadline",
+        WakeError::Unavailable => "connection_unavailable",
+    })
 }
 
 pub fn start() {
@@ -75,7 +119,7 @@ pub fn tick(time: i64) {
         .profiles
         .iter()
         .enumerate()
-        .filter(|(_, profile)| scheduled(profile, epoch))
+        .filter(|(index, profile)| scheduled(*index, profile, epoch))
     {
         let bit = 1 << index;
         if WORKERS.fetch_or(bit, Ordering::AcqRel) & bit == 0
@@ -87,11 +131,20 @@ pub fn tick(time: i64) {
     }
 }
 
-fn scheduled(profile: &Connection, epoch: u32) -> bool {
-    settings::settings_epoch() == epoch
-        && profile.scheduled(identity::utc())
-        && !port_access::maintenance_pending()
-        && unsafe { relay_ethernet_ready() }
+fn scheduled(index: usize, profile: &Connection, epoch: u32) -> bool {
+    if !profile.enabled
+        || settings::settings_epoch() != epoch
+        || port_access::maintenance_pending()
+        || !unsafe { relay_ethernet_ready() }
+    {
+        return false;
+    }
+    let utc = identity::utc();
+    profile.scheduled(utc)
+        || utc.is_some_and(|utc| {
+            let tick = tcp::now();
+            wakes(epoch, |windows| windows.active(index, utc, tick)).unwrap_or(false)
+        })
 }
 
 #[no_mangle]
@@ -109,14 +162,14 @@ fn run_profile(index: usize) {
     let Some(profile) = links
         .profiles
         .get(index)
-        .filter(|profile| scheduled(profile, epoch))
+        .filter(|profile| scheduled(index, profile, epoch))
     else {
         return;
     };
     let Some(_reservation) = SOCKETS.acquire(profile) else {
         return;
     };
-    let active = || scheduled(profile, epoch);
+    let active = || scheduled(index, profile, epoch);
     match &profile.transport {
         Transport::Client { addresses } => client(index, profile, addresses, active),
         Transport::Server {

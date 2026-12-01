@@ -236,6 +236,12 @@ export class FleetApi {
     return this.submit(`${id}:config`, `${devicePath(id)}/config`, { config, base_revision: baseRevision }, 120, etag);
   }
 
+  wakeConnection(id: string, profile: number, revision: number) {
+    return this.submit(`${id}:connection:${profile}`, `${devicePath(id)}/commands`, {
+      kind: "connection.wake", profile, config_revision: revision,
+    }, 120);
+  }
+
   finishTrial(id: string, trial: ConfigTrial, confirm: boolean) {
     const kind = confirm ? "config.confirm" : "config.cancel";
     return this.submit(`${id}:${kind}`, `${devicePath(id)}/commands`, {

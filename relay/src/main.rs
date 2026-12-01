@@ -172,6 +172,10 @@ async fn serve(
         .capabilities
         .iter()
         .any(|cap| cap == wss::CAP_DURABLE_JOBS);
+    let connection_wake = info
+        .capabilities
+        .iter()
+        .any(|cap| cap == wss::CAP_CONNECTION_WAKE);
     let ota_rebind = durable_jobs
         && info
             .capabilities
@@ -283,7 +287,7 @@ async fn serve(
                                         f.resume_unanswered(id,generation,ota_rebind)?;
                                         resume_jobs = false;
                                     }
-                                    if let Some(mut delivery)=f.next(id,generation,durable_jobs,ota_rebind)?{
+                                    if let Some(mut delivery)=f.next(id,generation,durable_jobs,ota_rebind,connection_wake)?{
                                         if delivery.message["type"]=="ota.start"{owner.download=delivery.download;}
                                         delivery.message["session_id"]=json!(generation);
                                         messages.push(delivery.message);

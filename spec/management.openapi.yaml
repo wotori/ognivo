@@ -181,6 +181,22 @@ paths:
         '202': { $ref: '#/components/responses/JobAccepted' }
         '413': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/connections/wake:
+    servers: *local
+    post:
+      tags: [Local]
+      operationId: wakeConnection
+      summary: Временно включить TCP-профиль вне расписания
+      description: Роль admin. Окно действует до указанного UTC, максимум пять минут.
+      security: *localWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConnectionWake' }
+      responses:
+        '204': { description: Шлюз принял запрос временного включения. }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/config/trials/{jobId}/confirm:
     servers: *local
     parameters:
@@ -1263,6 +1279,9 @@ components:
         fw_version: { type: string }
         build_id: { type: string }
         hw_revision: { type: string }
+        tcp_wake_supported:
+          type: boolean
+          description: Шлюз поддерживает временное включение профиля вне расписания.
         tcp_connections:
           type: array
           maxItems: 8
@@ -1556,20 +1575,33 @@ components:
               unit_id: { type: integer, minimum: 1, maximum: 247 }
               first_address: { type: integer, minimum: 0, maximum: 65535 }
               last_address: { type: integer, minimum: 0, maximum: 65535 }
+    ConnectionWake:
+      type: object
+      required: [profile, config_revision, expires_at]
+      properties:
+        profile: { type: integer, minimum: 1, maximum: 8 }
+        config_revision: { type: integer, minimum: 0 }
+        expires_at: { type: string, format: date-time }
     DeviceCommand:
       type: object
       required: [kind, expires_at]
       properties:
-        kind: { enum: [diagnostics.collect, config.confirm, config.cancel] }
+        kind: { enum: [diagnostics.collect, config.confirm, config.cancel, connection.wake] }
+        profile: { type: integer, minimum: 1, maximum: 8 }
         expires_at: { type: string, format: date-time }
         target_job_id: { type: string, format: uuid }
-        config_revision: { type: integer, minimum: 1 }
+        config_revision: { type: integer, minimum: 0 }
       allOf:
         - if:
             properties:
               kind: { enum: [config.confirm, config.cancel] }
           then:
             required: [target_job_id, config_revision]
+        - if:
+            properties:
+              kind: { const: connection.wake }
+          then:
+            required: [profile, config_revision]
     UpdateRequest:
       type: object
       required: [release_id, expires_at]
@@ -1599,7 +1631,7 @@ components:
       required: [job_id, kind, state]
       properties:
         job_id: { type: string, format: uuid }
-        kind: { enum: [config, firmware_update, diagnostics] }
+        kind: { enum: [config, firmware_update, diagnostics, connection] }
         state:
           enum:
             - queued

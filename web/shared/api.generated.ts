@@ -141,6 +141,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/connections/wake": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Временно включить TCP-профиль вне расписания
+         * @description Роль admin. Окно действует до указанного UTC, максимум пять минут.
+         */
+        post: operations["wakeConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/config/trials/{jobId}/confirm": {
         parameters: {
             query?: never;
@@ -987,6 +1007,8 @@ export interface components {
             fw_version: string;
             build_id?: string;
             hw_revision: string;
+            /** @description Шлюз поддерживает временное включение профиля вне расписания. */
+            tcp_wake_supported?: boolean;
             /** @description Состояния профилей TCP в порядке действующей конфигурации. */
             tcp_connections?: ("disabled" | "waiting" | "connecting" | "listening" | "online")[];
             active_config_revision?: number;
@@ -1177,15 +1199,22 @@ export interface components {
                 last_address: number;
             }[];
         };
+        ConnectionWake: {
+            profile: number;
+            config_revision: number;
+            /** Format: date-time */
+            expires_at: string;
+        };
         DeviceCommand: {
             /** @enum {unknown} */
-            kind: "diagnostics.collect" | "config.confirm" | "config.cancel";
+            kind: "diagnostics.collect" | "config.confirm" | "config.cancel" | "connection.wake";
+            profile?: number;
             /** Format: date-time */
             expires_at: string;
             /** Format: uuid */
             target_job_id?: string;
             config_revision?: number;
-        } & unknown;
+        } & (unknown & unknown);
         UpdateRequest: {
             release_id: string;
             /** Format: date-time */
@@ -1209,7 +1238,7 @@ export interface components {
             /** Format: uuid */
             job_id: string;
             /** @enum {unknown} */
-            kind: "config" | "firmware_update" | "diagnostics";
+            kind: "config" | "firmware_update" | "diagnostics" | "connection";
             /** @enum {unknown} */
             state: "queued" | "accepted" | "awaiting_image" | "receiving" | "staged" | "applying" | "awaiting_confirmation" | "rebooting" | "trial" | "succeeded" | "failed" | "rolled_back" | "cancelled" | "expired" | "unknown_outcome";
             reason?: string;
@@ -1631,6 +1660,29 @@ export interface operations {
         responses: {
             202: components["responses"]["JobAccepted"];
             413: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    wakeConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectionWake"];
+            };
+        };
+        responses: {
+            /** @description Шлюз принял запрос временного включения. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             default: components["responses"]["Error"];
         };
     };

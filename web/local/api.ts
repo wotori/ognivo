@@ -18,6 +18,10 @@ const messages: Record<string, string> = {
   unsupported_policy: "Проверьте режим транспорта и адреса relay в заводском профиле.",
   config_too_large: "Конфигурация превышает лимит 8 КиБ в компактном JSON.",
   stale_revision: "Ревизия изменилась. Загрузите актуальные настройки перед повтором.",
+  connection_busy: "На запрошенное время не хватает свободных сокетов или UART занят другим профилем.",
+  connection_unavailable: "Профиль отсутствует или отключён.",
+  time_untrusted: "Шлюзу требуется доверенное время.",
+  deadline: "Запрошенное окно истекло или превышает пять минут.",
   candidate_unavailable: "Шлюз ещё не применил пробные настройки или уже начал возврат.",
   busy: "Шлюз выполняет другую операцию. Повторите позже.",
   insufficient_role: "У этого пользователя нет разрешения на операцию.",
@@ -108,6 +112,12 @@ export class LocalApi {
 
   status(signal?: AbortSignal) {
     return this.read<DeviceStatus>("status", signal);
+  }
+
+  async wakeConnection(profile: number, revision: number) {
+    await this.write("connections/wake", "POST", {
+      profile, config_revision: revision, expires_at: new Date(Date.now() + 120_000).toISOString(),
+    });
   }
 
   config(signal?: AbortSignal) {

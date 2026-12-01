@@ -408,6 +408,7 @@ impl Fleet {
         generation: Uuid,
         durable: bool,
         ota_rebind: bool,
+        connection_wake: bool,
     ) -> Result<Option<Dispatch>, Error> {
         let (organization, _) = self.devices.get(&id).ok_or("unknown fleet device")?;
         let mut db = self.db.lock().unwrap();
@@ -422,12 +423,13 @@ impl Fleet {
                 "SELECT id,wire,request,durable_dispatch FROM jobs
              WHERE device=? AND state='queued' AND (durable_dispatch=0 OR ?)
              AND (? OR coalesce(json_extract(request,'$.download_session_bound'),0)=0)
+             AND (? OR wire<>'connection.wake')
              AND coalesce(unixepoch(json_extract(request,'$.not_before')),0)<=unixepoch()
              AND NOT EXISTS (SELECT 1 FROM rollout_members m
                 JOIN rollouts r ON r.organization=m.organization AND r.id=m.rollout
                 WHERE m.device=jobs.device AND m.job=jobs.id AND (r.cancelled=1 OR m.organization<>?))
              ORDER BY rowid LIMIT 1",
-                params![id.to_string(), durable, ota_rebind, organization],
+                params![id.to_string(), durable, ota_rebind, connection_wake, organization],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
@@ -948,6 +950,7 @@ async fn command(
         Some("diagnostics.collect") => ("gateway.diagnose", "diagnostics.collect", "diagnostics"),
         Some("config.confirm") => ("gateway.configure", "config.confirm", "config"),
         Some("config.cancel") => ("gateway.configure", "config.cancel", "config"),
+        Some("connection.wake") => ("gateway.configure", "connection.wake", "connection"),
         _ => return Err(Denied(422, "unsupported_command")),
     };
     let c = f.authorize(&h, id, scope)?;
@@ -959,6 +962,26 @@ async fn command(
             || !body["config_revision"].is_u64())
     {
         return Err(Denied(422, "invalid_target"));
+    }
+    if kind == "connection" {
+        let valid_profile = body["profile"]
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .and_then(wss::connection_index)
+            .is_some();
+        let valid_revision = body["config_revision"]
+            .as_u64()
+            .is_some_and(|value| value <= u64::from(u32::MAX));
+        if !valid_profile || !valid_revision {
+            return Err(Denied(422, "invalid_target"));
+        }
+        let expires = body["expires_at"]
+            .as_str()
+            .and_then(gateway_protocol::deadline::parse)
+            .ok_or(Denied(422, "invalid_deadline"))?;
+        if expires > now().saturating_add(gateway_core::connection::MAX_WAKE_SECONDS) {
+            return Err(Denied(422, "invalid_deadline"));
+        }
     }
     enqueue(&f, id, &h, body, wire, kind, &c.sub)
 }
