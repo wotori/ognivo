@@ -16,6 +16,7 @@ export type DeviceStatus = Schemas["DeviceStatus"];
 export type DiagnosticEvent = Schemas["DiagnosticEvent"];
 export type SupportReport = Schemas["SupportReport"];
 export type FirmwareManifest = Schemas["FirmwareManifest"];
+export type FirmwareRollout = Schemas["FirmwareRollout"];
 export type Job = Schemas["Job"];
 export type LocalSession = Schemas["Session"];
 export type ConsoleSession = Schemas["ConsoleSession"];

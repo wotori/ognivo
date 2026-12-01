@@ -2,18 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { describeError, deviceId, FleetApi, FleetError, type FleetDevice, type Session } from "./api";
 import { DevicePanel, linkNames, timeLabel } from "./device-panel";
+import { RolloutPanel } from "./rollouts";
 import "./style.css";
 
 const identity = new FleetApi();
 
-function selectedDevice() {
-  const id = window.location.hash.slice(1);
-  return deviceId(id) ? id.toLowerCase() : "";
-}
-
 function Fleet({ session, onExpired }: { session: Session; onExpired: () => void }) {
   const api = useMemo(() => new FleetApi(session), [session]);
-  const [selected, setSelected] = useState(selectedDevice);
+  const [route, setRoute] = useState(() => window.location.hash.slice(1));
   const [devices, setDevices] = useState<FleetDevice[] | null>(null);
   const [next, setNext] = useState<string | null>(null);
   const [problem, setProblem] = useState("");
@@ -21,9 +17,13 @@ function Fleet({ session, onExpired }: { session: Session; onExpired: () => void
   const [busy, setBusy] = useState(false);
   const [read, setRead] = useState(0);
   const canRead = session.scopes.includes("gateway.read");
+  const canUpdate = session.scopes.includes("gateway.update");
+  const selected = deviceId(route) ? route.toLowerCase() : "";
+  const rolloutId = route.startsWith("rollouts/") && deviceId(route.slice(9)) ? route.slice(9).toLowerCase() : "";
+  const showRollouts = canUpdate && (route === "rollouts" || rolloutId !== "");
 
   useEffect(() => {
-    const sync = () => setSelected(selectedDevice());
+    const sync = () => setRoute(window.location.hash.slice(1));
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
@@ -73,6 +73,10 @@ function Fleet({ session, onExpired }: { session: Session; onExpired: () => void
       </header>
       <main className="shell fleet">
         {problem && <p className="warning" role="alert">{problem}</p>}
+        {canUpdate && <nav className="fleet-nav" aria-label="Разделы Fleet">
+          <a href="#" aria-current={!showRollouts ? "page" : undefined}>Устройства</a>
+          <a href="#rollouts" aria-current={showRollouts ? "page" : undefined}>Кампании OTA</a>
+        </nav>}
         {!canRead ? <section><h1>Устройства</h1><p>Для списка шлюзов требуется право чтения.</p></section> : (
           <div className="fleet-layout">
             <aside aria-label="Список шлюзов">
@@ -101,7 +105,8 @@ function Fleet({ session, onExpired }: { session: Session; onExpired: () => void
                 }}>Обновить список</button>
               </div>
             </aside>
-            {selected ? <DevicePanel key={selected} id={selected} api={api} session={session} onExpired={onExpired} />
+            {showRollouts ? <RolloutPanel key={rolloutId} id={rolloutId} api={api} devices={devices ?? []} onExpired={onExpired} />
+              : selected ? <DevicePanel key={selected} id={selected} api={api} session={session} onExpired={onExpired} />
               : <section className="device-panel"><h1>Управление парком</h1><p>Выберите шлюз, чтобы открыть статус, настройки и журнал работ.</p></section>}
           </div>
         )}

@@ -8,7 +8,7 @@ export const linkNames: Record<string, string> = {
   listening: "Ожидает клиента", waiting: "Ожидает", disabled: "Отключено",
 };
 
-const jobNames: Record<Job["state"], string> = {
+export const jobNames: Record<Job["state"], string> = {
   queued: "В очереди",
   accepted: "Принято",
   awaiting_image: "Ожидает образ",

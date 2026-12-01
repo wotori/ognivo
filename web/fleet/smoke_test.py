@@ -16,6 +16,7 @@ SUPPORT = json.loads((ASSETS.parents[1] / "tests" / "fixtures" / "support-report
 ID = "12345678-0000-4000-8000-000000000001"
 SECOND_ID = "12345678-0000-4000-8000-000000000002"
 OLD_ID = "12345678-0000-4000-8000-000000000003"
+CAMPAIGN_JOB = "12345678-0000-4000-8000-000000000004"
 SCOPES = ["gateway.read", "gateway.configure", "gateway.update", "gateway.diagnose"]
 PORT = {"state": "idle", "rx_bytes": 8, "tx_bytes": 9, "timeouts": 0}
 CONFIG = {
@@ -49,6 +50,7 @@ def main():
     }
     jobs = []
     writes = []
+    campaign = {}
 
     def status(device_id=ID):
         return {
@@ -91,6 +93,49 @@ def main():
 
         if path == "devices":
             reply({"items": [status(SECOND_ID) if cursor else status()], "next_cursor": None if cursor else ID})
+            return
+
+        if path == "rollouts" and request.method == "GET":
+            assert "gateway.update" in state["scopes"]
+            reply({"items": [campaign] if campaign else [], "next_cursor": None})
+            return
+        if path == "rollouts":
+            assert "gateway.update" in state["scopes"]
+            submitted = request.post_data_json
+            assert submitted["release_id"] == "pilot-013" and submitted["waves"] == [[ID], [SECOND_ID]]
+            assert datetime.fromisoformat(submitted["expires_at"]) > datetime.now(timezone.utc)
+            key = request.headers["idempotency-key"]
+            UUID(key)
+            created = datetime.now(timezone.utc).isoformat()
+            campaign.update(rollout_id=key, release_id="pilot-013", version="0.1.13", active_wave=1,
+                            state="running", created_at=created, waves=[
+                                {"wave": 1, "devices": [{"device_id": ID, "serial": "G1-PLANT", "job_id": CAMPAIGN_JOB,
+                                                        "state": "queued", "confirmed": False}]},
+                                {"wave": 2, "devices": [{"device_id": SECOND_ID, "serial": "G1-WAREHOUSE", "job_id": None,
+                                                        "state": "held", "confirmed": False}]}],
+                            audit=[{"action": "create", "actor": "operator", "at": created, "wave": 1}])
+            reply(campaign, 202)
+            return
+        if path.startswith("rollouts/"):
+            assert "gateway.update" in state["scopes"] and campaign
+            assert path.split("/")[1] == campaign["rollout_id"]
+            if request.method == "GET":
+                reply(campaign)
+            elif path.endswith("/advance"):
+                assert campaign["state"] == "awaiting_approval" and request.post_data_json["wave"] == 2
+                UUID(request.headers["idempotency-key"])
+                campaign.update(active_wave=2, state="running")
+                campaign["waves"][1]["devices"][0].update(state="queued", job_id=OLD_ID)
+                campaign["audit"].append({"action": "advance", "actor": "operator", "at": campaign["created_at"], "wave": 2})
+                reply(campaign, 202)
+            elif path.endswith("/cancel"):
+                UUID(request.headers["idempotency-key"])
+                campaign.update(state="cancelled")
+                campaign["waves"][1]["devices"][0].update(state="cancelled")
+                campaign["audit"].append({"action": "cancel", "actor": "operator", "at": campaign["created_at"], "wave": None})
+                reply(campaign, 202)
+            else:
+                raise AssertionError(path)
             return
 
         path = path.removeprefix(f"devices/{ID}")
@@ -229,15 +274,37 @@ def main():
                 page.get_by_role("button", name="Скачать отчёт").click()
             assert download.value.suggested_filename == "ognivo-diagnostics.json"
             assert json.loads(download.value.path().read_text()) == SUPPORT
+
+            page.get_by_role("link", name="Кампании OTA").click()
+            page.get_by_role("button", name="Новая кампания").click()
+            form = page.get_by_role("form", name="Новая кампания OTA")
+            form.get_by_role("group", name="Пилотная волна").get_by_label("Добавить шлюз").select_option(ID)
+            form.get_by_role("group", name="Волна 2", exact=True).get_by_label("Добавить шлюз").select_option(SECOND_ID)
+            form.get_by_label("Подписанный релиз").select_option("pilot-013")
+            form.get_by_role("button", name="Запустить пилотную волну").click()
+            page.get_by_text("Выполняется · версия 0.1.13").wait_for()
+            assert page.get_by_role("button", name="Одобрить волну 2").count() == 0
+            assert page.get_by_text("Ожидает запуска", exact=True).count() == 1
+            campaign["state"] = "awaiting_approval"
+            campaign["waves"][0]["devices"][0].update(confirmed=True, state="succeeded", applied_version="0.1.13", active_slot="ota_1")
+            page.reload()
+            page.get_by_role("button", name="Одобрить волну 2").click()
+            page.get_by_text("Версия подтверждена", exact=True).wait_for()
+            page.get_by_role("button", name="Отменить кампанию").click()
+            page.get_by_text("Отменена · версия 0.1.13").wait_for()
+            page.get_by_text("Журнал действий", exact=True).click()
+            page.get_by_text("Одобрение волны 2 · operator", exact=True).wait_for()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
 
+            page.get_by_role("complementary", name="Список шлюзов").get_by_role("link", name="G1-PLANT", exact=False).click()
             page.get_by_role("button", name="Выйти").click()
             page.get_by_role("link", name="Войти").wait_for()
             state["scopes"] = ["gateway.read"]
             page.reload()
             page.get_by_role("button", name="Настройки", exact=True).click()
             assert apply.count() == 0
+            assert page.get_by_role("link", name="Кампании OTA").count() == 0
             page.get_by_role("button", name="Прошивка", exact=True).click()
             assert page.get_by_role("form", name="Обновление устройства").count() == 0
             assert not errors, errors
@@ -246,7 +313,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Chromium: Fleet session, pagination, role controls, revisioned retry, trial gating and OTA outcome passed")
+    print("Chromium: Fleet session, pagination, role controls, revisioned retry, trial gating, OTA outcome and rollout approval passed")
 
 
 if __name__ == "__main__":

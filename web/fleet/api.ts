@@ -1,5 +1,5 @@
 import type {
-  ConfigTrial, ConsoleSession, DeviceStatus, FirmwareManifest, FleetConfigSnapshot, GatewayConfig, Job,
+  ConfigTrial, ConsoleSession, DeviceStatus, FirmwareManifest, FirmwareRollout, FleetConfigSnapshot, GatewayConfig, Job,
 } from "../shared/management";
 
 export type Session = ConsoleSession;
@@ -26,6 +26,12 @@ const errorMessages: Record<string, string> = {
   invalid_config: "Проверьте настройки и режимы портов. Сервер отклонил конфигурацию.",
   invalid_window: "Укажите действующее окно обновления.",
   update_in_progress: "У шлюза уже есть незавершённое обновление.",
+  rollout_not_ready: "Волна ждёт подтверждённых результатов или уже была запущена. Обновите состояние кампании.",
+  rollout_already_closed: "Кампания уже завершена или отменена.",
+  rollout_release_changed: "Релиз изменился после создания кампании. Выберите проверенный релиз для новой кампании.",
+  incompatible_rollout_device: "Для одного из шлюзов отсутствует отчёт о совместимой аппаратной ревизии.",
+  unverified_release: "Для кампании требуется проверенный подписанный релиз.",
+  invalid_rollout_waves: "Добавьте от двух до восьми непустых волн и до 64 разных шлюзов.",
   busy: "Устройство уже выполняет работу. Повторите позже.",
 };
 
@@ -40,6 +46,7 @@ export function deviceId(value: string) {
 }
 
 const devicePath = (id: string) => `/api/v1/devices/${encodeURIComponent(id)}`;
+const rolloutPath = (id: string) => `/api/v1/rollouts/${encodeURIComponent(id)}`;
 
 function pagePath(path: string, cursor?: string) {
   const parameters = new URLSearchParams({ limit: "25" });
@@ -111,7 +118,7 @@ export class FleetApi {
     return (await this.read<{ items: Release[] }>(`${devicePath(id)}/releases`, signal)).items;
   }
 
-  private async submit(slot: string, path: string, args: object, ttl: number, etag?: string): Promise<FleetJob> {
+  private async submit<T = FleetJob>(slot: string, path: string, args: object | null, ttl: number, etag?: string): Promise<T> {
     // Keep the body, including expiry, unchanged when a response was lost.
     const signature = JSON.stringify([etag ?? null, args]);
     let pending = this.retries.get(slot);
@@ -119,7 +126,7 @@ export class FleetApi {
       pending = {
         signature,
         key: crypto.randomUUID(),
-        body: JSON.stringify({ ...args, expires_at: new Date(Date.now() + ttl * 1000).toISOString() }),
+        body: args ? JSON.stringify({ ...args, expires_at: new Date(Date.now() + ttl * 1000).toISOString() }) : "",
       };
       this.retries.set(slot, pending);
     }
@@ -130,9 +137,9 @@ export class FleetApi {
           "Content-Type": "application/json", "Idempotency-Key": pending.key,
           ...(etag === undefined ? {} : { "If-Match": etag }),
         },
-        body: pending.body,
+        body: pending.body || undefined,
       });
-      const job: FleetJob = await response.json();
+      const job: T = await response.json();
       this.retries.delete(slot);
       return job;
     } catch (error) {
@@ -159,6 +166,26 @@ export class FleetApi {
     return this.submit(`${id}:update`, `${devicePath(id)}/updates`, {
       release_id: release, not_before: notBefore,
     }, delay + 600);
+  }
+
+  rollouts(cursor?: string, signal?: AbortSignal) {
+    return this.read<Page<FirmwareRollout>>(pagePath("/api/v1/rollouts", cursor), signal);
+  }
+
+  rollout(id: string, signal?: AbortSignal) {
+    return this.read<FirmwareRollout>(rolloutPath(id), signal);
+  }
+
+  createRollout(release: string, waves: string[][]) {
+    return this.submit<FirmwareRollout>("rollout:create", "/api/v1/rollouts", { release_id: release, waves }, 600);
+  }
+
+  advanceRollout(id: string, wave: number) {
+    return this.submit<FirmwareRollout>(`${id}:advance`, `${rolloutPath(id)}/advance`, { wave }, 600);
+  }
+
+  cancelRollout(id: string) {
+    return this.submit<FirmwareRollout>(`${id}:cancel`, `${rolloutPath(id)}/cancel`, null, 0);
   }
 
   diagnose(id: string) {
