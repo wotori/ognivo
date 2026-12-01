@@ -106,6 +106,27 @@ impl Serial {
             })
     }
 }
+impl Relay {
+    pub fn requires_vpn(&self) -> bool {
+        self.policy == "vpn_required"
+    }
+
+    pub fn matches_factory_route(&self, provisioned_ipv4: Option<&str>) -> bool {
+        match provisioned_ipv4 {
+            None => !self.requires_vpn(),
+            Some(addresses) => {
+                self.requires_vpn()
+                    && self.endpoints.iter().all(|uri| {
+                        endpoint(uri).is_some_and(|(host, _)| {
+                            host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_private())
+                                && addresses.split(',').any(|allowed| host == allowed)
+                        })
+                    })
+            }
+        }
+    }
+}
+
 pub fn endpoint(uri: &str) -> Option<(&str, u16)> {
     let authority = uri
         .strip_prefix("wss://")?
@@ -155,7 +176,10 @@ impl Config {
             || !matches!(self.relay.policy.as_str(), "mtls" | "vpn_required")
             || !(1..=MAX_RELAY_ENDPOINTS).contains(&self.relay.endpoints.len())
             || self.relay.endpoints.iter().enumerate().any(|(i, entry)| {
-                endpoint(entry).is_none() || self.relay.endpoints[..i].contains(entry)
+                !endpoint(entry).is_some_and(|(host, _)| {
+                    !self.relay.requires_vpn()
+                        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_private())
+                }) || self.relay.endpoints[..i].contains(entry)
             })
             || self
                 .relay
@@ -405,6 +429,32 @@ mod tests {
         assert_eq!(s.revision, 1);
         assert_eq!(s.active, candidate);
     }
+    #[test]
+    fn vpn_routes_are_private_and_cannot_be_downgraded_or_replaced() {
+        let mut config = Config::bench("10.21.0.2", 8443);
+        let routes = Some("10.21.0.2,10.21.0.3");
+        assert!(config.relay.matches_factory_route(None));
+        assert!(!config.relay.matches_factory_route(routes));
+
+        config.relay.policy = "vpn_required".into();
+        config
+            .relay
+            .endpoints
+            .push("wss://10.21.0.3/device/v1/connect".into());
+        assert!(config.valid());
+        assert!(config.relay.matches_factory_route(routes));
+        assert!(!config.relay.matches_factory_route(None));
+
+        config.relay.endpoints[1] = "wss://10.21.0.30/device/v1/connect".into();
+        assert!(config.valid());
+        assert!(!config.relay.matches_factory_route(routes));
+        for address in ["relay.example", "127.0.0.1", "100.64.0.5", "1.1.1.1"] {
+            config.relay.endpoints[1] = format!("wss://{address}/device/v1/connect");
+            assert!(!config.valid());
+            assert!(!config.relay.matches_factory_route(routes));
+        }
+    }
+
     #[test]
     fn validate_before_apply() {
         assert!(endpoint("ws://insecure.test/device/v1/connect").is_none());

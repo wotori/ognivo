@@ -59,6 +59,7 @@ extern "C" {
     fn settings_net_dns(backup: bool, address: u32) -> bool;
     fn esp_timer_get_time() -> i64;
     fn settings_default_host() -> *const c_char;
+    fn settings_vpn_relay_ips() -> *const c_char;
     fn settings_default_port() -> u16;
 }
 fn uart(p: &Serial) -> Uart {
@@ -449,7 +450,20 @@ pub fn settings_port_mode(port: c_int) -> u8 {
     published().map_or(0, |config| config.uart[port as usize - 1].enabled)
 }
 
+fn vpn_routes() -> Result<Option<&'static str>, &'static str> {
+    let list = unsafe { settings_vpn_relay_ips() };
+    if list.is_null() {
+        Ok(None)
+    } else {
+        unsafe { CStr::from_ptr(list) }
+            .to_str()
+            .map(Some)
+            .map_err(|_| "identity")
+    }
+}
+
 fn load() -> Result<Snapshot, &'static str> {
+    let vpn = vpn_routes()?;
     let mut data = Vec::new();
     data.try_reserve_exact(MAX_CONFIG_SNAPSHOT_BYTES)
         .map_err(|_| "storage")?;
@@ -459,8 +473,12 @@ fn load() -> Result<Snapshot, &'static str> {
         let host = unsafe { CStr::from_ptr(settings_default_host()) }
             .to_str()
             .map_err(|_| "identity")?;
-        let s = Snapshot::new(Config::bench(host, unsafe { settings_default_port() }));
-        return if s.active.valid() {
+        let mut config = Config::bench(host, unsafe { settings_default_port() });
+        if vpn.is_some() {
+            config.relay.policy = "vpn_required".into();
+        }
+        let s = Snapshot::new(config);
+        return if s.active.valid() && s.active.relay.matches_factory_route(vpn) {
             Ok(s)
         } else {
             Err("identity")
@@ -470,7 +488,11 @@ fn load() -> Result<Snapshot, &'static str> {
         .get(..usize::try_from(n).map_err(|_| "storage")?)
         .ok_or("storage")?;
     let s: Snapshot = serde_json::from_slice(data).map_err(|_| "storage")?;
-    if !s.active.valid() || !s.effective().valid() {
+    if !s.active.valid()
+        || !s.effective().valid()
+        || !s.active.relay.matches_factory_route(vpn)
+        || !s.effective().relay.matches_factory_route(vpn)
+    {
         return Err("storage");
     }
     Ok(s)
@@ -524,8 +546,7 @@ fn execute(
                 return Err("config_too_large");
             }
             let c: Config = serde_json::from_value(candidate).map_err(|_| "invalid_config")?;
-            // This board profile has no VPN attestation. A site profile must authorize that policy.
-            if c.relay.policy != "mtls" {
+            if !c.relay.matches_factory_route(vpn_routes()?) {
                 return Err("unsupported_policy");
             }
             let was_pending = s.pending.is_some();

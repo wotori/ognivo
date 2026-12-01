@@ -2,7 +2,7 @@
 use super::{now, private_json, utc, Denied, Reply, Shared};
 use crate::{registry, ClientTrust, Registry};
 use axum::{
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post, put},
@@ -20,6 +20,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Write;
+use std::net::SocketAddr;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio_rustls::rustls::pki_types::{CertificateDer, UnixTime};
 use uuid::Uuid;
@@ -432,7 +433,11 @@ async fn issue(
     Ok(private_json(issued.view(true, now())))
 }
 
-async fn submit(State(f): State<Shared>, Json(body): Json<Submit>) -> Reply {
+async fn submit(
+    State(f): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Submit>,
+) -> Reply {
     let enrollment = f
         .enrollment
         .as_ref()
@@ -448,6 +453,9 @@ async fn submit(State(f): State<Shared>, Json(body): Json<Submit>) -> Reply {
         return Err(INVALID_CLAIM);
     }
     let registry = enrollment.registry.lock().unwrap();
+    if !registry.allows_source(body.device_id, f.ingress, peer.ip()) {
+        return Err(INVALID_CLAIM);
+    }
     let mut db = f.db.lock().unwrap();
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let query = format!("SELECT {FIELDS} FROM enrollment_claims WHERE device=? AND organization=? AND token_digest=?");

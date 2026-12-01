@@ -11,6 +11,7 @@ use std::{
     collections::HashMap,
     env, fs,
     io::{self, BufReader},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -38,6 +39,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 struct Session {
     generation: Uuid,
     fingerprint: registry::Fingerprint,
+    peer: IpAddr,
+    ingress: registry::Ingress,
     serial_chunk_bytes: usize,
     stop: watch::Sender<bool>,
     work: tokio::sync::mpsc::Sender<meter::Operation>,
@@ -125,7 +128,9 @@ async fn serve(
     registry: Registry,
     sessions: Sessions,
     fleet: Option<Arc<fleet::Fleet>>,
+    ingress: registry::Ingress,
 ) -> Result<(), Error> {
+    let peer = sock.peer_addr()?.ip();
     let stream = timeout(Duration::from_secs(8), tls.accept(sock)).await??;
     let certs = stream
         .get_ref()
@@ -136,7 +141,7 @@ async fn serve(
     let serial = registry
         .lock()
         .unwrap()
-        .authorize(id, &fingerprint)?
+        .authorize_ingress(id, &fingerprint, ingress, peer)?
         .to_owned();
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX))
@@ -153,6 +158,15 @@ async fn serve(
         return Err("expected hello".into());
     };
     let (request, info) = validate_hello(&text, id, &serial)?;
+    let vpn = ingress == registry::Ingress::RouterVpn;
+    if info
+        .capabilities
+        .iter()
+        .any(|cap| cap == wss::CAP_ROUTER_VPN)
+        != vpn
+    {
+        return Err("device and relay transport policies differ".into());
+    }
     let revision = info.config_revision;
     let durable_jobs = info
         .capabilities
@@ -180,6 +194,7 @@ async fn serve(
         max_open_channels: wss::MAX_OPEN_CHANNELS,
         desired_config_revision: revision,
         telemetry: fleet.is_some(),
+        router_vpn: vpn,
     };
     let session_id = generation.to_string();
     let welcome = wss::encode(
@@ -200,7 +215,7 @@ async fn serve(
         // Credential reload takes these locks in the same order. Recheck after
         // the asynchronous hello so a revoked handshake cannot become active.
         let registry = registry.lock().unwrap();
-        registry.authorize(id, &fingerprint)?;
+        registry.authorize_ingress(id, &fingerprint, ingress, peer)?;
         let mut sessions = sessions.lock().unwrap();
         if let Some(fleet) = &fleet {
             fleet.claim(id, generation, &fingerprint)?;
@@ -210,6 +225,8 @@ async fn serve(
             Session {
                 generation,
                 fingerprint,
+                peer,
+                ingress,
                 serial_chunk_bytes,
                 stop,
                 work,
@@ -343,7 +360,10 @@ fn watch_credentials(
             let mut sessions = sessions.lock().unwrap();
             let mut revoked = 0;
             sessions.retain(|id, session| {
-                if registry.authorize(*id, &session.fingerprint).is_ok() {
+                if registry
+                    .authorize_ingress(*id, &session.fingerprint, session.ingress, session.peer)
+                    .is_ok()
+                {
                     return true;
                 }
                 let _ = session.stop.send(true);
@@ -372,6 +392,12 @@ async fn main() -> Result<(), Error> {
     let [_, listen, cert, key, ca, registry] = args.as_slice() else {
         return Err("usage: ognivo-relay LISTEN CERT KEY DEVICE_CA REGISTRY.json | serve-time LISTEN PKCS8_KEY".into());
     };
+    let vpn_ingress = match env::var("OGNIVO_VPN_INGRESS") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let ingress = registry::Ingress::from_env(vpn_ingress.as_deref(), listen)?;
     let require_pins = match env::var("OGNIVO_REQUIRE_CERT_PINS") {
         Ok(value) if value == "1" => true,
         Ok(value) if value == "0" => false,
@@ -391,12 +417,20 @@ async fn main() -> Result<(), Error> {
         Ok(path) => Some(
             fleet::start(
                 &path,
-                cert,
-                key,
+                fleet::TlsInputs {
+                    cert,
+                    key,
+                    verifier,
+                    renewal: tls.clone(),
+                    vpn_addr: (ingress == registry::Ingress::RouterVpn).then(|| {
+                        listen
+                            .parse::<SocketAddr>()
+                            .expect("validated VPN listener")
+                            .ip()
+                    }),
+                },
                 registry.clone(),
                 sessions.clone(),
-                verifier,
-                tls.clone(),
             )
             .await?,
         ),
@@ -424,7 +458,7 @@ async fn main() -> Result<(), Error> {
         let (tls, reg, sessions) = (tls.clone(), registry.clone(), sessions.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = serve(socket, tls, reg, sessions, fleet).await {
+            if let Err(e) = serve(socket, tls, reg, sessions, fleet, ingress).await {
                 eprintln!("session ended: {e}");
             }
         });

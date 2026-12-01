@@ -13,7 +13,10 @@ async function api(path, method="GET", body, extra={}, signal) {
   if (!res.ok) {
     const problem=await res.json().catch(()=>({}));
     if(res.status===401&&session===requestSession) screen(null);
-    const reason=problem.code==="config_too_large"?"Конфигурация превышает лимит 8 КиБ в компактном JSON.":problem.code;
+    const reason={
+      config_too_large:"Конфигурация превышает лимит 8 КиБ в компактном JSON.",
+      unsupported_policy:"Проверьте режим транспорта и адреса relay в заводском профиле."
+    }[problem.code]||problem.code;
     throw Object.assign(Error(reason||"HTTP "+res.status),{status:res.status});
   }
   return res.status===204?null:res.json();
@@ -139,6 +142,7 @@ function drawSettings(c) {
   const net=c.network.ethernet;
   el("netmode").value=net.mode;el("staticip").hidden=net.mode!=="static";
   el("ip").value=net.address||"";el("prefix").value=net.prefix_length||24;el("gw").value=net.gateway||"";el("dns").value=(net.dns||[]).join(", ");
+  el("vpnPolicy").hidden=c.relay.policy!=="vpn_required";
   el("primary").value=c.relay.endpoints[0];el("secondary").value=c.relay.endpoints[1]||"";
   el("relayBackups").value=c.relay.endpoints.slice(2).join("\n");
   el("sht30interval").value=c.sht30_interval_seconds??10;

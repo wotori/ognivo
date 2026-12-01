@@ -1,11 +1,35 @@
 use crate::Error;
 use ring::digest::{self, SHA256};
 use serde::{Deserialize, Deserializer};
-use std::{collections::HashMap, fs::File, io::BufReader};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::BufReader,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 use uuid::Uuid;
 use x509_parser::prelude::*;
 
 pub type Fingerprint = [u8; 32];
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Ingress {
+    Direct,
+    RouterVpn,
+}
+
+impl Ingress {
+    pub fn from_env(value: Option<&str>, listen: &str) -> Result<Self, Error> {
+        match value {
+            None | Some("0") => Ok(Self::Direct),
+            Some("1") => match listen.parse::<SocketAddr>()?.ip() {
+                IpAddr::V4(ip) if ip.is_private() => Ok(Self::RouterVpn),
+                _ => Err("VPN ingress must bind a dedicated RFC 1918 IPv4 address".into()),
+            },
+            _ => Err("OGNIVO_VPN_INGRESS must be 0 or 1".into()),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +40,8 @@ pub struct Registration {
     pub organization: String,
     #[serde(default, deserialize_with = "read_pins")]
     client_certificate_sha256: Option<Vec<Fingerprint>>,
+    #[serde(default)]
+    vpn_sources: Vec<Ipv4Addr>,
 }
 
 fn bench_org() -> String {
@@ -63,6 +89,18 @@ impl Registry {
             if require_pins && unit.client_certificate_sha256.is_none() {
                 return Err("registry requires explicit client certificate fingerprints".into());
             }
+            if unit.vpn_sources.len() > 8
+                || unit.vpn_sources.iter().enumerate().any(|(index, address)| {
+                    !address.is_private() || unit.vpn_sources[..index].contains(address)
+                })
+            {
+                return Err(
+                    "VPN sources must be up to eight distinct RFC 1918 IPv4 addresses".into(),
+                );
+            }
+            if unit.vpn_only() && unit.client_certificate_sha256.is_none() {
+                return Err("VPN devices require explicit client certificate fingerprints".into());
+            }
             if entries.insert(unit.device_id, unit).is_some() {
                 return Err("duplicate device".into());
             }
@@ -86,6 +124,35 @@ impl Registry {
         Ok(&unit.serial)
     }
 
+    pub fn authorize_ingress(
+        &self,
+        id: Uuid,
+        fingerprint: &Fingerprint,
+        ingress: Ingress,
+        peer: IpAddr,
+    ) -> Result<&str, Error> {
+        let serial = self.authorize(id, fingerprint)?;
+        if !self.allows_source(id, ingress, peer) {
+            return Err("device is not permitted on this relay ingress".into());
+        }
+        Ok(serial)
+    }
+
+    pub fn allows_source(&self, id: Uuid, ingress: Ingress, peer: IpAddr) -> bool {
+        let Some(unit) = self.0.get(&id) else {
+            return false;
+        };
+        match (ingress, peer) {
+            (Ingress::Direct, _) => !unit.vpn_only(),
+            (Ingress::RouterVpn, IpAddr::V4(address)) => unit.vpn_sources.contains(&address),
+            (Ingress::RouterVpn, IpAddr::V6(_)) => false,
+        }
+    }
+
+    pub fn vpn_only(&self, id: Uuid) -> Option<bool> {
+        self.0.get(&id).map(Registration::vpn_only)
+    }
+
     pub fn has_pin(&self, id: Uuid, fingerprint: &Fingerprint) -> bool {
         self.0
             .get(&id)
@@ -103,7 +170,9 @@ impl Registry {
                 .0
                 .get(&current.device_id)
                 .ok_or("inventory changes require a relay restart")?;
-            if candidate.serial != current.serial || candidate.organization != current.organization
+            if candidate.serial != current.serial
+                || candidate.organization != current.organization
+                || candidate.vpn_only() != current.vpn_only()
             {
                 return Err("inventory changes require a relay restart".into());
             }
@@ -115,6 +184,12 @@ impl Registry {
         }
         *self = updated;
         Ok(())
+    }
+}
+
+impl Registration {
+    pub fn vpn_only(&self) -> bool {
+        !self.vpn_sources.is_empty()
     }
 }
 
@@ -151,6 +226,41 @@ mod tests {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         serde_json::to_vec(&[device]).unwrap()
+    }
+
+    #[test]
+    fn vpn_access_depends_on_ingress_address_and_certificate_pin() {
+        let raw = entry(json!({
+            "vpn_sources": ["10.42.0.11", "192.168.40.15"],
+            "client_certificate_sha256": ["00".repeat(32)],
+        }));
+        let registry = Registry::parse(raw.as_slice(), false).unwrap();
+        let device = Uuid::nil();
+        let address = "10.42.0.11".parse().unwrap();
+        assert!(registry
+            .authorize_ingress(device, &[0; 32], Ingress::RouterVpn, address)
+            .is_ok());
+        assert!(registry
+            .authorize_ingress(device, &[0; 32], Ingress::Direct, address)
+            .is_err());
+        assert!(registry
+            .authorize_ingress(device, &[1; 32], Ingress::RouterVpn, address)
+            .is_err());
+        assert!(registry
+            .authorize_ingress(
+                device,
+                &[0; 32],
+                Ingress::RouterVpn,
+                "10.42.0.12".parse().unwrap()
+            )
+            .is_err());
+        let bad = entry(json!({"vpn_sources": ["10.42.0.11"]}));
+        assert!(Registry::parse(bad.as_slice(), false).is_err());
+        let bad = entry(json!({"vpn_sources": ["127.0.0.1"], "client_certificate_sha256": []}));
+        assert!(Registry::parse(bad.as_slice(), false).is_err());
+        assert!(Ingress::from_env(Some("1"), "0.0.0.0:8443").is_err());
+        assert!(Ingress::from_env(Some("1"), "[::]:8443").is_err());
+        assert!(Ingress::from_env(Some("1"), "10.42.0.1:8443").is_ok());
     }
 
     #[test]

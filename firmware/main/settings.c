@@ -6,11 +6,14 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 
 extern void settings_watch_tick(void);
 extern void settings_snapshot(board_settings_t *out);
 
 static SemaphoreHandle_t actions;
+static char vpn_relay_ips[9 * 16];
+static bool vpn_provisioned;
 static portMUX_TYPE snapshot = portMUX_INITIALIZER_UNLOCKED;
 
 static void watch(void *arg)
@@ -24,6 +27,13 @@ static void watch(void *arg)
 bool settings_storage_init(void)
 {
     if (nvs_flash_init_partition("runtime") != ESP_OK) return false;
+    nvs_handle_t h;
+    if (nvs_open_from_partition("factory", "board", NVS_READONLY, &h) != ESP_OK) return false;
+    size_t len = sizeof(vpn_relay_ips);
+    esp_err_t result = nvs_get_str(h, "vpn_relay_ips", vpn_relay_ips, &len);
+    nvs_close(h);
+    if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) return false;
+    vpn_provisioned = result == ESP_OK;
     actions = xSemaphoreCreateMutex();
     return actions != NULL;
 }
@@ -43,6 +53,7 @@ void settings_snapshot_lock(void) { portENTER_CRITICAL(&snapshot); }
 void settings_snapshot_unlock(void) { portEXIT_CRITICAL(&snapshot); }
 void settings_rollback_failed(void) { ESP_LOGE("config", "rollback storage failure"); }
 
+const char *settings_vpn_relay_ips(void) { return vpn_provisioned ? vpn_relay_ips : NULL; }
 const char *settings_default_host(void) { return unit.relay_host; }
 uint16_t settings_default_port(void) { return (uint16_t)atoi(unit.relay_port); }
 

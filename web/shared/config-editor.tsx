@@ -389,6 +389,7 @@ export function ConfigEditor({ snapshot, disabled, onApply }: EditorProps) {
           <EthernetFields initial={initial.network.ethernet} />
           <fieldset>
             <legend>Управляющий relay</legend>
+            {initial.relay.policy === "vpn_required" && <p>Управление через WireGuard маршрутизатора и mTLS. Разрешены только заводские IPv4-адреса relay.</p>}
             <label>Основной relay
               <input name="relay.primary" type="url" defaultValue={initial.relay.endpoints[0]} maxLength={256} required />
             </label>

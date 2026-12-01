@@ -1,7 +1,7 @@
 use crate::{ClientTrust, Error, Registry};
 use axum::{
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs, io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -140,6 +140,8 @@ pub struct Fleet {
     artifacts: HashMap<String, Artifact>,
     https_port: u16,
     pub(crate) sessions: crate::Sessions,
+    pub(crate) ingress: crate::registry::Ingress,
+    registry: Registry,
     db: Mutex<Connection>,
     node: String,
     meteor_lines: meteor::Lines,
@@ -825,7 +827,12 @@ async fn list_releases(State(f): State<Shared>, Path(id): Path<Uuid>, h: HeaderM
     Ok(private_json(json!({"items":items})))
 }
 
-async fn download(State(f): State<Shared>, Path(release): Path<String>, h: HeaderMap) -> Reply {
+async fn download(
+    State(f): State<Shared>,
+    Path(release): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+) -> Reply {
     let token = header(&h, "authorization")
         .and_then(|s| s.strip_prefix("Bearer "))
         .and_then(|s| Uuid::parse_str(s).ok())
@@ -839,6 +846,9 @@ async fn download(State(f): State<Shared>, Path(release): Path<String>, h: Heade
                 (grant.token == token && grant.release == release).then_some((id, session, grant))
             })
             .ok_or(Denied(403, "release_denied"))?;
+        if session.ingress == crate::registry::Ingress::RouterVpn && session.peer != peer.ip() {
+            return Err(Denied(403, "release_denied"));
+        }
         let db = f.db.lock().unwrap();
         if !ownership::current(&db, *device, session.generation)? {
             return Err(Denied(403, "release_denied"));
@@ -914,12 +924,17 @@ async fn put_config(
     if body["config"].to_string().len() > MAX_CONFIG_JSON_BYTES {
         return Err(Denied(413, "config_too_large"));
     }
+    let config = serde_json::from_value::<Config>(body["config"].clone())
+        .map_err(|_| Denied(422, "invalid_config"))?;
     if body["base_revision"]
         .as_u64()
         .is_none_or(|i| i > u32::MAX.into())
-        || !serde_json::from_value::<Config>(body["config"].clone()).is_ok_and(|c| c.valid())
+        || !config.valid()
     {
         return Err(Denied(422, "invalid_config"));
+    }
+    if f.registry.lock().unwrap().vpn_only(id) != Some(config.relay.requires_vpn()) {
+        return Err(Denied(422, "unsupported_policy"));
     }
     enqueue(&f, id, &h, body, "config.apply", "config", &c.sub)
 }
@@ -1052,16 +1067,35 @@ async fn list_jobs(
     ))
 }
 
+pub(crate) struct TlsInputs<'a> {
+    pub cert: &'a str,
+    pub key: &'a str,
+    pub verifier: ClientTrust,
+    pub renewal: tokio_rustls::TlsAcceptor,
+    pub vpn_addr: Option<IpAddr>,
+}
+
 pub async fn start(
     path: &str,
-    cert: &str,
-    key: &str,
+    tls: TlsInputs<'_>,
     registry: Registry,
     sessions: crate::Sessions,
-    verifier: ClientTrust,
-    renewal_tls: tokio_rustls::TlsAcceptor,
 ) -> Result<Shared, Error> {
     let opts: Options = serde_json::from_slice(&fs::read(path)?)?;
+    let ingress = if let Some(ip) = tls.vpn_addr {
+        if opts.listen.ip() != ip
+            || opts
+                .certificate_renew_listen
+                .is_some_and(|renew| renew.ip() != ip)
+        {
+            return Err(
+                "VPN relay HTTPS and mTLS renewal must bind its private IPv4 address".into(),
+            );
+        }
+        crate::registry::Ingress::RouterVpn
+    } else {
+        crate::registry::Ingress::Direct
+    };
     let mut db = Connection::open(&opts.database)?;
     let node = opts.relay_node.unwrap_or_else(|| "default".into());
     if node.is_empty()
@@ -1155,9 +1189,15 @@ pub async fn start(
         artifacts,
         https_port: listener.local_addr()?.port(),
         sessions,
+        ingress,
+        registry: registry.clone(),
         devices,
-        enrollment: (opts.enrollment_enabled || opts.certificate_renew_listen.is_some())
-            .then_some(enrollment::Enrollment { registry, verifier }),
+        enrollment: (opts.enrollment_enabled || opts.certificate_renew_listen.is_some()).then_some(
+            enrollment::Enrollment {
+                registry,
+                verifier: tls.verifier,
+            },
+        ),
         db: Mutex::new(db),
         node,
         meteor_lines,
@@ -1215,11 +1255,11 @@ pub async fn start(
         .layer(DefaultBodyLimit::max(16384))
         .with_state(f.clone());
     let routes = fleet_api.merge(device_api);
-    let tls = RustlsConfig::from_pem_file(cert, key).await?;
+    let https = RustlsConfig::from_pem_file(tls.cert, tls.key).await?;
 
     eprintln!("fleet {}", listener.local_addr()?);
     if let Some(address) = opts.certificate_renew_listen {
-        rotation::listen(address, renewal_tls, f.clone())?;
+        rotation::listen(address, tls.renewal, f.clone())?;
     }
     let cleanup = f.clone();
     tokio::spawn(async move {
@@ -1232,9 +1272,12 @@ pub async fn start(
             }
         }
     });
-    let server = axum_server::from_tcp_rustls(listener, tls)?;
+    let server = axum_server::from_tcp_rustls(listener, https)?;
     tokio::spawn(async move {
-        if let Err(e) = server.serve(routes.into_make_service()).await {
+        if let Err(e) = server
+            .serve(routes.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+        {
             eprintln!("fleet server ended: {e}");
         }
     });

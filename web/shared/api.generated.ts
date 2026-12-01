@@ -1075,7 +1075,10 @@ export interface components {
                 ethernet: components["schemas"]["EthernetConfig"];
             };
             relay: {
-                /** @enum {unknown} */
+                /**
+                 * @description Заводской режим транспорта. VPN-профиль использует заранее разрешённые частные IPv4-адреса relay и сохраняет mTLS.
+                 * @enum {unknown}
+                 */
                 policy: "mtls" | "vpn_required";
                 /** @description Первый адрес основной. Адреса проверяются по порядку при потере соединения. */
                 endpoints: string[];

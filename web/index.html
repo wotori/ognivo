@@ -17,6 +17,7 @@
 <section><h2>Конфигурация</h2><form id="configure">
 <label>Адрес Ethernet<select id="netmode"><option value="dhcp">Автоматически (DHCP)</option><option value="static">Статический адрес</option></select></label>
 <div id="staticip" hidden><label>IPv4<input id="ip" placeholder="192.168.1.20"></label><label>Длина префикса<input id="prefix" type="number" min="1" max="32"></label><label>Шлюз<input id="gw" placeholder="192.168.1.1"></label><label>DNS через запятую<input id="dns"></label></div>
+<p id="vpnPolicy" hidden>Управление через WireGuard маршрутизатора и mTLS. Разрешены только заводские IPv4-адреса relay.</p>
 <label>Основной relay<input id="primary" type="url" required></label><label>Первый резервный relay<input id="secondary" type="url"></label>
 <details><summary>Расширенные параметры relay</summary>
 <label>Дополнительные резервные адреса<textarea id="relayBackups" rows="3" spellcheck="false" placeholder="По одному WSS-адресу на строку, до 7"></textarea></label>

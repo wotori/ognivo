@@ -1372,7 +1372,9 @@ components:
           type: object
           required: [policy, endpoints]
           properties:
-            policy: { enum: [mtls, vpn_required] }
+            policy:
+              enum: [mtls, vpn_required]
+              description: Заводской режим транспорта. VPN-профиль использует заранее разрешённые частные IPv4-адреса relay и сохраняет mTLS.
             endpoints:
               type: array
               minItems: 1

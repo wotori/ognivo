@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from cryptography.hazmat.primitives import serialization
@@ -21,6 +21,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from fleet_e2e import build, jwt
+from bench_vpn import private_address
 
 
 def stop(process):
@@ -31,7 +32,14 @@ def stop(process):
 
 async def scenario(root, binary):
     board = root / "gateway"
-    device, serial = build(board, "127.0.0.1", 8443)
+    vpn_ip = os.environ.get("OGNIVO_TEST_VPN_IP")
+    ip = private_address(vpn_ip) if vpn_ip else "127.0.0.1"
+    device, serial = build(board, ip, 8443)
+    if vpn_ip:
+        registry_path = board / "registry.json"
+        units = json.loads(registry_path.read_text())
+        units[0]["vpn_sources"] = [ip]
+        registry_path.write_text(json.dumps(units))
     signing = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     issuer = root / "operator.pem"
     issuer.write_bytes(signing.public_key().public_bytes(
@@ -45,15 +53,16 @@ async def scenario(root, binary):
     manifest.write_text("host.fixture.manifest")
     database = root / "fleet.db"
     settings = {
-        "database": str(database), "listen": "127.0.0.1:0", "issuer": "bench",
+        "database": str(database), "listen": f"{ip}:0", "issuer": "bench",
         "audience": "fleet", "issuer_public_pem": str(issuer),
-        "certificate_renew_listen": "127.0.0.1:0",
+        "certificate_renew_listen": f"{ip}:0",
         "releases": {"fixture": {"image": str(image), "manifest": str(manifest)}},
     }
     token = jwt(signing, "bench", "gateway.read gateway.configure gateway.update gateway.diagnose gateway.enroll")
     client = ssl.create_default_context(cafile=str(board / "ca.pem"))
     client.load_cert_chain(board / "device.pem", board / "device.key")
     tls = ssl.create_default_context(cafile=str(board / "ca.pem"))
+    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=tls))
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
     boot = str(uuid4())
     measurement = {
@@ -63,7 +72,8 @@ async def scenario(root, binary):
     }
     config = {
         "schema_version": 1, "network": {"ethernet": {"mode": "dhcp"}},
-        "relay": {"policy": "mtls", "endpoints": ["wss://relay.test/device/v1/connect"]},
+        "relay": {"policy": "vpn_required" if vpn_ip else "mtls",
+                  "endpoints": [f"wss://{ip}/device/v1/connect"]},
         "ports": {port: {"mode": "raw" if port == "rs232" else "modbus_gateway", "baud_rate": 9600,
                          "data_bits": 8, "parity": "none", "stop_bits": 1} for port in ("rs232", "rs485")},
     }
@@ -96,7 +106,7 @@ async def scenario(root, binary):
             "Content-Type": "application/json",
         }, data=None if body is None else json.dumps(body).encode())
         try:
-            response = urlopen(request, context=tls, timeout=4)
+            response = opener.open(request, timeout=4)
         except HTTPError as error:
             response = error
         with response:
@@ -147,11 +157,12 @@ async def scenario(root, binary):
                 "device_id": device, "serial": serial, "model": "ognivo-puls-g1",
                 "hw_revision": "bench-1", "fw_version": "0.1.13", "config_revision": 0,
                 "boot_id": boot, "ports": ["rs232", "rs485"], "supported_versions": [1],
-                "capabilities": capabilities,
+                "capabilities": [*capabilities, "router_vpn"] if vpn_ip else capabilities,
             })
             await ws.send(json.dumps(hello))
             welcome = await receive(ws)
             assert welcome["type"] == "welcome" and welcome["reply_to"] == hello["id"]
+            assert welcome["body"].get("router_vpn", False) == bool(vpn_ip)
             yield ws, welcome["session_id"]
 
     class Journal:
@@ -181,8 +192,8 @@ async def scenario(root, binary):
         path = root / f"{name}.json"
         path.write_text(json.dumps(settings | {"relay_node": name}))
         proc = subprocess.Popen(
-            [binary, "127.0.0.1:0", board / "relay.pem", board / "relay.key", board / "ca.pem", board / "registry.json"],
-            env=os.environ | {"OGNIVO_FLEET_CONFIG": str(path)},
+            [binary, f"{ip}:0", board / "relay.pem", board / "relay.key", board / "ca.pem", board / "registry.json"],
+            env=os.environ | {"OGNIVO_FLEET_CONFIG": str(path), "OGNIVO_VPN_INGRESS": str(int(bool(vpn_ip)))},
             stderr=subprocess.PIPE, text=True,
         )
         stack.callback(stop, proc)
@@ -206,6 +217,17 @@ async def scenario(root, binary):
             assert code == 201 and rotation["state"] == "awaiting_csr"
             assert http(primary, "DELETE", f"{rotation_path}/{rotation['rotation_id']}")[0] == 204
             config_request = {"base_revision": 0, "config": candidate, "expires_at": expiry}
+            if vpn_ip:
+                for changes, reason in [
+                    ({"policy": "mtls"}, "unsupported_policy"),
+                    ({"endpoints": [f"wss://{ip}/device/v1/connect", "wss://public.example/device/v1/connect"]}, "invalid_config"),
+                ]:
+                    incompatible = config_request | {
+                        "config": candidate | {"relay": candidate["relay"] | changes},
+                    }
+                    code, error = http(primary, "PUT", f"{operator}/config", incompatible,
+                                       {"Idempotency-Key": str(uuid4()), "If-Match": '"0"'})
+                    assert (code, error["code"]) == (422, reason)
             oversized_profiles = [
                 profile | {"transport": {"mode": "client", "addresses": [
                     {"host": f"meter-{index}-{replica}." + "standby-subnet." * 8 + "factory.test", "port": 4201}

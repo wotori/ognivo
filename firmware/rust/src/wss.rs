@@ -131,6 +131,10 @@ fn session(
     let mut hello = snapshot.hello();
     hello.identification_hex = relay.identification_hex.clone();
     hello.serial_chunk_bytes = relay.serial_chunk_bytes;
+    let vpn = relay.requires_vpn();
+    if vpn {
+        hello.capabilities.push(wss::CAP_ROUTER_VPN.into());
+    }
     if !transport.send(wss::encode(
         "hello",
         request.as_str(),
@@ -150,7 +154,7 @@ fn session(
     let Some(session_id) = welcome.session_id.map(alloc::string::String::from) else {
         return false;
     };
-    if settings::settings_epoch() != configuration_epoch {
+    if config.router_vpn != vpn || settings::settings_epoch() != configuration_epoch {
         return false;
     }
     if let Some(max) = relay.serial_chunk_bytes {

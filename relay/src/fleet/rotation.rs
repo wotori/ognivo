@@ -19,7 +19,13 @@ use axum_server::accept::Accept;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{future::Future, io, net::SocketAddr, pin::Pin, time::Duration};
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    time::Duration,
+};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
 use uuid::Uuid;
@@ -33,6 +39,7 @@ const NO_SESSION: Denied = Denied(409, "rotation_session_required");
 #[derive(Clone)]
 struct Peer {
     device: Uuid,
+    address: IpAddr,
     fingerprint: Fingerprint,
     spki: [u8; 32],
 }
@@ -48,6 +55,7 @@ impl Accept<TcpStream, Router> for RenewalTls {
     fn accept(&self, stream: TcpStream, routes: Router) -> Self::Future {
         let tls = self.0.clone();
         Box::pin(async move {
+            let address = stream.peer_addr()?.ip();
             let stream = timeout(Duration::from_secs(8), tls.accept(stream)).await??;
             let cert = stream
                 .get_ref()
@@ -61,6 +69,7 @@ impl Accept<TcpStream, Router> for RenewalTls {
             let spki = digest(parsed.public_key().raw);
             let routes = routes.layer(Extension(Peer {
                 device,
+                address,
                 fingerprint,
                 spki,
             }));
@@ -381,7 +390,9 @@ async fn active(State(f): State<Shared>, Extension(peer): Extension<Peer>) -> Re
         .as_ref()
         .ok_or(Denied(404, "rotation_disabled"))?;
     let registry = trust.registry.lock().unwrap();
-    if !registry.has_pin(peer.device, &peer.fingerprint) {
+    if !registry.has_pin(peer.device, &peer.fingerprint)
+        || !registry.allows_source(peer.device, f.ingress, peer.address)
+    {
         return Err(INVALID_PEER);
     }
     let (org, _) = f.devices.get(&peer.device).ok_or(INVALID_PEER)?;
@@ -422,7 +433,9 @@ async fn submit(
         .as_ref()
         .ok_or(Denied(404, "rotation_disabled"))?;
     let registry = trust.registry.lock().unwrap();
-    if !registry.has_pin(peer.device, &peer.fingerprint) {
+    if !registry.has_pin(peer.device, &peer.fingerprint)
+        || !registry.allows_source(peer.device, f.ingress, peer.address)
+    {
         return Err(INVALID_PEER);
     }
     let (org, _) = f.devices.get(&peer.device).ok_or(INVALID_PEER)?;
@@ -482,7 +495,9 @@ async fn confirm(
         .as_ref()
         .ok_or(Denied(404, "rotation_disabled"))?;
     let registry = trust.registry.lock().unwrap();
-    if !registry.has_pin(peer.device, &peer.fingerprint) {
+    if !registry.has_pin(peer.device, &peer.fingerprint)
+        || !registry.allows_source(peer.device, f.ingress, peer.address)
+    {
         return Err(INVALID_PEER);
     }
     let (org, _) = f.devices.get(&peer.device).ok_or(INVALID_PEER)?;

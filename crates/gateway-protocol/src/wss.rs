@@ -3,6 +3,7 @@ pub use crate::PROTOCOL_VERSION as VERSION;
 pub const CAP_DURABLE_JOBS: &str = "durable_jobs";
 pub const CAP_CONFIG_TRIAL_REPORT: &str = "config_trial_report";
 pub const CAP_OTA_DOWNLOAD_REBIND: &str = "ota_download_rebind";
+pub const CAP_ROUTER_VPN: &str = "router_vpn";
 pub const MAX_MESSAGE_BYTES: usize = 16_384;
 pub const MAX_CHUNK_BYTES: usize = 4096;
 pub const MAX_OPEN_CHANNELS: usize = 2;
@@ -124,6 +125,8 @@ pub struct Welcome {
     pub max_open_channels: usize,
     #[serde(default)]
     pub telemetry: bool,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub router_vpn: bool,
     #[serde(default)]
     pub desired_config_revision: u32,
 }
