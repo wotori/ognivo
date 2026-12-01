@@ -1,3 +1,4 @@
+#include "board.h"
 #include "identity.h"
 #include <string.h>
 #include <time.h>
@@ -90,6 +91,7 @@ bool web_pbkdf2(const uint8_t *password, size_t length, const uint8_t *salt, siz
 
 static esp_err_t route(httpd_req_t *request)
 {
+    if (!board_management_socket_allowed(httpd_req_to_sockfd(request))) return ESP_FAIL;
     unsigned method;
     switch (request->method) {
         case HTTP_GET: method = 0; break;

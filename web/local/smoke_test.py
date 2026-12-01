@@ -39,6 +39,7 @@ STATUS = {
     "serial": "G1-REACT", "fw_version": "0.1.12", "active_slot": "ota_0",
     "link": "online", "time_quality": "trusted", "ports": {"rs232": PORT, "rs485": PORT},
     "tcp_connections": ["online", "listening", "connecting"],
+    "uplink": "ethernet",
     "tcp_client_address_positions": [2, None, 1], "tcp_wake_supported": True,
     "tcp_identification_failures": [{"reason": "mismatch", "address_position": 1}, {"reason": "timeout"}, None],
 }
@@ -223,6 +224,7 @@ def main():
             page.get_by_text("Подключение · Основной адрес", exact=False).wait_for()
             page.get_by_text("Последний отказ · Адрес 1 · Неверное подтверждение").wait_for()
             page.get_by_text("Последний отказ · Тайм-аут подтверждения").wait_for()
+            page.get_by_role("region", name="Состояние шлюза").get_by_text("Ethernet", exact=True).wait_for()
             page.get_by_role("button", name="Диагностика", exact=True).click()
             page.get_by_role("button", name="Показать журнал").click()
             page.get_by_text("Прошлая загрузка", exact=False).wait_for()

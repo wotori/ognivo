@@ -1,0 +1,2 @@
+# Optional SDK PPP adapter profile. Board code supplies the modem transport.
+CONFIG_LWIP_PPP_SUPPORT=y

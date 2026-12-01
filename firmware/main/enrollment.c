@@ -396,7 +396,7 @@ static esp_err_t collect_response(esp_http_client_event_t *event)
     return ESP_OK;
 }
 
-static int fleet_https(const char *path, const char *port, esp_http_client_method_t method,
+static int fleet_https(uint8_t uplink, const char *path, const char *port, esp_http_client_method_t method,
                        const void *candidate, bool mutual, const char *body, size_t length,
                        unsigned char *output, size_t capacity, size_t *received)
 {
@@ -407,7 +407,7 @@ static int fleet_https(const char *path, const char *port, esp_http_client_metho
     const char *certificate = NULL, *key = NULL;
     if (mutual) enrollment_credentials(candidate, &certificate, &key);
     struct ifreq interface;
-    if (!board_ethernet_interface(&interface)) return -1;
+    if (!board_uplink_interface(uplink, &interface)) return -1;
     const esp_http_client_config_t config = {
         .if_name = &interface,
         .url = url,
@@ -433,14 +433,14 @@ static int fleet_https(const char *path, const char *port, esp_http_client_metho
     esp_http_client_cleanup(client);
     return status;
 }
-int enrollment_https(const char *body, size_t length,
+int enrollment_https(uint8_t uplink, const char *body, size_t length,
                      unsigned char *output, size_t capacity, size_t *received)
 {
-    return fleet_https("/device/v1/enroll", unit.enroll_port, HTTP_METHOD_POST, NULL, false,
+    return fleet_https(uplink, "/device/v1/enroll", unit.enroll_port, HTTP_METHOD_POST, NULL, false,
                        body, length, output, capacity, received);
 }
 
-int rotation_https(const char *id, const void *candidate, const char *body, size_t length,
+int rotation_https(uint8_t uplink, const char *id, const void *candidate, const char *body, size_t length,
                    unsigned char *output, size_t capacity, size_t *received)
 {
     const char *path = "/device/v1/certificate/renew";
@@ -450,6 +450,6 @@ int rotation_https(const char *id, const void *candidate, const char *body, size
         if (size <= 0 || (size_t)size >= sizeof(confirm) || !candidate) return -1;
         path = confirm;
     }
-    return fleet_https(path, unit.renew_port, id || body ? HTTP_METHOD_POST : HTTP_METHOD_GET,
+    return fleet_https(uplink, path, unit.renew_port, id || body ? HTTP_METHOD_POST : HTTP_METHOD_GET,
                        candidate, true, body, length, output, capacity, received);
 }

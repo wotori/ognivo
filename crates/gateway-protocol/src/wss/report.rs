@@ -195,7 +195,9 @@ pub const DIAG_DRY_CONTACTS: [[u8; 2]; 3] = [[10, 11], [12, 13], [14, 15]];
 
 pub const DIAG_ETHERNET_PATH_CHANGED: u8 = 16;
 
-pub const DIAGNOSTIC_CODES: [&str; 17] = [
+pub const DIAG_CELLULAR_PATH_CHANGED: u8 = 17;
+
+pub const DIAGNOSTIC_CODES: [&str; 18] = [
     "boot",
     "ethernet.address",
     "relay.connected",
@@ -213,6 +215,7 @@ pub const DIAGNOSTIC_CODES: [&str; 17] = [
     "input.3.open",
     "input.3.closed",
     "ethernet.path_changed",
+    "cellular.path_changed",
 ];
 pub const SUPPORT_JOB_EVENTS: usize = 20;
 

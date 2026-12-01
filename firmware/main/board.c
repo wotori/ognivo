@@ -16,11 +16,14 @@
 #include "freertos/FreeRTOS.h"
 #include "lwip/sockets.h"
 #include <stdatomic.h>
+#include <string.h>
 
 esp_netif_t *ethernet;
 // The default event loop owns updates. Bit zero is carrier state and the
 // other bits distinguish successive links even when DHCP assigns the same IP.
 static atomic_uint_least32_t ethernet_link;
+static atomic_uint_least32_t cellular_link;
+static _Atomic(esp_netif_t *) cellular_netif;
 static portMUX_TYPE diagnostic_mutex=portMUX_INITIALIZER_UNLOCKED;
 void diagnostics_lock(void) { portENTER_CRITICAL(&diagnostic_mutex); }
 void diagnostics_unlock(void) { portEXIT_CRITICAL(&diagnostic_mutex); }
@@ -47,24 +50,98 @@ static void got_address(void *ctx, esp_event_base_t base, int32_t id, void *data
     ESP_LOGI("ethernet", "DHCP " IPSTR, IP2STR(&event->ip_info.ip));
 }
 
-bool board_ethernet_path(board_ipv4_path_t *path)
+static void cellular_address_changed(void *ctx, esp_event_base_t base, int32_t id, void *data)
 {
-    uint32_t before = atomic_load_explicit(&ethernet_link, memory_order_acquire);
+    const ip_event_got_ip_t *event = data;
+    if (!event || event->esp_netif != ctx) return;
+    uint32_t generation = atomic_load_explicit(&cellular_link, memory_order_relaxed);
+    atomic_store_explicit(&cellular_link, ((generation + 2u) & ~1u) |
+        (id == IP_EVENT_PPP_GOT_IP), memory_order_release);
+}
+
+bool board_attach_cellular(esp_netif_t *net)
+{
+    if (!net || !(esp_netif_get_flags(net) & ESP_NETIF_FLAG_IS_PPP) ||
+        atomic_load_explicit(&cellular_netif, memory_order_acquire)) return false;
+    if (esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_GOT_IP, cellular_address_changed, net) != ESP_OK) {
+        return false;
+    }
+    if (esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_LOST_IP, cellular_address_changed, net) != ESP_OK) {
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_PPP_GOT_IP, cellular_address_changed);
+        return false;
+    }
+    atomic_store_explicit(&cellular_netif, net, memory_order_release);
+    return true;
+}
+
+static esp_netif_t *uplink_netif(uint8_t uplink)
+{
+    if (uplink == BOARD_UPLINK_ETHERNET) return ethernet;
+    if (uplink == BOARD_UPLINK_CELLULAR) {
+        return atomic_load_explicit(&cellular_netif, memory_order_acquire);
+    }
+    return NULL;
+}
+
+bool board_uplink_path(uint8_t uplink, board_ipv4_path_t *path)
+{
+    esp_netif_t *net = uplink_netif(uplink);
+    if (!net) return false;
+    atomic_uint_least32_t *link = uplink == BOARD_UPLINK_ETHERNET ? &ethernet_link : &cellular_link;
+    uint32_t before = atomic_load_explicit(link, memory_order_acquire);
     esp_netif_ip_info_t ip;
-    if (!(before & 1u) || !ethernet || !esp_netif_is_netif_up(ethernet) ||
-        esp_netif_get_ip_info(ethernet, &ip) != ESP_OK || !ip.ip.addr ||
-        before != atomic_load_explicit(&ethernet_link, memory_order_acquire)) return false;
+    if (!(before & 1u) || !esp_netif_is_netif_up(net) ||
+        esp_netif_get_ip_info(net, &ip) != ESP_OK || !ip.ip.addr ||
+        before != atomic_load_explicit(link, memory_order_acquire)) return false;
     *path = (board_ipv4_path_t){.address = ip.ip.addr, .mask = ip.netmask.addr,
         .gateway = ip.gw.addr, .generation = before};
     return true;
 }
 
+bool board_uplink_interface(uint8_t uplink, struct ifreq *interface)
+{
+    board_ipv4_path_t path;
+    *interface = (struct ifreq){0};
+    if (!board_uplink_path(uplink, &path)) return false;
+    return esp_netif_get_netif_impl_name(uplink_netif(uplink), interface->ifr_name) == ESP_OK &&
+        interface->ifr_name[0] != '\0';
+}
+
 bool board_ethernet_interface(struct ifreq *interface)
 {
-    *interface = (struct ifreq){0};
-    if (!ethernet || !esp_netif_is_netif_up(ethernet)) return false;
-    return esp_netif_get_netif_impl_name(ethernet, interface->ifr_name) == ESP_OK &&
-        interface->ifr_name[0] != '\0';
+    return board_uplink_interface(BOARD_UPLINK_ETHERNET, interface);
+}
+
+static bool management_address_matches(esp_netif_t *net, uint32_t address)
+{
+    esp_netif_ip_info_t ip;
+    return address && net && esp_netif_is_netif_up(net) &&
+        esp_netif_get_ip_info(net, &ip) == ESP_OK && ip.ip.addr == address;
+}
+
+bool board_management_socket_allowed(int socket_fd)
+{
+    esp_netif_t *cellular = atomic_load_explicit(&cellular_netif, memory_order_acquire);
+    if (!cellular) return true;
+    struct sockaddr_storage local;
+    socklen_t length = sizeof(local);
+    if (getsockname(socket_fd, (struct sockaddr *)&local, &length) != 0) return false;
+
+    uint32_t address;
+    if (local.ss_family == AF_INET) {
+        address = ((const struct sockaddr_in *)&local)->sin_addr.s_addr;
+#if CONFIG_LWIP_IPV6
+    } else if (local.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *ipv6 = (const struct sockaddr_in6 *)&local;
+        if (!IN6_IS_ADDR_V4MAPPED(&ipv6->sin6_addr)) return false;
+        memcpy(&address, &ipv6->sin6_addr.s6_addr[12], sizeof(address));
+#endif
+    } else {
+        return false;
+    }
+    if (management_address_matches(cellular, address)) return false;
+    return management_address_matches(ethernet, address) ||
+        management_address_matches(esp_netif_get_handle_from_ifkey("WIFI_AP_DEF"), address);
 }
 
 void board_enable_boot_entropy(void) { bootloader_random_enable(); }

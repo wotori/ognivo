@@ -9,7 +9,7 @@ use gateway_core::maintenance::Activity;
 use gateway_protocol::{deadline, wss::uuid};
 use serde_json::{json, Value};
 
-use crate::{identity, MAINTENANCE_ACTIVITY};
+use crate::{identity, uplink::Uplink, MAINTENANCE_ACTIVITY};
 
 const POLL_US: i64 = 30_000_000;
 const RETRY_US: i64 = 60_000_000;
@@ -36,6 +36,7 @@ extern "C" {
     fn rotation_discard(candidate: *const c_void);
     fn rotation_release(candidate: *mut c_void);
     fn rotation_https(
+        uplink: Uplink,
         id: *const c_char,
         candidate: *const c_void,
         body: *const u8,
@@ -140,7 +141,7 @@ impl Trial {
         self.record.handle.as_ptr()
     }
 
-    pub(super) fn confirm(&mut self) {
+    pub(super) fn confirm(&mut self, uplink: Uplink) {
         let next = TrialProgress {
             confirming: true,
             ..self.record.progress
@@ -150,7 +151,9 @@ impl Trial {
         if !self.record.save(next) {
             return;
         }
-        let Some((status, body)) = exchange(Some(self.record.id()), self.credentials(), &[]) else {
+        let Some((status, body)) =
+            exchange(uplink, Some(self.record.id()), self.credentials(), &[])
+        else {
             return;
         };
         match confirmation(status, &body, self.record.id().to_str().unwrap_or_default()) {
@@ -223,7 +226,7 @@ impl Scheduler {
 
     /// Called after a correlated heartbeat acknowledgement on the active pair.
     /// Returning true releases the active transport before opening the trial.
-    pub(super) fn poll(&mut self, host: &CStr, port: u16, time: i64) -> bool {
+    pub(super) fn poll(&mut self, host: &CStr, port: u16, time: i64, uplink: Uplink) -> bool {
         if !self.enabled || time < self.poll_after || !factory_endpoint(host, port) {
             return false;
         }
@@ -238,7 +241,7 @@ impl Scheduler {
         let staged = record
             .as_ref()
             .is_some_and(|saved| saved.progress.available(utc, saved.expires));
-        let ready = time >= self.try_after && (staged || download(record.as_ref(), utc));
+        let ready = time >= self.try_after && (staged || download(record.as_ref(), utc, uplink));
         drop(activity);
         if ready {
             self.scan_after = 0;
@@ -247,8 +250,8 @@ impl Scheduler {
     }
 }
 
-fn download(saved: Option<&Record>, utc: i64) -> bool {
-    let Some((200, body)) = exchange(None, ptr::null(), &[]) else {
+fn download(saved: Option<&Record>, utc: i64, uplink: Uplink) -> bool {
+    let Some((200, body)) = exchange(uplink, None, ptr::null(), &[]) else {
         return false;
     };
     let (Some(id_text), Some(state), Some(deadline_text)) = (
@@ -285,7 +288,7 @@ fn download(saved: Option<&Record>, utc: i64) -> bool {
     let Ok(payload) = serde_json::to_vec(&json!({"rotation_id": id_text, "csr_pem": csr})) else {
         return false;
     };
-    let Some((200, issued)) = exchange(None, ptr::null(), &payload) else {
+    let Some((200, issued)) = exchange(uplink, None, ptr::null(), &payload) else {
         return false;
     };
     if issued["rotation_id"] != id_text
@@ -307,13 +310,19 @@ fn pem(value: &Value) -> Option<CString> {
     CString::new(value.as_str()?).ok()
 }
 
-fn exchange(id: Option<&CStr>, candidate: *const c_void, payload: &[u8]) -> Option<(c_int, Value)> {
+fn exchange(
+    uplink: Uplink,
+    id: Option<&CStr>,
+    candidate: *const c_void,
+    payload: &[u8],
+) -> Option<(c_int, Value)> {
     let mut response = Vec::new();
     response.try_reserve_exact(8192).ok()?;
     response.resize(8192, 0);
     let mut length = 0;
     let status = unsafe {
         rotation_https(
+            uplink,
             id.map_or(ptr::null(), CStr::as_ptr),
             candidate,
             if payload.is_empty() {

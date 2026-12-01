@@ -23,6 +23,8 @@ export type LocalSession = Schemas["Session"];
 export type LocalEnrollmentStatus = Schemas["LocalEnrollmentStatus"];
 export type ConsoleSession = Schemas["ConsoleSession"];
 
+export const uplinkNames = { ethernet: "Ethernet", wifi: "Wi-Fi", lte: "LTE", none: "—" };
+
 export function tcpAddressLabel(position?: number | null): string {
   if (position === 1) return " · Основной адрес";
   return position ? ` · Резервный адрес ${position}` : "";

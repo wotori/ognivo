@@ -22,6 +22,7 @@ mod settings;
 mod tcp;
 mod telemetry;
 mod time_bootstrap;
+mod uplink;
 mod web_access;
 mod web_api;
 mod wss;

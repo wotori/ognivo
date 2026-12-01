@@ -16,7 +16,7 @@ use gateway_protocol::{
 };
 use serde_json::Value;
 
-use crate::{command_store::CommandStore, diagnostics, identity, ota, settings};
+use crate::{command_store::CommandStore, diagnostics, identity, ota, settings, uplink::Path};
 
 extern "C" {
     fn mbedtls_sha256(data: *const u8, count: usize, digest: *mut u8, sha224: c_int) -> c_int;
@@ -45,7 +45,7 @@ fn config_result(id: &str, data: Option<Value>) -> JobReport {
     }
 }
 
-pub fn run(frame: &Frame<'_>, job: RemoteJob<'_>, relay_host: &CStr) -> JobReport {
+pub fn run(frame: &Frame<'_>, job: RemoteJob<'_>, relay_host: &CStr, path: Path) -> JobReport {
     let id = frame.id;
     let Some((now, expires)) = identity::utc()
         .zip(deadline::parse(job.expires_at))
@@ -63,7 +63,7 @@ pub fn run(frame: &Frame<'_>, job: RemoteJob<'_>, relay_host: &CStr) -> JobRepor
     };
     match command_journal::reserve(&mut store, request, now) {
         Ok(Decision::Execute(reservation)) => {
-            let mut response = execute(id, job.command, relay_host, expires);
+            let mut response = execute(id, job.command, relay_host, expires, path);
             if persist_result(reservation, &mut store, &mut response) {
                 response
             } else {
@@ -213,7 +213,13 @@ fn persist_result(
     bounded_journal_result(result).is_some_and(|data| reservation.finish(store, &data).is_ok())
 }
 
-fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr, expires: i64) -> JobReport {
+fn execute(
+    id: &str,
+    command: RemoteCommand<'_>,
+    host: &CStr,
+    expires: i64,
+    path: Path,
+) -> JobReport {
     match command {
         RemoteCommand::Apply {
             revision,
@@ -238,7 +244,7 @@ fn execute(id: &str, command: RemoteCommand<'_>, host: &CStr, expires: i64) -> J
             manifest,
             token,
             port,
-        } => ota::download(id, manifest, release, token, port, host)
+        } => ota::download(id, manifest, release, token, port, (host, path))
             .unwrap_or_else(|| rejected(id, JobState::Failed, "release_rejected")),
         RemoteCommand::Diagnostics => {
             let mut response = JobReport::new(id.into(), JobState::Succeeded);

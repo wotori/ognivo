@@ -48,10 +48,10 @@ void relay_close(relay_handles_t *connection)
 }
 
 bool relay_connect(const char *host, uint16_t port, const char *path, const char *protocol,
-                   unsigned wait_ms, const void *candidate, relay_handles_t *out)
+                   unsigned wait_ms, const void *candidate, uint8_t uplink, relay_handles_t *out)
 {
     struct ifreq interface;
-    if (!board_ethernet_interface(&interface)) return false;
+    if (!board_uplink_interface(uplink, &interface)) return false;
     out->tls = esp_transport_ssl_init();
     if (!out->tls) return false;
     out->websocket = esp_transport_ws_init(out->tls);

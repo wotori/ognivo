@@ -5,7 +5,11 @@ use core::{
 };
 use serde_json::{json, Value};
 
-use crate::{identity, web_api::Failure};
+use crate::{
+    identity,
+    uplink::{Path, Paths, Uplink},
+    web_api::Failure,
+};
 
 extern "C" {
     fn enrollment_factory_enabled() -> bool;
@@ -13,6 +17,7 @@ extern "C" {
     fn identity_device_id() -> *const c_char;
     fn enrollment_csr(output: *mut u8, capacity: usize) -> bool;
     fn enrollment_https(
+        uplink: Uplink,
         body: *const u8,
         length: usize,
         output: *mut u8,
@@ -20,7 +25,6 @@ extern "C" {
         received: &mut usize,
     ) -> c_int;
     fn enrollment_install(certificate: *const c_char, chain: *const c_char) -> c_int;
-    fn relay_ethernet_ready() -> bool;
 }
 
 #[derive(Clone, Copy)]
@@ -107,9 +111,10 @@ pub fn submit(token: &str) -> Result<(), Failure> {
     if !identity::trusted_time() {
         return Err((409, "enrollment_clock_required"));
     }
-    if !unsafe { relay_ethernet_ready() } {
-        return Err((503, "enrollment_unavailable"));
-    }
+    let paths = Paths::read();
+    let path = paths
+        .preferred(None)
+        .ok_or((503, "enrollment_unavailable"))?;
     let _activity = crate::MAINTENANCE_ACTIVITY
         .acquire()
         .ok_or((409, "updater_busy"))?;
@@ -132,15 +137,24 @@ pub fn submit(token: &str) -> Result<(), Failure> {
         .map_err(|_| (503, "memory"))?;
     buffer.resize(8192, 0);
     let mut received = 0;
-    let code = unsafe {
-        enrollment_https(
-            body.as_ptr(),
-            body.len(),
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut received,
-        )
+    let mut request = |uplink| {
+        received = 0;
+        unsafe {
+            enrollment_https(
+                uplink,
+                body.as_ptr(),
+                body.len(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut received,
+            )
+        }
     };
+    let mut code = request(path.uplink);
+    if code < 0 && path.uplink == Uplink::Ethernet && paths.cellular.is_some_and(Path::is_current) {
+        // A lost response can be retried with the same CSR and claim token.
+        code = request(Uplink::Cellular);
+    }
     let payload = if matches!(code, 200 | 202) {
         serde_json::from_slice(
             buffer

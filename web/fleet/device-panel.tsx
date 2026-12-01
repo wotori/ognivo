@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
 import { DryContacts } from "../shared/dry-contacts";
-import { downloadSupportReport, tcpAddressLabel, tcpIdentificationFailureLabel, type ConfigSnapshot, type GatewayConfig, type Job } from "../shared/management";
+import { downloadSupportReport, tcpAddressLabel, tcpIdentificationFailureLabel, uplinkNames, type ConfigSnapshot, type GatewayConfig, type Job } from "../shared/management";
 import { describeError, FleetApi, FleetError, type FleetConfig, type FleetDevice, type FleetJob, type Release, type Session } from "./api";
 import { EnrollmentPanel } from "./enrollment";
 import { RotationPanel } from "./rotation";
@@ -250,6 +250,9 @@ export function DevicePanel({ id, api, session, onExpired }: DeviceProps) {
         <dl className="facts">
           <dt>Идентификатор</dt><dd>{core.device.device_id}</dd>
           <dt>Последний отчёт</dt><dd>{timeLabel(core.device.observed_at)}</dd>
+          {core.device.uplink && core.device.uplink !== "none" && (
+            <><dt>Канал управления</dt><dd>{uplinkNames[core.device.uplink]}</dd></>
+          )}
           <dt>Активный слот</dt><dd>{core.device.active_slot ?? "—"}</dd>
           {core.device.tcp_connections?.map((state, index) =>
             <div className="fact-pair" key={index}>

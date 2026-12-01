@@ -134,10 +134,10 @@ void ota_digest_drop(mbedtls_sha256_context *context)
     free(context);
 }
 
-esp_http_client_handle_t ota_http_open(const char *url, const char *auth, int64_t *length)
+esp_http_client_handle_t ota_http_open(uint8_t uplink, const char *url, const char *auth, int64_t *length)
 {
     struct ifreq interface;
-    if (!board_ethernet_interface(&interface)) return NULL;
+    if (!board_uplink_interface(uplink, &interface)) return NULL;
     const esp_http_client_config_t config = {
         .if_name = &interface,
         .url = url, .cert_pem = unit.ca, .timeout_ms = 5000,

@@ -290,11 +290,12 @@ static bool start_tcp(int fd, const struct sockaddr *peer, socklen_t len)
     return fcntl(fd, F_SETFL, 0) == 0 && send_timeout(fd) && data_keepalive(fd);
 }
 
-int ports_tcp_connect(const char *host, uint16_t port)
+int ports_tcp_connect_on(const char *host, uint16_t port, uint8_t uplink)
 {
-    struct sockaddr_in local = {.sin_family = AF_INET};
+    board_ipv4_path_t path;
     struct ifreq interface;
-    if (!wired_address(&local.sin_addr) || !board_ethernet_interface(&interface)) return -1;
+    if (!board_uplink_path(uplink, &path) || !board_uplink_interface(uplink, &interface)) return -1;
+    struct sockaddr_in local = {.sin_family = AF_INET, .sin_addr.s_addr = path.address};
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
     char service[6];
     snprintf(service, sizeof(service), "%u", (unsigned)port);
@@ -314,6 +315,11 @@ int ports_tcp_connect(const char *host, uint16_t port)
     }
     freeaddrinfo(peers);
     return connected;
+}
+
+int ports_tcp_connect(const char *host, uint16_t port)
+{
+    return ports_tcp_connect_on(host, port, BOARD_UPLINK_ETHERNET);
 }
 
 int ports_tcp_accept(int fd, uint32_t *address)

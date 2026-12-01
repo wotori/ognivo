@@ -66,6 +66,7 @@ def main():
             "link": "online" if state["online"] else "offline",
             "time_quality": "trusted", "ports": {"rs232": PORT, "rs485": PORT},
             "tcp_connections": ["online", "listening", "connecting"],
+            "uplink": "lte",
             "tcp_client_address_positions": [2, None, 1], "tcp_wake_supported": True,
             "tcp_identification_failures": [{"reason": "mismatch", "address_position": 1}, {"reason": "timeout"}, None],
         }
@@ -490,6 +491,7 @@ def main():
             page.get_by_text("Подключается · Основной адрес", exact=False).wait_for()
             page.get_by_text("Последний отказ · Адрес 1 · Неверное подтверждение").wait_for()
             page.get_by_text("Последний отказ · Тайм-аут подтверждения").wait_for()
+            page.get_by_role("region", name="Состояние шлюза").get_by_text("LTE", exact=True).wait_for()
             page.get_by_role("button", name="Включить TCP 1 на 2 минуты").click()
             page.get_by_role("button", name="TCP-профиль · Завершено").wait_for()
 

@@ -1,3 +1,4 @@
+use crate::uplink::Uplink;
 use alloc::string::String;
 use core::{
     ffi::{c_char, CStr},
@@ -163,7 +164,7 @@ impl DeviceSnapshot {
         build_id
     }
 
-    pub fn hello(&self) -> Hello {
+    pub fn hello(&self, uplink: Uplink) -> Hello {
         Hello {
             device_id: self.string(self.id),
             serial: self.string(self.serial),
@@ -192,7 +193,7 @@ impl DeviceSnapshot {
             .collect(),
             config_revision: self.revision,
             build_id: Some(self.build_id()),
-            uplink: Some("ethernet".into()),
+            uplink: Some(uplink.label().into()),
             identification_hex: None,
             serial_chunk_bytes: None,
         }
@@ -201,6 +202,9 @@ impl DeviceSnapshot {
     pub fn status(&self) -> DeviceStatus {
         let [rs232, rs485] = self.ports.map(PortStatus::from);
         let mut additional = alloc::collections::BTreeMap::new();
+        if let Some(uplink) = crate::wss::active_uplink() {
+            additional.insert("uplink".into(), serde_json::json!(uplink.label()));
+        }
         let connections = crate::connections::status();
         if !connections.states.is_empty() {
             additional.insert(

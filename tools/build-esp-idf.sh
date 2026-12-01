@@ -5,6 +5,7 @@ build_options=(build --release --locked)
 target_name=esp-idf
 artifact_dir="$root/dist"
 secure_boot=false
+ppp=false
 export OGNIVO_WEB_ASSETS="$root/web"
 case "$#:${1:-}:${2:-}" in
     0::) ;;
@@ -17,6 +18,14 @@ case "$#:${1:-}:${2:-}" in
         target_name=esp-idf-react-ui
         OGNIVO_WEB_ASSETS=$("$root/tools/build-web-assets.sh" cargo)
         ;;
+    1:--ppp:|2:--ppp:--react-ui)
+        ppp=true
+        target_name=esp-idf-ppp
+        if [[ "$#" == 2 ]]; then
+            target_name+="-react-ui"
+            OGNIVO_WEB_ASSETS=$("$root/tools/build-web-assets.sh" cargo)
+        fi
+        ;;
     1:--secure-boot:|2:--secure-boot:--react-ui)
         secure_boot=true
         target_name=esp-idf-secure-boot
@@ -27,7 +36,7 @@ case "$#:${1:-}:${2:-}" in
         artifact_dir="$root/dist/$target_name"
         ;;
     *)
-        printf '%s\n' "Usage: $0 [--bench-ota-hold | [--secure-boot] [--react-ui]]" >&2
+        printf '%s\n' "Usage: $0 [--bench-ota-hold | [--secure-boot | --ppp] [--react-ui]]" >&2
         exit 2
         ;;
 esac
@@ -43,14 +52,14 @@ command -v ldproxy >/dev/null || {
 
 export ESP_IDF_TOOLS_INSTALL_DIR=fromenv
 export CARGO_WORKSPACE_DIR="$root/firmware/esp-idf" ESP_IDF_SYS_ROOT_CRATE=ognivo-puls-g1
-if "$secure_boot" && [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+if { "$secure_boot" || "$ppp"; } && [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
     CARGO_TARGET_DIR="$CARGO_TARGET_DIR/$target_name"
 fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/$target_name}"
 mkdir -p "$CARGO_TARGET_DIR"
 CARGO_TARGET_DIR=$(cd "$CARGO_TARGET_DIR" && pwd)
 defaults="$CARGO_TARGET_DIR/ognivo-sdkconfig.defaults"
-python - "$root" "$defaults" "$OGNIVO_WEB_ASSETS" "$secure_boot" <<'PY'
+python - "$root" "$defaults" "$OGNIVO_WEB_ASSETS" "$secure_boot" "$ppp" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
@@ -66,6 +75,8 @@ if sys.argv[4] == "true":
                        if not line.startswith("CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="))
     config += "\n" + overlay
     partition_file = root / "firmware/partitions-secure-boot.csv"
+if sys.argv[5] == "true":
+    config += "\n" + (root / "firmware/sdkconfig.ppp").read_text()
 config = config.replace(f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_file.name}"',
                         f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_file}"')
 # esp-idf-sys watches the defaults file and needs to revisit CMake when the
@@ -115,9 +126,16 @@ if "$secure_boot"; then
     exit 0
 fi
 name="ognivo-puls-g1-$(cat "$root/VERSION")-esp-idf"
+if "$ppp"; then
+    if ! grep -Fxq 'CONFIG_LWIP_PPP_SUPPORT=y' "$sdk_build/../sdkconfig"; then
+        printf '%s\n' 'The requested PPP profile did not enable lwIP PPP support.' >&2
+        exit 1
+    fi
+    name="$name-ppp"
+fi
 if [[ "$target_name" == esp-idf-bench-ota-hold ]]; then
     name="$name-bench-ota-hold"
-elif [[ "$target_name" == esp-idf-react-ui ]]; then
+elif [[ "$target_name" == *-react-ui ]]; then
     name="$name-react-ui"
 fi
 mkdir -p "$artifact_dir"

@@ -6,6 +6,7 @@ use core::{
 use gateway_protocol::wss::{Frame, WireError, SUBPROTOCOL};
 
 use super::now;
+use crate::uplink::Uplink;
 
 const CONNECT_WAIT_MS: u32 = 5_000;
 const SEND_WAIT_MS: u32 = 3_000;
@@ -26,6 +27,7 @@ extern "C" {
         protocol: *const c_char,
         wait: u32,
         credential: *const c_void,
+        uplink: Uplink,
         out: &mut Transport,
     ) -> bool;
     fn relay_close(connection: &mut Transport);
@@ -38,7 +40,12 @@ extern "C" {
 }
 
 impl Transport {
-    pub fn connect(host: &CStr, port: u16, credential: *const c_void) -> Option<Self> {
+    pub fn connect(
+        host: &CStr,
+        port: u16,
+        credential: *const c_void,
+        uplink: Uplink,
+    ) -> Option<Self> {
         let protocol = CString::new(SUBPROTOCOL).ok()?;
         let mut connection = Self {
             tls: ptr::null_mut(),
@@ -52,6 +59,7 @@ impl Transport {
                 protocol.as_ptr(),
                 CONNECT_WAIT_MS,
                 credential,
+                uplink,
                 &mut connection,
             )
         };

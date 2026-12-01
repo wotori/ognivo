@@ -3,6 +3,7 @@ use crate::{
     port_access::Lease,
     serial_io,
     settings::{settings_port_mode, sht30_interval_seconds},
+    uplink::Uplink,
 };
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -26,6 +27,7 @@ extern "C" {
     fn ports_launch_sensor(poll: Task, uncommissioned: bool);
     fn ports_tcp_listen_wired(port: u16) -> c_int;
     fn ports_tcp_connect(host: *const c_char, port: u16) -> c_int;
+    fn ports_tcp_connect_on(host: *const c_char, port: u16, uplink: Uplink) -> c_int;
     fn ports_tcp_poll(fd: c_int, timeout_ms: u32) -> c_int;
     fn ports_tcp_accept(fd: c_int, peer: &mut u32) -> c_int;
     fn ports_tcp_addresses(fd: c_int, local: &mut u32, wired: &mut u32) -> bool;
@@ -95,6 +97,10 @@ impl Socket {
 
     pub(crate) fn connect(host: &CStr, port: u16) -> Option<Self> {
         Self::from_fd(unsafe { ports_tcp_connect(host.as_ptr(), port) })
+    }
+
+    pub(crate) fn connect_on(host: &CStr, port: u16, uplink: Uplink) -> Option<Self> {
+        Self::from_fd(unsafe { ports_tcp_connect_on(host.as_ptr(), port, uplink) })
     }
 
     pub(crate) fn readable(&self, timeout_ms: u32) -> Option<bool> {

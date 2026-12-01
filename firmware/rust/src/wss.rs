@@ -9,7 +9,7 @@ use core::{
 use gateway_core::config::{endpoint, Relay};
 use gateway_protocol::wss::{
     self,
-    report::{CredentialMode, Heartbeat, DIAG_ETHERNET_PATH_CHANGED},
+    report::{CredentialMode, Heartbeat, DIAG_CELLULAR_PATH_CHANGED, DIAG_ETHERNET_PATH_CHANGED},
     Frame, Welcome, MAX_MESSAGE_BYTES,
 };
 
@@ -18,6 +18,7 @@ use crate::{
     commands, identity, ota,
     reports::DeviceSnapshot,
     rotation, serial_io, settings, telemetry, time_bootstrap,
+    uplink::{Path, Paths, Uplink},
 };
 use transport::Transport;
 
@@ -25,44 +26,48 @@ type Buffer = [u8; MAX_MESSAGE_BYTES];
 
 extern "C" {
     fn esp_timer_get_time() -> i64;
-    fn board_ethernet_path(out: &mut NetworkPath) -> bool;
     fn relay_spawn(task: extern "C" fn(*mut c_void));
     fn relay_finish();
     fn relay_link_changed(online: bool);
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct NetworkPath {
-    address: u32,
-    mask: u32,
-    gateway: u32,
-    generation: u32,
-}
-
-impl NetworkPath {
-    fn read() -> Option<Self> {
-        let mut path = Self::default();
-        unsafe { board_ethernet_path(&mut path) }.then_some(path)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SessionContext {
-    path: NetworkPath,
+    path: Path,
+    ethernet_at_start: Option<Path>,
     configuration_epoch: u32,
 }
 
 impl SessionContext {
-    fn read(configuration_epoch: u32) -> Option<Self> {
+    fn select(
+        paths: Paths,
+        failed_ethernet: Option<Path>,
+        configuration_epoch: u32,
+    ) -> Option<Self> {
         Some(Self {
-            path: NetworkPath::read()?,
+            path: paths.preferred(failed_ethernet)?,
+            ethernet_at_start: paths.ethernet,
             configuration_epoch,
         })
     }
 
     fn is_current(self) -> bool {
-        Self::read(settings::settings_epoch()) == Some(self)
+        if settings::settings_epoch() != self.configuration_epoch || !self.path.is_current() {
+            return false;
+        }
+        // An unchanged Ethernet that already failed must not interrupt LTE.
+        // A new Ethernet path gets a fresh attempt once it has an IPv4 address.
+        self.path.uplink != Uplink::Cellular
+            || !Path::read(Uplink::Ethernet)
+                .is_some_and(|path| Some(path) != self.ethernet_at_start)
+    }
+
+    fn record_path_change(self, ready: bool) {
+        let code = match self.path.uplink {
+            Uplink::Ethernet => DIAG_ETHERNET_PATH_CHANGED,
+            Uplink::Cellular => DIAG_CELLULAR_PATH_CHANGED,
+        };
+        crate::diagnostics::diag_event(code.into(), ready);
     }
 }
 
@@ -80,18 +85,25 @@ impl PacketId {
 }
 
 struct Online;
-static ACTIVE_RELAY_POSITION: AtomicU8 = AtomicU8::new(0);
+// Keep the address position and interface in one snapshot.
+static ACTIVE_RELAY: AtomicU8 = AtomicU8::new(0);
 
 pub fn active_relay_position() -> Option<u8> {
-    match ACTIVE_RELAY_POSITION.load(Ordering::Acquire) {
+    let position = ACTIVE_RELAY.load(Ordering::Acquire) & 0x0f;
+    (position != 0).then_some(position)
+}
+
+pub fn active_uplink() -> Option<Uplink> {
+    match ACTIVE_RELAY.load(Ordering::Acquire) {
         0 => None,
-        position => Some(position),
+        value if value & 0x10 == 0 => Some(Uplink::Ethernet),
+        _ => Some(Uplink::Cellular),
     }
 }
 
 impl Online {
-    fn start(position: u8) -> Self {
-        ACTIVE_RELAY_POSITION.store(position, Ordering::Release);
+    fn start(position: u8, uplink: Uplink) -> Self {
+        ACTIVE_RELAY.store(position | ((uplink as u8) << 4), Ordering::Release);
         unsafe { relay_link_changed(true) };
         Self
     }
@@ -99,7 +111,7 @@ impl Online {
 
 impl Drop for Online {
     fn drop(&mut self) {
-        ACTIVE_RELAY_POSITION.store(0, Ordering::Release);
+        ACTIVE_RELAY.store(0, Ordering::Release);
         unsafe { relay_link_changed(false) };
     }
 }
@@ -172,7 +184,7 @@ fn session(
     let request = PacketId::new();
     let snapshot = DeviceSnapshot::read();
     let boot_id = snapshot.boot_id();
-    let mut hello = snapshot.hello();
+    let mut hello = snapshot.hello(context.path.uplink);
     hello.identification_hex = relay.identification_hex.clone();
     hello.serial_chunk_bytes = relay.serial_chunk_bytes;
     hello.capabilities.push(wss::CAP_CONNECTION_WAKE.into());
@@ -205,7 +217,7 @@ fn session(
     if let Some(max) = relay.serial_chunk_bytes {
         config.max_data_chunk_bytes = config.max_data_chunk_bytes.min(usize::from(max));
     }
-    let _online = Online::start(endpoint.position);
+    let _online = Online::start(endpoint.position, context.path.uplink);
     let channels = Channels::new(config.max_open_channels, config.max_data_chunk_bytes);
     let interval = config.heartbeat_interval_s;
     ActiveSession {
@@ -356,12 +368,15 @@ impl ActiveSession<'_> {
                     return true;
                 }
                 if let Some(trial) = &mut self.trial {
-                    trial.confirm();
+                    trial.confirm(self.context.path.uplink);
                     return false;
                 }
-                !self
-                    .rotation
-                    .poll(self.endpoint.host, self.endpoint.port, time)
+                !self.rotation.poll(
+                    self.endpoint.host,
+                    self.endpoint.port,
+                    time,
+                    self.context.path.uplink,
+                )
             }
             "serial.open" | "serial.close" | "serial.data" | "serial.exchange" => {
                 let Ok(command) = frame.serial_command(self.config.max_data_chunk_bytes) else {
@@ -379,7 +394,7 @@ impl ActiveSession<'_> {
                 let Ok(job) = frame.remote_job() else {
                     return false;
                 };
-                let result = commands::run(frame, job, self.endpoint.host);
+                let result = commands::run(frame, job, self.endpoint.host, self.context.path);
                 self.transport.send(wss::encode(
                     "job.result",
                     PacketId::new().as_str(),
@@ -442,7 +457,8 @@ extern "C" fn task(_: *mut c_void) {
     let mut time_retry = Retry::new();
     let mut next_time_attempt = 0;
     let mut rotation = rotation::Scheduler::new();
-    let mut previous_context = None;
+    let mut previous_context: Option<SessionContext> = None;
+    let mut failed_ethernet = None;
     let mut ethernet_seen = false;
     loop {
         let Some(settings::NetworkSnapshot { links, epoch, .. }) = settings::network_snapshot()
@@ -450,22 +466,25 @@ extern "C" fn task(_: *mut c_void) {
             serial_io::delay(1_000);
             continue;
         };
-        let Some(context) = SessionContext::read(epoch) else {
-            if previous_context.take().is_some() {
-                crate::diagnostics::diag_event(DIAG_ETHERNET_PATH_CHANGED.into(), false);
+        if previous_context.is_some_and(|context| context.configuration_epoch != epoch) {
+            failed_ethernet = None;
+        }
+        let paths = Paths::read();
+        let Some(context) = SessionContext::select(paths, failed_ethernet, epoch) else {
+            failed_ethernet = None;
+            if let Some(previous) = previous_context.take() {
+                previous.record_path_change(false);
             }
             serial_io::delay(1_000);
             continue;
         };
-        if !ethernet_seen {
+        if !ethernet_seen && paths.ethernet.is_some() {
             crate::diagnostics::record_ethernet_ready();
             ethernet_seen = true;
         }
         if previous_context != Some(context) {
-            if previous_context
-                .is_some_and(|previous: SessionContext| previous.path != context.path)
-            {
-                crate::diagnostics::diag_event(DIAG_ETHERNET_PATH_CHANGED.into(), true);
+            if previous_context.is_some_and(|previous| previous.path != context.path) {
+                context.record_path_change(true);
             }
             previous_context = Some(context);
             retry = Retry::new();
@@ -476,17 +495,24 @@ extern "C" fn task(_: *mut c_void) {
         if !identity::trusted_time() {
             if let Some(source) = time_source.as_ref().filter(|_| now() >= next_time_attempt) {
                 let slot = time_retry.endpoint(relay.endpoints.len());
-                if let Some(host) =
-                    endpoint(&relay.endpoints[slot]).and_then(|(host, _)| CString::new(host).ok())
-                {
-                    let _ = source.synchronize(&host, (slot + 1) as u8);
-                }
+                let synchronized = endpoint(&relay.endpoints[slot])
+                    .and_then(|(host, _)| CString::new(host).ok())
+                    .and_then(|host| {
+                        source.synchronize(&host, (slot + 1) as u8, context.path.uplink)
+                    })
+                    .is_some();
                 let mut jitter = [0; 4];
                 identity::fill_random(&mut jitter);
-                next_time_attempt = now().saturating_add(
-                    i64::from(time_retry.delay(false, u32::from_ne_bytes(jitter))) * 1_000,
-                );
-                // Re-check the configuration epoch before opening mTLS.
+                let delay = time_retry.delay(synchronized, u32::from_ne_bytes(jitter));
+                next_time_attempt = now().saturating_add(i64::from(delay) * 1_000);
+                if !synchronized && time_retry.cursor == 0 {
+                    failed_ethernet =
+                        (context.path.uplink == Uplink::Ethernet).then_some(context.path);
+                    if context.path.uplink == Uplink::Cellular {
+                        serial_io::delay(delay);
+                    }
+                }
+                // Re-check the configuration and selection before opening mTLS.
                 continue;
             }
         }
@@ -507,7 +533,9 @@ extern "C" fn task(_: *mut c_void) {
             });
             if let Some((index, host, port)) = primary {
                 if let Some(mut trial) = rotation.take_trial(now()) {
-                    if let Some(transport) = Transport::connect(&host, port, trial.credentials()) {
+                    if let Some(transport) =
+                        Transport::connect(&host, port, trial.credentials(), context.path.uplink)
+                    {
                         session(
                             transport,
                             buffer,
@@ -533,7 +561,7 @@ extern "C" fn task(_: *mut c_void) {
         let connected = endpoint(&relay.endpoints[slot])
             .and_then(|(host, port)| {
                 let host = CString::new(host).ok()?;
-                let transport = Transport::connect(&host, port, ptr::null())?;
+                let transport = Transport::connect(&host, port, ptr::null(), context.path.uplink)?;
                 Some(session(
                     transport,
                     buffer,
@@ -552,6 +580,9 @@ extern "C" fn task(_: *mut c_void) {
         if !context.is_current() {
             continue;
         }
+        if !connected && retry.cursor == 0 {
+            failed_ethernet = (context.path.uplink == Uplink::Ethernet).then_some(context.path);
+        }
         let mut jitter = [0; 4];
         identity::fill_random(&mut jitter);
         serial_io::delay(retry.delay(connected, u32::from_ne_bytes(jitter)));
@@ -560,63 +591,92 @@ extern "C" fn task(_: *mut c_void) {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_relay_position, NetworkPath, Online, Retry, SessionContext};
+    use super::{
+        active_relay_position, active_uplink, Online, Path, Paths, Retry, SessionContext, Uplink,
+    };
+    use crate::uplink::Ipv4Path;
     use core::sync::atomic::{AtomicU32, Ordering};
 
     static MOCK_LINK: AtomicU32 = AtomicU32::new(0);
     static MOCK_GATEWAY: AtomicU32 = AtomicU32::new(1);
+    static MOCK_CELLULAR: AtomicU32 = AtomicU32::new(0);
 
     #[no_mangle]
-    extern "C" fn board_ethernet_path(path: &mut NetworkPath) -> bool {
-        let generation = MOCK_LINK.load(Ordering::Relaxed);
+    extern "C" fn board_uplink_path(uplink: Uplink, path: &mut Ipv4Path) -> bool {
+        let (generation, address, gateway) = match uplink {
+            Uplink::Ethernet => (
+                MOCK_LINK.load(Ordering::Relaxed),
+                2,
+                MOCK_GATEWAY.load(Ordering::Relaxed),
+            ),
+            Uplink::Cellular => (MOCK_CELLULAR.load(Ordering::Relaxed), 2, 5),
+        };
         if generation == 0 {
             return false;
         }
-        *path = NetworkPath {
-            address: 2,
+        *path = Ipv4Path {
+            address,
             mask: 255,
-            gateway: MOCK_GATEWAY.load(Ordering::Relaxed),
+            gateway,
             generation,
         };
         true
-    }
-
-    #[test]
-    fn relay_context_expires_on_path_loss_same_ip_reconnect_or_gateway_change() {
-        let epoch = crate::settings::settings_epoch();
-        assert!(SessionContext::read(epoch).is_none());
-        MOCK_LINK.store(1, Ordering::Relaxed);
-        let original = SessionContext::read(epoch).unwrap();
-        assert!(original.is_current());
-
-        MOCK_LINK.store(0, Ordering::Relaxed);
-        assert!(!original.is_current());
-        MOCK_LINK.store(2, Ordering::Relaxed);
-        let reconnected = SessionContext::read(epoch).unwrap();
-        assert_eq!(reconnected.path.address, original.path.address);
-        assert!(!original.is_current());
-        assert!(reconnected.is_current());
-
-        MOCK_GATEWAY.store(3, Ordering::Relaxed);
-        assert!(!reconnected.is_current());
-        let new_context = SessionContext::read(epoch).unwrap();
-        assert!(new_context.is_current());
-        assert!(!SessionContext::read(epoch.wrapping_add(1))
-            .unwrap()
-            .is_current());
-        MOCK_LINK.store(0, Ordering::Relaxed);
     }
 
     #[no_mangle]
     extern "C" fn relay_link_changed(_online: bool) {}
 
     #[test]
-    fn relay_position_exists_only_during_an_authenticated_session() {
+    fn prefers_ethernet_falls_back_to_cellular_and_retries_recovered_ethernet() {
+        let epoch = crate::settings::settings_epoch();
+        let select = |failed| SessionContext::select(Paths::read(), failed, epoch);
+        assert!(select(None).is_none());
+        MOCK_LINK.store(1, Ordering::Relaxed);
+        MOCK_CELLULAR.store(1, Ordering::Relaxed);
+        let original = select(None).unwrap();
+        assert_eq!(original.path.uplink, Uplink::Ethernet);
+        assert!(original.is_current());
+
+        let fallback = select(Some(original.path)).unwrap();
+        assert_eq!(fallback.path.uplink, Uplink::Cellular);
+        assert!(fallback.is_current());
+        MOCK_LINK.store(0, Ordering::Relaxed);
+        assert!(!original.is_current());
+        assert!(fallback.is_current());
+        assert_eq!(select(None).unwrap().path, fallback.path);
+
+        MOCK_LINK.store(2, Ordering::Relaxed);
+        assert!(!fallback.is_current());
+        let reconnected = select(Some(original.path)).unwrap();
+        assert_eq!(reconnected.path.uplink, Uplink::Ethernet);
+        assert!(!original.is_current());
+        assert!(reconnected.is_current());
+
+        MOCK_GATEWAY.store(3, Ordering::Relaxed);
+        assert!(!reconnected.is_current());
+        let new_context = select(None).unwrap();
+        assert!(new_context.is_current());
+        assert!(
+            !SessionContext::select(Paths::read(), None, epoch.wrapping_add(1))
+                .unwrap()
+                .is_current()
+        );
+        assert_eq!(Path::read(Uplink::Ethernet), Some(new_context.path));
+        MOCK_LINK.store(0, Ordering::Relaxed);
+        MOCK_CELLULAR.store(0, Ordering::Relaxed);
+        assert!(select(None).is_none());
+    }
+
+    #[test]
+    fn relay_position_and_uplink_exist_only_during_an_authenticated_session() {
         assert_eq!(active_relay_position(), None);
-        let online = Online::start(3);
+        assert_eq!(active_uplink(), None);
+        let online = Online::start(3, Uplink::Cellular);
         assert_eq!(active_relay_position(), Some(3));
+        assert_eq!(active_uplink(), Some(Uplink::Cellular));
         drop(online);
         assert_eq!(active_relay_position(), None);
+        assert_eq!(active_uplink(), None);
     }
 
     #[test]

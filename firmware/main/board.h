@@ -22,9 +22,14 @@ typedef struct {
     uint32_t address, mask, gateway, generation;
 } board_ipv4_path_t;
 
+enum { BOARD_UPLINK_ETHERNET = 0, BOARD_UPLINK_CELLULAR = 1 };
 struct ifreq;
 bool board_ethernet_interface(struct ifreq *interface);
-bool board_ethernet_path(board_ipv4_path_t *path);
+bool board_uplink_interface(uint8_t uplink, struct ifreq *interface);
+bool board_uplink_path(uint8_t uplink, board_ipv4_path_t *path);
+// The modem adapter registers its PPP netif before dialing and keeps it alive.
+bool board_attach_cellular(esp_netif_t *net);
+bool board_management_socket_allowed(int socket_fd);
 void board_hardware_start(void);
 void board_enable_boot_entropy(void);
 void board_attach_ethernet(esp_netif_t *net);

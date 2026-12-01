@@ -1,3 +1,4 @@
+use crate::uplink::{Path, Uplink};
 use alloc::{boxed::Box, ffi::CString, format, string::String};
 use core::{
     cell::UnsafeCell,
@@ -56,7 +57,12 @@ extern "C" {
     fn ota_services_ready() -> bool;
     fn ota_digest_new() -> *mut c_void;
     fn ota_digest_drop(context: *mut c_void);
-    fn ota_http_open(url: *const c_char, auth: *const c_char, len: &mut i64) -> *mut c_void;
+    fn ota_http_open(
+        uplink: Uplink,
+        url: *const c_char,
+        auth: *const c_char,
+        len: &mut i64,
+    ) -> *mut c_void;
     fn ota_schedule_restart();
     fn ota_spawn_download(download: *mut c_void) -> bool;
     fn ota_finish_task();
@@ -352,6 +358,7 @@ struct Download {
     id: String,
     url: CString,
     auth: CString,
+    path: Path,
     _activity: Activity<'static>,
 }
 
@@ -361,8 +368,9 @@ pub fn download(
     release: &str,
     token: &str,
     port: u16,
-    host: &CStr,
+    source: (&CStr, Path),
 ) -> Option<JobReport> {
+    let (host, path) = source;
     if !BOOT_CHECKED.load(Ordering::Acquire)
         || release.is_empty()
         || release.len() > 128
@@ -389,6 +397,7 @@ pub fn download(
             id: id.into(),
             url,
             auth,
+            path,
             _activity: activity,
         });
         let task = Box::into_raw(download);
@@ -419,8 +428,17 @@ fn download_image(download: &Download) -> Option<()> {
         .filter(|record| record.state == State::Waiting)?;
     let mut len = -1;
     let result = (|| {
-        let client =
-            unsafe { ota_http_open(download.url.as_ptr(), download.auth.as_ptr(), &mut len) };
+        if !download.path.is_current() {
+            return None;
+        }
+        let client = unsafe {
+            ota_http_open(
+                download.path.uplink,
+                download.url.as_ptr(),
+                download.auth.as_ptr(),
+                &mut len,
+            )
+        };
         if client.is_null() {
             return None;
         }
