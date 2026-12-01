@@ -11,7 +11,6 @@ extern "C" {
 
 #[derive(Default)]
 struct State {
-    generation: u32,
     subscribers: usize,
     frames: Option<Frames>,
 }
@@ -42,7 +41,7 @@ impl Feed {
             state.subscribers += 1;
             Some(Tap {
                 feed: self,
-                cursor: frames.cursor(state.generation),
+                cursor: frames.cursor(),
             })
         };
         if let Some(tap) = self.access(attach) {
@@ -66,7 +65,7 @@ impl Source<'_> {
     pub fn publish(&self, bytes: &[u8]) {
         self.0.access(|state| {
             if let Some(frames) = &mut state.frames {
-                frames.publish(state.generation, bytes);
+                frames.publish(bytes);
             }
         });
     }
@@ -75,7 +74,9 @@ impl Source<'_> {
 impl Drop for Source<'_> {
     fn drop(&mut self) {
         self.0.access(|state| {
-            state.generation = state.generation.wrapping_add(1);
+            if let Some(frames) = &mut state.frames {
+                frames.end_source();
+            }
         });
     }
 }
@@ -88,11 +89,11 @@ pub struct Tap<'a> {
 impl Tap<'_> {
     pub fn copy_next(&mut self, out: &mut [u8; MAX_RAW_FRAME]) -> Result<Option<usize>, Gap> {
         self.feed.access(|state| {
-            state.frames.as_ref().ok_or(Gap::Ended)?.copy_next(
-                state.generation,
-                &mut self.cursor,
-                out,
-            )
+            state
+                .frames
+                .as_ref()
+                .ok_or(Gap::Ended)?
+                .copy_next(&mut self.cursor, out)
         })
     }
 }

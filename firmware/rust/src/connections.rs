@@ -457,6 +457,10 @@ mod tests {
         .unwrap();
 
         input([Input::Chunk(reply.clone())]);
+        let feed = Feed::default();
+        let source = feed.source();
+        let mut first = feed.subscribe().unwrap();
+        let mut second = feed.subscribe().unwrap();
         let mut frame_sizes = Vec::new();
         let outgoing = crate::tcp::tests::stream_burst(&incoming, |socket| {
             raw_stream(
@@ -466,6 +470,7 @@ mod tests {
                 packetizer,
                 |frame| {
                     frame_sizes.push(frame.len());
+                    source.publish(frame);
                     socket.send_all(frame)
                 },
                 || true,
@@ -474,6 +479,19 @@ mod tests {
         assert_eq!(events(), [Event::Write(incoming), Event::Read(0)]);
         assert_eq!(outgoing, reply);
         assert_eq!(frame_sizes, [4; 64]);
+
+        drop(source);
+        let mut buffer = [0; gateway_core::connection::MAX_RAW_FRAME];
+        for tap in [&mut first, &mut second] {
+            for frame in reply.chunks_exact(4) {
+                assert_eq!(tap.copy_next(&mut buffer), Ok(Some(4)));
+                assert_eq!(&buffer[..4], frame);
+            }
+            assert_eq!(
+                tap.copy_next(&mut buffer),
+                Err(gateway_core::mirror::Gap::Ended)
+            );
+        }
     }
 
     #[test]
