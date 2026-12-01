@@ -1,0 +1,2 @@
+[[extra_components]]
+remote_component = { name = "espressif/iot_usbh_modem", version = "==2.2.0" }

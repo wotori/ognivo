@@ -367,15 +367,15 @@ cmp dist/secure-boot/partition-table.bin dist/esp-idf-secure-boot/partition-tabl
 cmp dist/secure-boot/ota-data-initial.bin dist/esp-idf-secure-boot/ota-data-initial.bin
 ```
 
-Для LTE-кандидата включите PPP в основном образе и образе восстановления. Оба получают одинаковую разметку Secure Boot V2 с двумя слотами. Проверка использует временные ключи и выполняется на компьютере.
+Для USB-LTE включите драйвер в основном образе и образе восстановления. Оба получают одинаковую разметку Secure Boot V2 с двумя слотами. Проверка использует временные ключи и выполняется на компьютере.
 
 ```sh
-bash tools/build-esp-idf.sh --secure-boot --ppp
-bash tools/build-esp-idf.sh --secure-boot --ppp --react-ui
-python tests/secure_boot_e2e.py dist/esp-idf-secure-boot-ppp dist/esp-idf-secure-boot-ppp-react-ui
+bash tools/build-esp-idf.sh --secure-boot --usb-lte
+bash tools/build-esp-idf.sh --secure-boot --usb-lte --react-ui
+python tests/secure_boot_e2e.py dist/esp-idf-secure-boot-usb-lte dist/esp-idf-secure-boot-usb-lte-react-ui
 ```
 
-Для офлайн-подписи LTE-комплекта подставьте эти каталоги в команды ниже. Перед записью комплекта на плату подтвердите питание модема и наличие драйвера, который регистрирует PPP-интерфейс. [Стенд PPP](#проверить-резервирование-через-встроенный-ppp)
+Для офлайн-подписи LTE-комплекта подставьте эти каталоги в команды ниже. Для другого адаптера можно собрать оба образа с `--ppp`. Перед записью комплекта на плату подтвердите питание модема и проверьте отладку через UART0. [Стенд PPP](#проверить-резервирование-через-встроенный-ppp)
 
 Каждый каталог содержит неподписанные загрузчик и приложение, таблицу разделов, начальное состояние OTA и контрольные суммы. Этим профилем подготавливают чистую стендовую плату. Для загрузчика зарезервировано 48 КиБ, таблица начинается с `0xc000`, системный NVS перенесён на `0xffb000`. Оба слота по 4 МиБ сохраняют прежние адреса `0x10000` и `0x410000`. Разметка задаётся при подготовке платы. Обычный OTA обновляет приложение в уже существующей разметке.
 
@@ -405,9 +405,27 @@ python tools/verify_secure_boot.py --build dist/secure-boot --recovery-build dis
 
 Когда появится стендовый образ с двумя IP-интерфейсами, отдельно подтвердите изоляцию. На этапе проверки привязки сохраните за Ethernet прямой TCP и выберите второй интерфейс системным маршрутом по умолчанию. Проверьте, через какой интерфейс реально уходят пакеты каждого сервиса, включая запросы DNS. При недоступности W5500 повторите попытки подключения к прямому TCP с обеих сетей. В LTE-профиле переключение WSS и связанных HTTPS-операций проверяется отдельно по выбранному сетевому пути.
 
+### Подключить USB-LTE модем
+
+Соберите `bash tools/build-esp-idf.sh --usb-lte --react-ui`. Артефакты имеют суффикс `-esp-idf-usb-lte-react-ui`. Для комплекта Secure Boot V2 добавьте `--secure-boot`. Первый запуск сборки загружает закреплённые версии SDK-компонентов из реестра Espressif. [Драйвер Espressif](https://components.espressif.com/components/espressif/iot_usbh_modem/versions/2.2.0)
+
+Адаптер принимает USB-композицию SIMCom A7670E `1e0e:9011` с интерфейсом 5 или Quectel EC20 `2c7c:0125` с интерфейсом 2. Сверьте идентификатор, интерфейс и версию прошивки модема. Для SIM без PIN можно использовать профиль PDP, подготовленный на модеме. Для явного APN добавьте строку `lte_apn,data,string,apn.example` в namespace `board` заводского CSV. Допустимы латинские буквы, цифры, дефис и точка, до 100 символов. С этим полем адаптер настраивает PDP-контекст 1 типа `IP`. [Список прошивок модемов](https://docs.espressif.com/projects/esp-iot-solution/en/latest/usb/usb_host/usb_ppp.html) · [Пример USB-композиций](https://github.com/espressif/esp-iot-solution/blob/master/examples/usb/host/usb_cdc_4g_module/main/app_main.c)
+
+Сгенерируйте новый бинарник factory из CSV с APN. Укажите каталог, где уже лежат закрытые материалы этого шлюза.
+
+```sh
+umask 077
+python "$IDF_PATH/components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py" generate \
+  secrets/g1/factory.csv secrets/g1/factory-lte.bin 0x10000
+```
+
+Перед подачей питания сверьте схему платы и разводку USB D+/D−, землю и питание VBUS. Используйте USB-OTG с внешним стабилизированным питанием согласно схеме платы и модема. Для прошивки и логов подготовьте UART0 с уровнями 3,3 В и доступ к загрузочному режиму. ESP32-S3 использует внутренний USB PHY для Host вместо USB Serial/JTAG. Доступ к UART0 и USB Host подтверждается на выбранной ревизии платы.
+
+При первом запуске зафиксируйте VID:PID, сборку модема, получение IPv4, возможность регистрации SIM у оператора, ток при дозвоне и сохранение обмена по двум UART. После получения IPv4 при активном Ethernet проверьте обрыв и повторное подключение USB, работу по SIM и возвращение на Ethernet. Повторите холодный запуск с модемом и без него. Ожидается сохранение локального управления по Ethernet в обоих случаях.
+
 ### Проверить резервирование через встроенный PPP
 
-Соберите стендовый образ через `bash tools/build-esp-idf.sh --ppp --react-ui`. Результаты имеют суффикс `-esp-idf-ppp-react-ui`. Драйвер выбранного модема должен зарегистрировать PPP-интерфейс платы перед дозвоном. Запустите актуальный Fleet и проверьте его доступность с компьютера на всём протяжении стенда. Для измерений используйте токен с правом `gateway.read`.
+Соберите стендовый образ [USB-LTE](#подключить-usb-lte-модем). Для другого драйвера используйте `bash tools/build-esp-idf.sh --ppp --react-ui` и укажите имя соответствующего образа в команде. Запустите актуальный Fleet и проверьте его доступность с компьютера на всём протяжении стенда. Для измерений используйте токен с правом `gateway.read`.
 
 ```sh
 mkdir -p docs/verification
@@ -415,7 +433,7 @@ ver=$(cat VERSION)
 for fault in link relay; do
   python tools/bench_ppp.py --fleet https://fleet.example.invalid --fleet-ca secrets/bench-ca.pem \
     --device 4ee208ed-f868-4c9e-ae9f-6d13748467dc \
-    --image "dist/ognivo-puls-g1-$ver-esp-idf-ppp-react-ui-app.bin" \
+    --image "dist/ognivo-puls-g1-$ver-esp-idf-usb-lte-react-ui-app.bin" \
     --fault "$fault" --out "docs/verification/g1-ppp-$fault.jsonl" || break
 done
 ```

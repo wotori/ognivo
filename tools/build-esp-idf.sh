@@ -6,12 +6,13 @@ target_name=esp-idf
 artifact_dir="$root/dist"
 secure_boot=false
 ppp=false
+usb_lte=false
 react_ui=false
 bench_ota_hold=false
 export OGNIVO_WEB_ASSETS="$root/web"
 
 usage() {
-    printf '%s\n' "Usage: $0 [--bench-ota-hold | [--secure-boot] [--ppp] [--react-ui]]" >&2
+    printf '%s\n' "Usage: $0 [--bench-ota-hold | [--secure-boot] [--ppp | --usb-lte] [--react-ui]]" >&2
     exit 2
 }
 
@@ -19,11 +20,17 @@ for option in "$@"; do
     case "$option" in
         --secure-boot) "$secure_boot" && usage; secure_boot=true ;;
         --ppp) "$ppp" && usage; ppp=true ;;
+        --usb-lte) "$usb_lte" && usage; usb_lte=true ;;
         --react-ui) "$react_ui" && usage; react_ui=true ;;
         --bench-ota-hold) "$bench_ota_hold" && usage; bench_ota_hold=true ;;
         *) usage ;;
     esac
 done
+if "$usb_lte"; then
+    "$ppp" && usage
+    ppp=true
+    build_options+=(--features usb-lte)
+fi
 
 if "$bench_ota_hold"; then
     if "$secure_boot" || "$ppp" || "$react_ui"; then usage; fi
@@ -32,7 +39,11 @@ if "$bench_ota_hold"; then
     artifact_dir="$root/.local/bench-ota-hold"
 fi
 if "$secure_boot"; then target_name+="-secure-boot"; fi
-if "$ppp"; then target_name+="-ppp"; fi
+if "$usb_lte"; then
+    target_name+="-usb-lte"
+elif "$ppp"; then
+    target_name+="-ppp"
+fi
 if "$react_ui"; then
     target_name+="-react-ui"
     OGNIVO_WEB_ASSETS=$("$root/tools/build-web-assets.sh" cargo "$root/target/$target_name/web-assets")
@@ -57,8 +68,9 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/$target_name}"
 mkdir -p "$CARGO_TARGET_DIR"
 CARGO_TARGET_DIR=$(cd "$CARGO_TARGET_DIR" && pwd)
 defaults="$CARGO_TARGET_DIR/ognivo-sdkconfig.defaults"
-python - "$root" "$defaults" "$OGNIVO_WEB_ASSETS" "$secure_boot" "$ppp" <<'PY'
+python - "$root" "$defaults" "$OGNIVO_WEB_ASSETS" "$secure_boot" "$ppp" "$usb_lte" <<'PY'
 import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -80,6 +92,19 @@ config = config.replace(f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_fil
 # esp-idf-sys watches the defaults file and needs to revisit CMake when the
 # shared C adapters or embedded assets change outside its generated project.
 inputs = list((root / "firmware/main").glob("*")) + list((root / "firmware/sdk_bridge").glob("*"))
+if sys.argv[6] == "true":
+    config += "\n" + (root / "firmware/sdkconfig.usb-lte").read_text()
+    components = [str(root / "firmware" / name) for name in ("sdk_bridge", "usb_lte")]
+    manifest = root / "firmware/esp-idf/usb-lte-components.toml"
+    text = "[[extra_components]]\ncomponent_dirs = " + json.dumps(components) + "\n\n"
+    text += manifest.read_text()
+    extra_components = defaults.with_name("ognivo-usb-lte-components.toml")
+    if not extra_components.exists() or extra_components.read_text() != text:
+        extra_components.write_text(text)
+    inputs.extend((root / "firmware/usb_lte").glob("*"))
+    inputs.append(manifest)
+    inputs.append(root / "firmware/esp-idf/components_esp32s3.lock")
+
 inputs.extend(web_assets / name for name in ("index.html", "app.js", "style.css"))
 inputs.append(partition_file)
 digest = hashlib.sha256()
@@ -92,6 +117,10 @@ if not defaults.exists() or defaults.read_text() != config:
     defaults.write_text(config)
 PY
 export ESP_IDF_SDKCONFIG_DEFAULTS="$defaults"
+if "$usb_lte"; then
+    export ESP_IDF_COMPONENT_MANAGER=true
+    export ESP_IDF_SYS_EXTRA_COMPONENTS_FILE="$CARGO_TARGET_DIR/ognivo-usb-lte-components.toml"
+fi
 
 cd "$root/firmware/esp-idf"
 messages=$(mktemp)
@@ -121,6 +150,10 @@ if "$ppp"; then
             exit 1
         fi
     done
+fi
+if "$usb_lte" && ! grep -Fxq 'CONFIG_ESP_CONSOLE_UART_DEFAULT=y' "$sdk_build/../sdkconfig"; then
+    printf '%s\n' 'The USB LTE profile requires a UART0 console.' >&2
+    exit 1
 fi
 if "$secure_boot"; then
     source "$root/tools/secure-boot-build.sh"

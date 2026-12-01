@@ -54,9 +54,12 @@ static void cellular_address_changed(void *ctx, esp_event_base_t base, int32_t i
 {
     const ip_event_got_ip_t *event = data;
     if (!event || event->esp_netif != ctx) return;
-    uint32_t generation = atomic_load_explicit(&cellular_link, memory_order_relaxed);
-    atomic_store_explicit(&cellular_link, ((generation + 2u) & ~1u) |
-        (id == IP_EVENT_PPP_GOT_IP), memory_order_release);
+    uint_least32_t generation = atomic_load_explicit(&cellular_link, memory_order_relaxed);
+    uint_least32_t next;
+    do {
+        next = ((generation + 2u) & ~(uint_least32_t)1u) | (id == IP_EVENT_PPP_GOT_IP);
+    } while (!atomic_compare_exchange_weak_explicit(&cellular_link, &generation, next,
+                 memory_order_release, memory_order_relaxed));
 }
 
 bool board_attach_cellular(esp_netif_t *net)
@@ -69,6 +72,14 @@ bool board_attach_cellular(esp_netif_t *net)
     if (esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_LOST_IP, cellular_address_changed, net) != ESP_OK) {
         esp_event_handler_unregister(IP_EVENT, IP_EVENT_PPP_GOT_IP, cellular_address_changed);
         return false;
+    }
+    // The modem driver can start dialing during installation. Use the current
+    // address if it is already up, while allowing any delivered event to win.
+    esp_netif_ip_info_t ip;
+    if (esp_netif_is_netif_up(net) && esp_netif_get_ip_info(net, &ip) == ESP_OK && ip.ip.addr) {
+        uint_least32_t initial = 0;
+        atomic_compare_exchange_strong_explicit(&cellular_link, &initial, 3u,
+            memory_order_release, memory_order_relaxed);
     }
     atomic_store_explicit(&cellular_netif, net, memory_order_release);
     return true;
@@ -133,7 +144,9 @@ static bool management_address_matches(esp_netif_t *net, uint32_t address)
 bool board_management_socket_allowed(int socket_fd)
 {
     esp_netif_t *cellular = atomic_load_explicit(&cellular_netif, memory_order_acquire);
+#if !CONFIG_LWIP_PPP_SUPPORT
     if (!cellular) return true;
+#endif
     struct sockaddr_storage local;
     socklen_t length = sizeof(local);
     if (getsockname(socket_fd, (struct sockaddr *)&local, &length) != 0) return false;

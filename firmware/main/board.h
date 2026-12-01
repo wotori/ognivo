@@ -28,7 +28,7 @@ bool board_ethernet_interface(struct ifreq *interface);
 bool board_uplink_interface(uint8_t uplink, struct ifreq *interface);
 bool board_uplink_path(uint8_t uplink, board_ipv4_path_t *path);
 void board_uplink_dns(uint8_t uplink, uint32_t servers[2]);
-// The modem adapter registers its PPP netif before dialing and keeps it alive.
+// Register a boot-lifetime PPP netif, including across modem disconnects.
 bool board_attach_cellular(esp_netif_t *net);
 bool board_management_socket_allowed(int socket_fd);
 void board_hardware_start(void);

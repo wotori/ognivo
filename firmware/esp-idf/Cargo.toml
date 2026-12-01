@@ -5,6 +5,7 @@ edition = "2021"
 
 [features]
 bench-ota-hold = ["ognivo-device/bench-ota-hold"]
+usb-lte = []
 
 [dependencies]
 ognivo-device = { path = "../rust", features = ["idf-std"] }
@@ -14,6 +15,7 @@ esp-idf-sys = "=0.38.1"
 
 [package.metadata.esp-idf-sys]
 esp_idf_version = "tag:v5.4.5"
+esp_idf_component_manager = false
 
 [[package.metadata.esp-idf-sys.extra_components]]
 component_dirs = ["../sdk_bridge"]

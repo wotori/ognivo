@@ -25,6 +25,8 @@ extern "C" {
     fn board_attach_ethernet(net: *mut esp_netif_t);
     fn board_boot_ready();
     fn ports_attach_event_queue(port: i32, queue: QueueHandle_t);
+    #[cfg(feature = "usb-lte")]
+    fn board_start_usb_lte();
 }
 
 fn main() -> Result<(), EspError> {
@@ -89,6 +91,8 @@ fn main() -> Result<(), EspError> {
     unsafe {
         board_boot_ready();
         ognivo_device::start_services();
+        #[cfg(feature = "usb-lte")]
+        board_start_usb_lte();
     }
 
     // Initialize serial services even without a DHCP lease.
