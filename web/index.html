@@ -10,6 +10,9 @@
 <section id="change" hidden><h1>Пароль администратора</h1><form id="newpass"><label>Новый пароль, от 12 символов<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label><button>Сохранить пароль</button></form></section>
 <div id="dashboard" hidden>
 <section><h1>Состояние шлюза</h1><dl id="facts"></dl><button id="refresh">Обновить</button> <button id="clock">Передать время с компьютера</button></section>
+<section id="enrollmentPanel" hidden><h2>Регистрация во Fleet</h2>
+<p id="enrollmentState" role="status"></p><form id="enrollmentForm"><label>Код регистрации<input name="claim_token" type="password" autocomplete="off" minlength="43" maxlength="43" required></label>
+<button id="enrollmentSubmit">Зарегистрировать</button></form><button id="enrollmentRestart" hidden>Перезапустить шлюз</button></section>
 <section><h2>Последовательные порты</h2><div class="scroll"><table><thead><tr><th>Порт</th><th>Состояние</th><th>Приём, байт</th><th>Передача, байт</th><th>Тайм-ауты</th></tr></thead><tbody id="ports"></tbody></table></div></section>
 <section><h2>Конфигурация</h2><form id="configure">
 <label>Адрес Ethernet<select id="netmode"><option value="dhcp">Автоматически (DHCP)</option><option value="static">Статический адрес</option></select></label>

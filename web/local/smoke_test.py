@@ -73,6 +73,16 @@ def main():
 
         if path == "status":
             reply(STATUS)
+        elif path == "enrollment":
+            if req.method == "POST":
+                assert req.post_data_json == {"claim_token": "dUXn_lK-H69X6d8_QflFos5I3hNAN-Qi7dpzA8yVrJ0"}
+                state["enrollment"] = "restart_required" if state.get("published") else "pending"
+            reply({"state": state.get("enrollment", "required")}, 202 if req.method == "POST" else 200)
+        elif path == "enrollment/restart":
+            assert req.method == "POST" and state["enrollment"] == "restart_required"
+            state["enrollment"] = "enrolled"
+            state["role"] = None
+            reply(code=204)
         elif path == "config":
             if state.get("offline"):
                 route.abort()
@@ -156,6 +166,16 @@ def main():
                 page.get_by_text("G1-REACT").wait_for()
 
             login("admin")
+            code = page.get_by_label("Код регистрации")
+            code.fill("dUXn_lK-H69X6d8_QflFos5I3hNAN-Qi7dpzA8yVrJ0")
+            page.get_by_role("button", name="Зарегистрировать").click()
+            page.get_by_role("button", name="Проверить сертификат").wait_for()
+            state["published"] = True
+            page.get_by_role("button", name="Проверить сертификат").click()
+            page.get_by_role("button", name="Перезапустить шлюз").click()
+            page.get_by_text("Шлюз перезапускается.", exact=False).wait_for()
+            login("admin")
+            assert not page.get_by_label("Код регистрации").count()
             assert page.locator("tbody tr").count() == 2
             page.get_by_role("button", name="Диагностика", exact=True).click()
             with page.expect_download() as download:

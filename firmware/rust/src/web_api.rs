@@ -9,7 +9,9 @@ use gateway_protocol::{
 };
 use serde_json::{json, Value};
 
-use crate::{diagnostics, identity, ota, reports::DeviceSnapshot, settings, web_access};
+use crate::{
+    diagnostics, enrollment, identity, ota, reports::DeviceSnapshot, settings, web_access,
+};
 
 const SESSION_COOKIE: &str = "Secure; HttpOnly; SameSite=Strict; Path=/";
 const CONTENT_SECURITY: &CStr = c"default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
@@ -34,6 +36,7 @@ pub struct Request {
 extern "C" {
     fn esp_timer_get_time() -> i64;
     fn service_window() -> bool;
+    fn ota_schedule_restart();
     fn httpd_req_recv(request: *mut c_void, out: *mut u8, length: usize) -> c_int;
     fn httpd_resp_set_hdr(request: *mut c_void, key: *const c_char, value: *const c_char) -> c_int;
     fn web_header(request: *mut c_void, key: *const c_char, out: *mut u8, length: usize) -> usize;
@@ -257,6 +260,48 @@ fn set_clock(request: &Request) -> Response {
     request.json(200, serde_json::to_vec(&DeviceSnapshot::read().status()))
 }
 
+fn device_enrollment(request: &Request) -> Response {
+    if request.method == Method::Get {
+        return request.json(
+            200,
+            serde_json::to_vec(&json!({"state": enrollment::status()})),
+        );
+    }
+    if !unsafe { service_window() } {
+        return Err((403, "physical_service_required"));
+    }
+    let form = request
+        .object(160)
+        .ok_or((422, "invalid_enrollment_claim"))?;
+    let claim = form["claim_token"]
+        .as_str()
+        .ok_or((422, "invalid_enrollment_claim"))?;
+    enrollment::submit(claim)?;
+    request.json(
+        202,
+        serde_json::to_vec(&json!({"state": enrollment::status()})),
+    )
+}
+
+fn restart_after_enrollment(request: &Request) -> Response {
+    if !unsafe { service_window() } {
+        return Err((403, "physical_service_required"));
+    }
+    if !enrollment::restart_required() {
+        return Err((409, "enrollment_restart_not_required"));
+    }
+    // Keep other flash operations excluded until the restart takes effect.
+    let activity = crate::MAINTENANCE_ACTIVITY
+        .acquire()
+        .ok_or((409, "updater_busy"))?;
+    let result = request.send(204, c"application/json", &[]);
+    if result == 0 {
+        core::mem::forget(activity);
+        unsafe { ota_schedule_restart() };
+    }
+    Ok(result)
+}
+
 fn revision(input: &[u8]) -> Option<u32> {
     let inner = input.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     if inner.is_empty() || !inner.iter().all(u8::is_ascii_digit) {
@@ -366,6 +411,8 @@ fn route(request: &Request, path: &str) -> Response {
             request.json(200, serde_json::to_vec(&DeviceSnapshot::read().status()))
         }
         (Method::Put, "/api/v1/time") => set_clock(request),
+        (Method::Get | Method::Post, "/api/v1/enrollment") => device_enrollment(request),
+        (Method::Post, "/api/v1/enrollment/restart") => restart_after_enrollment(request),
         (Method::Get, "/api/v1/config") => config(request),
         (Method::Post, "/api/v1/config/trials") => start_trial(request),
         (_, path) if path.starts_with("/api/v1/config/trials/") => {

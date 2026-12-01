@@ -7,6 +7,7 @@ mod command_store;
 mod commands;
 mod connections;
 mod diagnostics;
+mod enrollment;
 mod identity;
 mod manifest;
 mod modbus;

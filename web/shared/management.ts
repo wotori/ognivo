@@ -19,6 +19,7 @@ export type FirmwareManifest = Schemas["FirmwareManifest"];
 export type FirmwareRollout = Schemas["FirmwareRollout"];
 export type Job = Schemas["Job"];
 export type LocalSession = Schemas["Session"];
+export type LocalEnrollmentStatus = Schemas["LocalEnrollmentStatus"];
 export type ConsoleSession = Schemas["ConsoleSession"];
 
 export function downloadSupportReport(report: SupportReport) {

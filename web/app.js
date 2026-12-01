@@ -27,6 +27,8 @@ function screen(next) {
     configRead=null;
     el("conf").value="";trial=null;lastTrial=null;reportedRevision=null;activeEthernet=null;trialBusy=false;trialOffline=false;
     showOta(null);
+    showEnrollment(null);
+    el("enrollmentForm").reset();
   }
   showTrial();
 }
@@ -294,6 +296,24 @@ async function refresh(){
   revision=cfg.active_revision;activeEthernet=cfg.active_config.network.ethernet;el("conf").value=JSON.stringify(cfg.active_config,null,2);drawSettings(cfg.active_config);
   reportTrial(cfg);
   await otaStatus().catch(err=>{if(session) notice(err.message);});
+  if(currentSession?.role==="admin" && session===currentSession){
+    const enrollment=await api("enrollment").catch(error=>{if(error.status!==404)throw error;});
+    if(session===currentSession) showEnrollment(enrollment);
+  }
+}
+function showEnrollment(enrollment){
+  const state=enrollment?.state;
+  const visible=session?.role==="admin"&&["required","pending","restart_required"].includes(state);
+  el("enrollmentPanel").hidden=!visible;
+  if(!visible)return;
+  el("enrollmentState").textContent={
+    required:"Откройте сервисный режим и введите код, созданный для этого шлюза во Fleet.",
+    pending:"Заявка принята. После публикации сертификата отправьте тот же код ещё раз.",
+    restart_required:"Клиентский сертификат сохранён. Перезапустите шлюз для подключения."
+  }[state];
+  el("enrollmentForm").hidden=state==="restart_required";
+  el("enrollmentRestart").hidden=state!=="restart_required";
+  el("enrollmentSubmit").textContent=state==="pending"?"Проверить сертификат":"Зарегистрировать";
 }
 async function otaStatus(){
   const currentSession=session;
@@ -313,6 +333,18 @@ handler(el("logout"),"click",async()=>{await api("session","DELETE");screen(null
 handler(el("newpass"),"submit",async()=>{const f=el("newpass");await api("admin/password","PUT",{password:f.password.value});f.reset();screen(null);notice("Пароль сохранён. Войдите снова.");});
 handler(el("refresh"),"click",refresh);
 handler(el("clock"),"click",async()=>{await api("time","PUT",{utc:new Date().toISOString().replace(/\.\d{3}Z$/,"Z")});await refresh();});
+handler(el("enrollmentForm"),"submit",async()=>{
+  const currentSession=session;
+  const form=el("enrollmentForm");
+  const data=await api("enrollment","POST",{claim_token:form.claim_token.value});
+  if(session!==currentSession)return;
+  showEnrollment(data);
+  if(data.state==="restart_required")form.reset();
+});
+handler(el("enrollmentRestart"),"click",async()=>{
+  await api("enrollment/restart","POST");screen(null);
+  notice("Шлюз перезапускается. После запуска подключитесь снова.");
+});
 handler(el("configure"),"submit",async()=>{
   if(configSubmit.disabled) return;
   const config=JSON.parse(el("conf").value);

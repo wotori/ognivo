@@ -349,8 +349,11 @@ extern "C" fn task(_: *mut c_void) {
     let mut retry = Retry::new();
     let mut previous_epoch = None;
     loop {
-        let config = settings::links()
-            .filter(|_| identity::trusted_time() && (unsafe { relay_ethernet_ready() }));
+        let config = settings::links().filter(|_| {
+            identity::trusted_time()
+                && crate::enrollment::has_client()
+                && (unsafe { relay_ethernet_ready() })
+        });
         let Some((links, epoch)) = config else {
             serial_io::delay(1_000);
             continue;

@@ -29,6 +29,8 @@ def mocked(route):
     elif path=="status":
         state["status_reads"]+=1
         reply({"serial":"G1-TEST","fw_version":"0.1.0","active_slot":"ota_0","link":"online","time_quality":"trusted","ports":{"rs232":port,"rs485":port}})
+    elif path=="enrollment":
+        reply({"state":"disabled"})
     elif path=="config":
         if state["offline"]:route.abort();return
         snapshot={"active_revision":state["revision"],"active_config":state["config"],"trial_job_id":state["job"]}

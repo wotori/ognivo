@@ -20,7 +20,17 @@ bool identity_load(void)
 #define LOAD(field,key) do { size_t n=sizeof(unit.field); if (nvs_get_str(h,key,unit.field,&n)!=ESP_OK || n<2) ok=false; } while(0)
     LOAD(id,"device_id"); LOAD(serial,"serial"); LOAD(host,"host"); LOAD(relay_host,"relay_host"); LOAD(relay_port,"relay_port");
     LOAD(ap_pass,"ap_pass"); LOAD(admin_salt,"admin_salt"); LOAD(admin_hash,"admin_hash");
-    LOAD(local_cert,"local_cert"); LOAD(local_key,"local_key"); LOAD(client_cert,"client_cert"); LOAD(client_key,"client_key");
+    LOAD(local_cert,"local_cert"); LOAD(local_key,"local_key");
+    size_t cert_size = sizeof(unit.client_cert), key_size = sizeof(unit.client_key);
+    esp_err_t cert = nvs_get_str(h, "client_cert", unit.client_cert, &cert_size);
+    esp_err_t key = nvs_get_str(h, "client_key", unit.client_key, &key_size);
+    if (cert != ESP_ERR_NVS_NOT_FOUND || key != ESP_ERR_NVS_NOT_FOUND) {
+        ok = ok && cert == ESP_OK && key == ESP_OK && cert_size > 1 && key_size > 1;
+    }
+    size_t port_size = sizeof(unit.enroll_port);
+    if (nvs_get_str(h, "enroll_port", unit.enroll_port, &port_size) != ESP_OK) {
+        unit.enroll_port[0] = 0;
+    }
     LOAD(ca,"ca"); LOAD(release_pub,"release_pub");
     nvs_close(h);
     return ok;

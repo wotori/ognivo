@@ -1,6 +1,7 @@
-import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, GatewayConfig, Job, LocalSession, SupportReport } from "../shared/management";
+import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, GatewayConfig, Job, LocalEnrollmentStatus, LocalSession, SupportReport } from "../shared/management";
 
 export type Session = LocalSession;
+export type EnrollmentState = LocalEnrollmentStatus["state"];
 
 export class ApiError extends Error {
   constructor(public readonly status: number, public readonly code: string) {
@@ -18,6 +19,13 @@ const messages: Record<string, string> = {
   candidate_unavailable: "Шлюз ещё не применил пробные настройки или уже начал возврат.",
   busy: "Шлюз выполняет другую операцию. Повторите позже.",
   insufficient_role: "У этого пользователя нет разрешения на операцию.",
+  invalid_enrollment_claim: "Код регистрации неверен, истёк или отозван.",
+  enrollment_key_conflict: "Этот код уже связан с другим ключом. Запросите новый код во Fleet.",
+  enrollment_clock_required: "Передайте шлюзу точное время с компьютера.",
+  enrollment_unavailable: "Fleet недоступен. Проверьте Ethernet, адрес и доверенный сертификат.",
+  invalid_enrollment_response: "Шлюз отклонил ответ Fleet или выданный сертификат.",
+  enrollment_storage: "Не удалось сохранить ключ или сертификат на шлюзе.",
+  enrollment_already_installed: "Сертификат уже установлен. Обновите состояние регистрации.",
   updater_busy: "Шлюз выполняет обновление или пробу настроек.",
   manifest_rejected: "Шлюз отклонил манифест. Проверьте подпись и совместимость версии.",
   image_rejected: "Шлюз отклонил образ. Проверьте подписанный манифест и версию файла.",
@@ -82,6 +90,18 @@ export class LocalApi {
   async setClock() {
     const utc = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
     await this.write("time", "PUT", { utc });
+  }
+
+  enrollment(signal?: AbortSignal) {
+    return this.read<LocalEnrollmentStatus>("enrollment", signal);
+  }
+
+  async enroll(claim: string): Promise<LocalEnrollmentStatus> {
+    return (await this.write("enrollment", "POST", { claim_token: claim })).json();
+  }
+
+  async restartAfterEnrollment() {
+    await this.write("enrollment/restart", "POST");
   }
 
   status(signal?: AbortSignal) {

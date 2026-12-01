@@ -71,6 +71,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/enrollment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getLocalEnrollment"];
+        put?: never;
+        /** @description Администратор в физическом сервисном режиме. Повтор с тем же кодом получает сертификат после публикации. */
+        post: operations["submitLocalEnrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/enrollment/restart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Администратор в физическом сервисном режиме. Перезапускает шлюз после записи клиентского сертификата. */
+        post: operations["restartAfterLocalEnrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/config": {
         parameters: {
             query?: never;
@@ -654,6 +688,10 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        LocalEnrollmentStatus: {
+            /** @enum {unknown} */
+            state: "disabled" | "required" | "pending" | "restart_required" | "enrolled";
+        };
         EnrollmentStatus: {
             /** Format: uuid */
             enrollment_id: string;
@@ -1250,6 +1288,73 @@ export interface operations {
         };
         responses: {
             200: components["responses"]["Status"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getLocalEnrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Состояние первичной регистрации шлюза. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LocalEnrollmentStatus"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    submitLocalEnrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    claim_token: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Состояние первичной регистрации шлюза. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LocalEnrollmentStatus"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    restartAfterLocalEnrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Запланирован перезапуск шлюза. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             default: components["responses"]["Error"];
         };
     };

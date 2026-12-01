@@ -9,6 +9,7 @@ static TIME_TRUSTED: AtomicBool = AtomicBool::new(false);
 extern "C" {
     fn esp_fill_random(buffer: *mut c_void, length: usize);
     fn identity_load() -> bool;
+    fn enrollment_restore();
     fn identity_device_id() -> *const c_char;
     fn identity_boot_id() -> *mut [u8; 37];
     fn identity_rtc_retained() -> bool;
@@ -107,7 +108,10 @@ pub fn start() -> bool {
                 .is_ok_and(gateway_protocol::wss::uuid)
     };
     if provisioned {
-        unsafe { diagnostic_certificates_init() };
+        unsafe {
+            enrollment_restore();
+            diagnostic_certificates_init();
+        }
         let mut floor = 0;
         let retained = unsafe {
             identity_rtc_retained()

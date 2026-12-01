@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
 import { downloadSupportReport, type ConfigSnapshot, type DeviceStatus, type DiagnosticEvent, type Ethernet, type EthernetReconnect, type GatewayConfig, type Job } from "../shared/management";
-import { ApiError, errorMessage, LocalApi, type Session } from "./api";
+import { ApiError, errorMessage, LocalApi, type EnrollmentState, type Session } from "./api";
 
 const tabs = [
   ["status", "Состояние"],
@@ -67,6 +67,7 @@ function reconnectHint(candidate: Ethernet, active?: Ethernet): EthernetReconnec
 export function Dashboard({ session, onLogout }: DashboardProps) {
   const api = useMemo(() => new LocalApi(session), [session]);
   const [tab, setTab] = useState<(typeof tabs)[number][0]>("status");
+  const [enrollment, setEnrollment] = useState<EnrollmentState>("disabled");
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [firmware, setFirmware] = useState<Job | null>(null);
   const [events, setEvents] = useState<DiagnosticEvent[] | null>(null);
@@ -98,7 +99,14 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
     setFirmware(current);
     setSnapshot({ status, config });
     setSubmittedReconnect(null);
-  }, [api]);
+    if (admin) {
+      const registration = await api.enrollment(signal).catch(error => {
+        if (error instanceof ApiError && error.status === 404) return null;
+        throw error;
+      });
+      if (!signal?.aborted) setEnrollment(registration?.state ?? "disabled");
+    }
+  }, [admin, api]);
 
   const trialId = snapshot?.config.trial?.job_id ?? snapshot?.config.trial_job_id;
   const active = Boolean(trialId || submittedReconnect || (firmware && progressing.has(firmware.state)));
@@ -275,6 +283,34 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
                 </tr>)}</tbody>
               </table>
             </div>
+            {admin && !["disabled", "enrolled"].includes(enrollment) && <div>
+              <h2>Регистрация во Fleet</h2>
+              {enrollment === "restart_required" ? <>
+                <p>Клиентский сертификат сохранён. Перезапустите шлюз для подключения.</p>
+                <button type="button" disabled={busy} onClick={() => action(async () => {
+                  await api.restartAfterEnrollment();
+                  onLogout("Шлюз перезапускается. После запуска подключитесь снова.");
+                })}>Перезапустить шлюз</button>
+              </> : <form onSubmit={event => {
+                event.preventDefault();
+                const form = event.currentTarget;
+                const claim = String(new FormData(form).get("claim_token") ?? "");
+                action(async () => {
+                  const result = await api.enroll(claim);
+                  setEnrollment(result.state);
+                  if (result.state === "restart_required") form.reset();
+                });
+              }}>
+                <p role="status">{enrollment === "pending"
+                  ? "Заявка принята. После публикации сертификата отправьте тот же код ещё раз."
+                  : "Откройте сервисный режим и введите код, созданный для этого шлюза во Fleet."}</p>
+                <label>Код регистрации
+                  <input name="claim_token" type="password" autoComplete="off" minLength={43} maxLength={43}
+                    pattern={String.raw`[A-Za-z0-9_\-]{43}`} required disabled={busy} />
+                </label>
+                <button type="submit" disabled={busy}>{enrollment === "pending" ? "Проверить сертификат" : "Зарегистрировать"}</button>
+              </form>}
+            </div>}
           </section>
           <section hidden={tab !== "config"} aria-labelledby="heading-config">
             <h1 id="heading-config">Настройки</h1>

@@ -106,6 +106,46 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/Status' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/enrollment:
+    servers: *local
+    get:
+      tags: [Local]
+      operationId: getLocalEnrollment
+      security: *localRead
+      responses:
+        '200': &localEnrollment
+          description: Состояние первичной регистрации шлюза.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LocalEnrollmentStatus' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Local]
+      operationId: submitLocalEnrollment
+      description: Администратор в физическом сервисном режиме. Повтор с тем же кодом получает сертификат после публикации.
+      security: *localWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [claim_token]
+              properties:
+                claim_token: { type: string, pattern: '^[A-Za-z0-9_-]{43}$', writeOnly: true }
+      responses:
+        '202': *localEnrollment
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/enrollment/restart:
+    servers: *local
+    post:
+      tags: [Local]
+      operationId: restartAfterLocalEnrollment
+      description: Администратор в физическом сервисном режиме. Перезапускает шлюз после записи клиентского сертификата.
+      security: *localWrite
+      responses:
+        '204': { description: Запланирован перезапуск шлюза. }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/config:
     servers: *local
     get:
@@ -845,6 +885,11 @@ components:
               code: { type: string }
               detail: { type: string }
   schemas:
+    LocalEnrollmentStatus:
+      type: object
+      required: [state]
+      properties:
+        state: { enum: [disabled, required, pending, restart_required, enrolled] }
     EnrollmentStatus:
       type: object
       required: [enrollment_id, state, expires_at, created_at, created_by, issued_at, issued_by, revoked_at, revoked_by]
