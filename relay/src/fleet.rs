@@ -49,6 +49,14 @@ pub(crate) struct Claims {
     organization: String,
     scope: String,
 }
+impl Claims {
+    fn has_scope(&self, scope: &str) -> bool {
+        self.scope
+            .split_whitespace()
+            .any(|allowed| allowed == scope)
+    }
+}
+
 pub(crate) struct Denied(pub u16, pub &'static str);
 impl IntoResponse for Denied {
     fn into_response(self) -> Response {
@@ -102,10 +110,7 @@ impl Fleet {
         let c = jsonwebtoken::decode::<Claims>(token, &self.key, &self.validation)
             .map_err(|_| Denied(401, "invalid_token"))?
             .claims;
-        if c.sub.is_empty()
-            || c.organization.is_empty()
-            || !c.scope.split_whitespace().any(|s| s == scope)
-        {
+        if c.sub.is_empty() || c.organization.is_empty() || !c.has_scope(scope) {
             return Err(Denied(403, "insufficient_scope"));
         }
         Ok(c)
@@ -201,9 +206,10 @@ impl Fleet {
         ) {
             return Err("invalid update state".into());
         }
-        let result = json!({"state":report.state,"job_id":key,"active_slot":report.active_slot,"applied_version":report.applied_version});
+        let result = serde_json::to_value(report)?;
         self.db.lock().unwrap().execute(
-            "UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND kind='firmware_update' AND state NOT IN ('queued','succeeded','failed','rolled_back','expired')",
+            "UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND kind='firmware_update'
+             AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')",
             params![result["state"].as_str(), result.to_string(), id.to_string(), key.to_string()],
         )?;
         Ok(())
@@ -255,18 +261,7 @@ impl Fleet {
     }
     pub fn result(&self, id: Uuid, report: JobReport) -> Result<(), Error> {
         let key = Uuid::parse_str(&report.job_id)?;
-        let report = serde_json::to_value(&report)?;
-        let mut saved = json!({"state":report["state"],"job_id":key});
-        for field in [
-            "config_revision",
-            "reason",
-            "applied_version",
-            "active_slot",
-        ] {
-            if let Some(value) = report.get(field) {
-                saved[field] = value.clone();
-            }
-        }
+        let saved = serde_json::to_value(report)?;
         self.db.lock().unwrap().execute(
             "UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')",
             params![saved["state"].as_str(), saved.to_string(), id.to_string(), key.to_string()],
@@ -514,7 +509,7 @@ async fn lookup(
     Path((id, key)): Path<(Uuid, Uuid)>,
     h: HeaderMap,
 ) -> Reply {
-    f.authorize(&h, id, "gateway.read")?;
+    let claims = f.authorize(&h, id, "gateway.read")?;
     let db = f.db.lock().unwrap();
     db.execute(
         "UPDATE jobs SET state='expired' WHERE device=? AND id=? AND state='queued' AND expires<=?",
@@ -530,13 +525,17 @@ async fn lookup(
         .ok_or(Denied(404, "unknown_job"))?;
     let mut response = result
         .as_deref()
-        .map(parse)
-        .transpose()?
-        .unwrap_or_else(|| json!({}));
-    response["job_id"] = json!(key);
-    response["kind"] = json!(kind);
-    response["state"] = json!(state);
-    Ok(Json(response).into_response())
+        .map(serde_json::from_str::<serde_json::Map<String, Value>>)
+        .transpose()
+        .map_err(|_| Denied(503, "storage"))?
+        .unwrap_or_default();
+    if kind != "diagnostics" || !claims.has_scope("gateway.diagnose") {
+        response.remove("events");
+    }
+    response.insert("job_id".into(), json!(key));
+    response.insert("kind".into(), json!(kind));
+    response.insert("state".into(), json!(state));
+    Ok(([("cache-control", "private, no-store")], Json(response)).into_response())
 }
 pub async fn start(
     path: &str,

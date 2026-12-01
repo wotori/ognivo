@@ -222,13 +222,51 @@ async def exercise(tmp):
                 with result:
                     assert result.status==expect
                     if expect==200: assert result.read()==image.read_bytes()
-            await ws.send(json.dumps(env("heartbeat",{"firmware_job":{"job_id":update,"state":"succeeded","active_slot":"ota_1","applied_version":version}})|{"session_id":sid}))
-            await ws.recv()
-            assert http("GET","/"+device+"/jobs/"+update)[1]["state"]=="succeeded"
+            async def report_ota(job_id, **status):
+                report = {"job_id": job_id, **status}
+                await ws.send(json.dumps(env("heartbeat", {"firmware_job": report}) | {"session_id": sid}))
+                assert json.loads(await ws.recv())["type"] == "status"
+                return http("GET", f"/{device}/jobs/{job_id}")
 
+            assert await report_ota(update, state="receiving", progress_percent=37, active_slot="ota_0") == (
+                200, {"job_id": update, "kind": "firmware_update", "state": "receiving",
+                      "progress_percent": 37, "active_slot": "ota_0"})
+            success = {"state": "succeeded", "progress_percent": 100,
+                       "active_slot": "ota_1", "applied_version": version}
+            completed = 200, {"job_id": update, "kind": "firmware_update", **success}
+            assert await report_ota(update, **success) == completed
+            assert await report_ota(update, state="receiving", progress_percent=82) == completed
+
+            failed_update = str(uuid.uuid4())
+            assert http("POST", f"/{device}/updates", update_body,
+                        jwt(issuer, "bench", "gateway.update"),
+                        {"Idempotency-Key": failed_update})[0] == 202
+            await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
+            assert json.loads(await ws.recv())["type"] == "status"
+            assert json.loads(await ws.recv())["id"] == failed_update
+            assert await report_ota(failed_update, state="rolled_back", reason="previous_slot", active_slot="ota_0") == (
+                200, {"job_id": failed_update, "kind": "firmware_update", "state": "rolled_back",
+                      "reason": "previous_slot", "active_slot": "ota_0"})
+
+            diagnose = {"kind": "diagnostics.collect", "expires_at": body["expires_at"]}
+            diagnostic_job = str(uuid.uuid4())
+            assert http("POST", f"/{device}/commands", diagnose,
+                        extra={"Idempotency-Key": diagnostic_job})[0] == 202
+            await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
+            assert json.loads(await ws.recv())["type"] == "status"
+            assert json.loads(await ws.recv())["id"] == diagnostic_job
+            events = [{"code": "ota_rollback", "level": "warning", "monotonic_ms": 250}]
+            result = env("job.result", {"job_id": diagnostic_job, "state": "succeeded", "events": events})
+            await ws.send(json.dumps(result | {"session_id": sid, "reply_to": diagnostic_job}))
+            await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
+            assert json.loads(await ws.recv())["type"] == "status"
+            job_path = f"/{device}/jobs/{diagnostic_job}"
+            reported_job = {"job_id": diagnostic_job, "kind": "diagnostics", "state": "succeeded"}
+            assert http("GET", job_path) == (200, reported_job | {"events": events})
+            assert http("GET", job_path, token=jwt(issuer, "bench", "gateway.read")) == (
+                200, reported_job)
 
             legacy_job = str(uuid.uuid4())
-            diagnose = {"kind": "diagnostics.collect", "expires_at": body["expires_at"]}
             assert http("POST", f"/{device}/commands", diagnose,
                         extra={"Idempotency-Key": legacy_job})[0] == 202
             await ws.send(json.dumps(env("heartbeat", {}) | {"session_id": sid}))
@@ -255,6 +293,8 @@ async def exercise(tmp):
         p.terminate();p.wait(4);p,url,wsurl=start()
         assert http("GET","/"+device+"/jobs/"+key)[1]["state"]=="awaiting_confirmation"
         assert http("GET",path)[1]["desired_revision"]==1
+        assert http("GET", f"/{device}/jobs/{update}") == completed
+        assert http("GET", job_path) == (200, reported_job | {"events": events})
         assert http("GET", f"/{device}/jobs/{legacy_job}")[1]["state"] == "unknown_outcome"
 
         durable_job = str(uuid.uuid4())
@@ -291,4 +331,4 @@ async def exercise(tmp):
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as d:asyncio.run(exercise(Path(d)))
-    print("Fleet HTTPS/WSS, JWT, tenant permissions, raw stream, revision, idempotency, delivery and durable replay passed")
+    print("Fleet HTTPS/WSS, JWT, tenant permissions, raw stream, revision, OTA, diagnostics and durable replay passed")
