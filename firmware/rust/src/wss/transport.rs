@@ -12,6 +12,7 @@ const CONNECT_WAIT_MS: u32 = 5_000;
 const SEND_WAIT_MS: u32 = 3_000;
 const OP_CONTINUATION: c_int = 0;
 const OP_TEXT: c_int = 1;
+const CONNECT_PATH: &CStr = c"/device/v1/connect";
 
 #[repr(C)]
 pub(super) struct Transport {
@@ -31,6 +32,14 @@ extern "C" {
         out: &mut Transport,
     ) -> bool;
     fn relay_close(connection: &mut Transport);
+    fn relay_probe_start(
+        host: *const c_char,
+        port: u16,
+        path: *const c_char,
+        protocol: *const c_char,
+        wait: u32,
+    ) -> bool;
+    fn relay_probe_status() -> c_int;
     fn relay_send_text(ws: *mut c_void, data: *const u8, len: usize, wait_ms: u32) -> bool;
     fn esp_transport_poll_read(ws: *mut c_void, timeout_ms: c_int) -> c_int;
     fn esp_transport_read(ws: *mut c_void, data: *mut u8, len: c_int, wait_ms: c_int) -> c_int;
@@ -55,7 +64,7 @@ impl Transport {
             relay_connect(
                 host.as_ptr(),
                 port,
-                c"/device/v1/connect".as_ptr(),
+                CONNECT_PATH.as_ptr(),
                 protocol.as_ptr(),
                 CONNECT_WAIT_MS,
                 credential,
@@ -116,6 +125,26 @@ impl Transport {
             || self.metadata(),
         )?;
         Frame::decode(&allowed[..count], limit)
+    }
+}
+
+pub(super) fn probe_ethernet(host: &CStr, port: u16) -> bool {
+    CString::new(SUBPROTOCOL).is_ok_and(|protocol| unsafe {
+        relay_probe_start(
+            host.as_ptr(),
+            port,
+            CONNECT_PATH.as_ptr(),
+            protocol.as_ptr(),
+            CONNECT_WAIT_MS,
+        )
+    })
+}
+
+pub(super) fn ethernet_probe_status() -> Option<bool> {
+    match unsafe { relay_probe_status() } {
+        0 => None,
+        1 => Some(true),
+        _ => Some(false),
     }
 }
 

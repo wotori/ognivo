@@ -221,6 +221,12 @@ async def scenario(root, binary):
             assert reported_status["link"] == "online"
             assert reported_status["uplink"] == "ethernet"
             assert reported_status["management_session_id"] == old_sid
+            # An mTLS and WebSocket probe closes before sending hello, leaving the owner in place.
+            async with connect(backup[2], ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None,
+                               open_timeout=4) as probe:
+                assert probe.subprotocol == "meteor.gateway.v1"
+                assert http(backup, "GET", operator)[1]["management_session_id"] == old_sid
+            await heartbeat(old_ws, old_sid, initial)
             assert reported_status["tcp_connections"] == ["online"]
             assert reported_status["tcp_client_address_positions"] == [2]
             assert http(backup, "GET", f"{operator}/config")[1]["desired_revision"] == 0

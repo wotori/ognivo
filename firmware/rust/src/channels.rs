@@ -139,6 +139,10 @@ impl Channels {
         }
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.ports.iter().all(|port| port.owner().is_none())
+    }
+
     fn close(&mut self, index: usize) {
         if self.ports[index].release() {
             unsafe { port_release(port(index)) };

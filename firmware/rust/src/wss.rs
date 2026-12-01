@@ -1,3 +1,4 @@
+mod recovery;
 mod transport;
 
 use alloc::{ffi::CString, vec::Vec};
@@ -19,7 +20,9 @@ use crate::{
     reports::DeviceSnapshot,
     rotation, serial_io, settings, telemetry, time_bootstrap,
     uplink::{Path, Paths, Uplink},
+    MAINTENANCE_ACTIVITY,
 };
+use recovery::{Candidate, Recovery};
 use transport::Transport;
 
 type Buffer = [u8; MAX_MESSAGE_BYTES];
@@ -52,14 +55,7 @@ impl SessionContext {
     }
 
     fn is_current(self) -> bool {
-        if settings::settings_epoch() != self.configuration_epoch || !self.path.is_current() {
-            return false;
-        }
-        // An unchanged Ethernet that already failed must not interrupt LTE.
-        // A new Ethernet path gets a fresh attempt once it has an IPv4 address.
-        self.path.uplink != Uplink::Cellular
-            || !Path::read(Uplink::Ethernet)
-                .is_some_and(|path| Some(path) != self.ethernet_at_start)
+        settings::settings_epoch() == self.configuration_epoch && self.path.is_current()
     }
 
     fn record_path_change(self, ready: bool) {
@@ -169,6 +165,13 @@ struct Endpoint<'a> {
     position: u8,
 }
 
+#[derive(PartialEq, Eq)]
+enum SessionEnd {
+    Rejected,
+    Disconnected,
+    EthernetReady(Candidate),
+}
+
 fn session(
     transport: Transport,
     buffer: &mut Buffer,
@@ -177,9 +180,9 @@ fn session(
     relay: &Relay,
     rotation: &mut rotation::Scheduler,
     trial: Option<&mut rotation::Trial>,
-) -> bool {
+) -> SessionEnd {
     if !context.is_current() {
-        return false;
+        return SessionEnd::Rejected;
     }
     let request = PacketId::new();
     let snapshot = DeviceSnapshot::read();
@@ -200,19 +203,19 @@ fn session(
         hello,
         MAX_MESSAGE_BYTES,
     )) {
-        return false;
+        return SessionEnd::Rejected;
     }
     let Ok(welcome) = transport.receive(buffer, MAX_MESSAGE_BYTES, now() + 5_000_000) else {
-        return false;
+        return SessionEnd::Rejected;
     };
     let Ok(mut config) = welcome.welcome(request.as_str()) else {
-        return false;
+        return SessionEnd::Rejected;
     };
     let Some(session_id) = welcome.session_id.map(alloc::string::String::from) else {
-        return false;
+        return SessionEnd::Rejected;
     };
     if config.router_vpn != vpn || !context.is_current() {
-        return false;
+        return SessionEnd::Rejected;
     }
     if let Some(max) = relay.serial_chunk_bytes {
         config.max_data_chunk_bytes = config.max_data_chunk_bytes.min(usize::from(max));
@@ -220,6 +223,8 @@ fn session(
     let _online = Online::start(endpoint.position, context.path.uplink);
     let channels = Channels::new(config.max_open_channels, config.max_data_chunk_bytes);
     let interval = config.heartbeat_interval_s;
+    let recovery = (trial.is_none() && context.path.uplink == Uplink::Cellular)
+        .then(|| Recovery::new(context.ethernet_at_start, now()));
     ActiveSession {
         transport,
         id: session_id,
@@ -233,9 +238,9 @@ fn session(
         trial_deadline: trial.is_some().then(|| now().saturating_add(10_000_000)),
         rotation,
         trial,
+        recovery,
     }
-    .run(buffer);
-    true
+    .run(buffer, relay)
 }
 
 struct ActiveSession<'a> {
@@ -251,6 +256,7 @@ struct ActiveSession<'a> {
     rotation: &'a mut rotation::Scheduler,
     trial: Option<&'a mut rotation::Trial>,
     trial_deadline: Option<i64>,
+    recovery: Option<Recovery>,
 }
 
 impl ActiveSession<'_> {
@@ -298,7 +304,7 @@ impl ActiveSession<'_> {
         true
     }
 
-    fn run(mut self, buffer: &mut Buffer) {
+    fn run(mut self, buffer: &mut Buffer, relay: &Relay) -> SessionEnd {
         let limit = self.config.max_message_bytes;
         while self.context.is_current() {
             let time = now();
@@ -308,6 +314,14 @@ impl ActiveSession<'_> {
                 || time >= self.heartbeats.next_at && !self.heartbeat(time)
             {
                 break;
+            }
+            if let Some(recovery) = &mut self.recovery {
+                let idle = self.channels.is_idle() && !MAINTENANCE_ACTIVITY.is_busy();
+                if let Some(candidate) = recovery.poll(time, idle, relay) {
+                    if !ota::activation_pending() {
+                        return SessionEnd::EthernetReady(candidate);
+                    }
+                }
             }
             if !(0..2).all(|index| {
                 self.channels.sample(index).is_none_or(|sample| {
@@ -338,6 +352,7 @@ impl ActiveSession<'_> {
                 break;
             }
         }
+        SessionEnd::Disconnected
     }
 
     fn handle(&mut self, frame: &Frame<'_>) -> bool {
@@ -459,6 +474,7 @@ extern "C" fn task(_: *mut c_void) {
     let mut rotation = rotation::Scheduler::new();
     let mut previous_context: Option<SessionContext> = None;
     let mut failed_ethernet = None;
+    let mut recovered_ethernet: Option<(Candidate, u32)> = None;
     let mut ethernet_seen = false;
     loop {
         let Some(settings::NetworkSnapshot { links, epoch, .. }) = settings::network_snapshot()
@@ -557,8 +573,16 @@ extern "C" fn task(_: *mut c_void) {
                 }
             }
         }
+        let failback = recovered_ethernet
+            .take()
+            .filter(|(candidate, candidate_epoch)| {
+                candidate.path == context.path && *candidate_epoch == epoch
+            });
+        if let Some((candidate, _)) = failback {
+            retry.cursor = candidate.slot;
+        }
         let slot = retry.endpoint(relay.endpoints.len());
-        let connected = endpoint(&relay.endpoints[slot])
+        let outcome = endpoint(&relay.endpoints[slot])
             .and_then(|(host, port)| {
                 let host = CString::new(host).ok()?;
                 let transport = Transport::connect(&host, port, ptr::null(), context.path.uplink)?;
@@ -576,11 +600,17 @@ extern "C" fn task(_: *mut c_void) {
                     None,
                 ))
             })
-            .unwrap_or(false);
+            .unwrap_or(SessionEnd::Rejected);
         if !context.is_current() {
             continue;
         }
-        if !connected && retry.cursor == 0 {
+        if let SessionEnd::EthernetReady(candidate) = outcome {
+            failed_ethernet = None;
+            recovered_ethernet = Some((candidate, epoch));
+            continue;
+        }
+        let connected = outcome != SessionEnd::Rejected;
+        if !connected && (retry.cursor == 0 || failback.is_some()) {
             failed_ethernet = (context.path.uplink == Uplink::Ethernet).then_some(context.path);
         }
         let mut jitter = [0; 4];
@@ -646,7 +676,7 @@ mod tests {
         assert_eq!(select(None).unwrap().path, fallback.path);
 
         MOCK_LINK.store(2, Ordering::Relaxed);
-        assert!(!fallback.is_current());
+        assert!(fallback.is_current());
         let reconnected = select(Some(original.path)).unwrap();
         assert_eq!(reconnected.path.uplink, Uplink::Ethernet);
         assert!(!original.is_current());

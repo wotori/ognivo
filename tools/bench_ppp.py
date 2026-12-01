@@ -17,7 +17,7 @@ from bench_soak import append, error_code
 ACTIONS = {
     "link": ("Disconnect the Ethernet cable", "Reconnect the Ethernet cable"),
     "relay": ("Block the gateway's Ethernet access to all configured relay endpoints",
-              "Restore relay access and refresh the gateway's Ethernet link or DHCP path"),
+              "Restore relay access while keeping the Ethernet link and DHCP path in place"),
 }
 FIRMWARE_FIELDS = ("hw_revision", "active_slot", "active_config_revision")
 PROBE_ERRORS = TRANSPORT_ERRORS + (ValueError, KeyError, TypeError, EOFError)

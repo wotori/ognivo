@@ -44,6 +44,17 @@ impl Path {
     pub(crate) fn is_current(self) -> bool {
         Self::read(self.uplink) == Some(self)
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_ethernet(generation: u32) -> Self {
+        Self {
+            uplink: Uplink::Ethernet,
+            ipv4: Ipv4Path {
+                generation,
+                ..Ipv4Path::default()
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
