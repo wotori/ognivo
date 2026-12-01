@@ -381,6 +381,38 @@ paths:
       responses:
         '202': { $ref: '#/components/responses/JobAccepted' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/jobs:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    get:
+      tags: [Fleet]
+      operationId: listFleetJobs
+      summary: Получить работы устройства от новых к старым
+      security: *fleetAccess
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - in: query
+          name: cursor
+          schema: { type: string, format: uuid }
+          description: Значение next_cursor предыдущей страницы.
+      responses:
+        '200':
+          description: Работы устройства в области организации оператора.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 100
+                    items: { $ref: '#/components/schemas/Job' }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/devices/{deviceId}/jobs/{jobId}:
     servers: *fleet
     parameters:
