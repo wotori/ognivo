@@ -52,25 +52,37 @@ pub enum BootAction {
     RejectTrial,
     RecordSuccess,
     RecordRollback,
+    RecordVerificationFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootImage {
+    Verified,
+    PreviousSlot,
+    Unverified,
 }
 
 pub fn on_boot(
     state: State,
     pending_verify: bool,
-    metadata_matches: bool,
+    running: BootImage,
     local_services_ready: bool,
 ) -> BootAction {
     if pending_verify {
-        return if state == State::Rebooting && metadata_matches && local_services_ready {
+        return if state == State::Rebooting
+            && running == BootImage::Verified
+            && local_services_ready
+        {
             BootAction::ConfirmTrial
         } else {
             BootAction::RejectTrial
         };
     }
-    match state {
-        State::Receiving => BootAction::RetryUpload,
-        State::Rebooting if metadata_matches => BootAction::RecordSuccess,
-        State::Rebooting => BootAction::RecordRollback,
+    match (state, running) {
+        (State::Receiving, _) => BootAction::RetryUpload,
+        (State::Rebooting, BootImage::Verified) => BootAction::RecordSuccess,
+        (State::Rebooting, BootImage::PreviousSlot) => BootAction::RecordRollback,
+        (State::Rebooting, BootImage::Unverified) => BootAction::RecordVerificationFailure,
         _ => BootAction::None,
     }
 }
@@ -188,31 +200,35 @@ mod tests {
     #[test]
     fn boot_recovers_upload_and_requires_matching_trial_with_local_services() {
         assert_eq!(
-            on_boot(State::Receiving, false, false, false),
+            on_boot(State::Receiving, false, BootImage::Unverified, false),
             BootAction::RetryUpload
         );
         assert_eq!(
-            on_boot(State::Rebooting, false, false, true),
+            on_boot(State::Rebooting, false, BootImage::PreviousSlot, true),
             BootAction::RecordRollback
         );
         assert_eq!(
-            on_boot(State::Rebooting, true, true, false),
+            on_boot(State::Rebooting, false, BootImage::Unverified, true),
+            BootAction::RecordVerificationFailure
+        );
+        assert_eq!(
+            on_boot(State::Rebooting, true, BootImage::Verified, false),
             BootAction::RejectTrial
         );
         assert_eq!(
-            on_boot(State::Empty, true, true, true),
+            on_boot(State::Empty, true, BootImage::Verified, true),
             BootAction::RejectTrial
         );
         assert_eq!(
-            on_boot(State::Rebooting, true, false, true),
+            on_boot(State::Rebooting, true, BootImage::Unverified, true),
             BootAction::RejectTrial
         );
         assert_eq!(
-            on_boot(State::Rebooting, true, true, true),
+            on_boot(State::Rebooting, true, BootImage::Verified, true),
             BootAction::ConfirmTrial
         );
         assert_eq!(
-            on_boot(State::Rebooting, false, true, true),
+            on_boot(State::Rebooting, false, BootImage::Verified, true),
             BootAction::RecordSuccess
         );
     }

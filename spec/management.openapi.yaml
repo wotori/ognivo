@@ -1244,6 +1244,7 @@ components:
         state: { type: string, description: Состояние дочернего задания или held для ещё не запущенной волны. }
         confirmed: { type: boolean }
         applied_version: { type: string }
+        applied_sha256: { type: string, pattern: '^[0-9a-fA-F]{64}$' }
         active_slot: { type: string }
     Login:
       type: object
@@ -1696,6 +1697,10 @@ components:
           pattern: '^https://'
           description: Локальное имя HTTPS для подтверждения сетевой конфигурации, если URL изменился.
         applied_version: { type: string }
+        applied_sha256:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+          description: SHA-256 активного приложения после сверки записанного образа с подписанным манифестом.
         active_slot: { enum: [ota_0, ota_1] }
         progress_percent: { type: integer, minimum: 0, maximum: 100 }
         events:

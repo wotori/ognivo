@@ -979,6 +979,7 @@ export interface components {
             state: string;
             confirmed: boolean;
             applied_version?: string;
+            applied_sha256?: string;
             active_slot?: string;
         };
         Login: {
@@ -1263,6 +1264,8 @@ export interface components {
              */
             management_url?: string;
             applied_version?: string;
+            /** @description SHA-256 активного приложения после сверки записанного образа с подписанным манифестом. */
+            applied_sha256?: string;
             /** @enum {unknown} */
             active_slot?: "ota_0" | "ota_1";
             progress_percent?: number;

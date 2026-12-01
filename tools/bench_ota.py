@@ -114,10 +114,12 @@ def verify_result(gateway, password, baseline, candidate, job, outcome, timeout,
         {current["slot"], baseline["slot"]} != {"ota_0", "ota_1"}
         or terminal["active_slot"] != current["slot"]
         or terminal.get("applied_version") != image["version"]
+        or terminal.get("applied_sha256", image["sha256"]).lower() != image["sha256"]
     ):
         raise ValueError("the reported firmware job does not match the new slot and image")
     append(report, "result", outcome=outcome, job_id=job, image=image,
-           **{key: current[key] for key in BASELINE_FIELDS})
+           **{key: current[key] for key in BASELINE_FIELDS},
+           **({"applied_sha256": terminal["applied_sha256"]} if "applied_sha256" in terminal else {}))
 
 
 def reserve_job(gateway, password, job, manifest, timeout, report):

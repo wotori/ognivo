@@ -278,6 +278,8 @@ pub struct JobReport {
     pub active_slot: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<Diagnostic>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,6 +297,7 @@ impl JobReport {
             progress_percent: None,
             active_slot: None,
             applied_version: None,
+            applied_sha256: None,
             events: None,
             diagnostics: None,
         }

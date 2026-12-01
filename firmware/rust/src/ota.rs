@@ -9,7 +9,7 @@ use core::{
 };
 use gateway_core::{
     maintenance::Activity,
-    ota::{self, BootAction, Record, State, RECORD_SIZE},
+    ota::{self, BootAction, BootImage, Record, State, RECORD_SIZE},
 };
 use gateway_protocol::{
     manifest::ImageManifest,
@@ -67,6 +67,12 @@ extern "C" {
     fn esp_ota_set_boot_partition(partition: *const c_void) -> c_int;
     fn esp_ota_mark_app_valid_cancel_rollback() -> c_int;
     fn esp_ota_mark_app_invalid_rollback_and_reboot() -> c_int;
+    fn esp_partition_read(
+        partition: *const c_void,
+        offset: usize,
+        data: *mut c_void,
+        size: usize,
+    ) -> c_int;
     fn esp_restart() -> !;
     fn esp_http_client_read(client: *mut c_void, data: *mut u8, len: c_int) -> c_int;
     fn esp_http_client_close(client: *mut c_void) -> c_int;
@@ -83,6 +89,7 @@ unsafe impl Sync for Published {}
 static JOB: Published = Published(UnsafeCell::new(None));
 static PROGRESS: AtomicU32 = AtomicU32::new(0);
 static BOOT_CHECKED: AtomicBool = AtomicBool::new(false);
+static RUNNING_IMAGE_VERIFIED: AtomicBool = AtomicBool::new(false);
 
 fn current() -> Option<Record> {
     unsafe {
@@ -278,6 +285,17 @@ impl Digest {
     }
 }
 
+impl Digest {
+    fn update(&self, bytes: &[u8]) -> bool {
+        unsafe { mbedtls_sha256_update(self.0, bytes.as_ptr(), bytes.len()) == 0 }
+    }
+
+    fn matches(&self, expected: &[u8; 32]) -> bool {
+        let mut hash = [0; 32];
+        (unsafe { mbedtls_sha256_finish(self.0, hash.as_mut_ptr()) == 0 }) && &hash == expected
+    }
+}
+
 impl Drop for Digest {
     fn drop(&mut self) {
         unsafe { ota_digest_drop(self.0) };
@@ -313,7 +331,7 @@ fn verify_stream(
         if writer
             .as_ref()
             .is_some_and(|writer| unsafe { esp_ota_write(writer.0, bytes.as_ptr(), count) } != 0)
-            || unsafe { mbedtls_sha256_update(digest.0, bytes.as_ptr(), count) } != 0
+            || !digest.update(&bytes[..count])
         {
             return None;
         }
@@ -321,11 +339,7 @@ fn verify_stream(
         PROGRESS.store((100 * done / size) as u32, Ordering::Relaxed);
     }
 
-    let mut hash = [0; 32];
-    if unsafe { mbedtls_sha256_finish(digest.0, hash.as_mut_ptr()) } != 0
-        || hash != record.manifest.sha
-        || writer.is_some_and(|writer| !writer.finish())
-    {
+    if !digest.matches(&record.manifest.sha) || writer.is_some_and(|writer| !writer.finish()) {
         return None;
     }
     image(target.handle)?.matches(record.manifest).then_some(())
@@ -460,6 +474,63 @@ fn hold_trial_for_power_cut() -> ! {
     }
 }
 
+fn read_image_chunks(
+    size: usize,
+    mut read: impl FnMut(usize, &mut [u8]) -> bool,
+    mut digest: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    let mut buffer = [0; 2048];
+    for offset in (0..size).step_by(buffer.len()) {
+        let length = (size - offset).min(buffer.len());
+        let chunk = &mut buffer[..length];
+        if !read(offset, chunk) || !digest(chunk) {
+            return false;
+        }
+    }
+    true
+}
+
+fn running_image(record: Record) -> BootImage {
+    let Some(running) = slot(true) else {
+        return BootImage::Unverified;
+    };
+    if running.address != record.offset {
+        return BootImage::PreviousSlot;
+    }
+    if record.manifest.size > running.size
+        || !image(running.handle).is_some_and(|description| description.matches(record.manifest))
+    {
+        return BootImage::Unverified;
+    }
+    let Some(digest) = Digest::new() else {
+        return BootImage::Unverified;
+    };
+    // The signed manifest covers the file bytes, including its exact final length.
+    // esp_partition_read also handles encrypted app partitions.
+    let complete = read_image_chunks(
+        record.manifest.size as usize,
+        |offset, bytes| {
+            if offset != 0 && offset.is_multiple_of(64 * 1024) {
+                crate::serial_io::delay(1);
+            }
+            unsafe {
+                esp_partition_read(
+                    running.handle,
+                    offset,
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len(),
+                ) == 0
+            }
+        },
+        |bytes| digest.update(bytes),
+    );
+    if complete && digest.matches(&record.manifest.sha) {
+        BootImage::Verified
+    } else {
+        BootImage::Unverified
+    }
+}
+
 pub fn boot_health(local_management_ready: bool) {
     let record = current();
     let pending = unsafe { ota_trial_pending() };
@@ -467,13 +538,14 @@ pub fn boot_health(local_management_ready: bool) {
     if pending {
         hold_trial_for_power_cut();
     }
-    let metadata_matches = record.is_some_and(|record| {
-        slot(true).is_some_and(|slot| slot.address == record.offset)
-            && image(ptr::null()).is_some_and(|running| running.matches(record.manifest))
-    });
+    let running = record
+        .filter(|record| matches!(record.state, State::Rebooting | State::Succeeded))
+        .map(running_image)
+        .unwrap_or(BootImage::Unverified);
+    RUNNING_IMAGE_VERIFIED.store(running == BootImage::Verified, Ordering::Release);
     let ready = local_management_ready && unsafe { ota_services_ready() };
     let state = record.map_or(State::Empty, |record| record.state);
-    let action = ota::on_boot(state, pending, metadata_matches, ready);
+    let action = ota::on_boot(state, pending, running, ready);
     if action == BootAction::RejectTrial {
         diag_event(
             gateway_protocol::wss::report::DIAG_OTA_HEALTH_REJECTED.into(),
@@ -506,6 +578,13 @@ pub fn boot_health(local_management_ready: bool) {
             writer.transition(State::RolledBack, "previous_slot");
             diag_event(
                 gateway_protocol::wss::report::DIAG_OTA_ROLLBACK.into(),
+                false,
+            );
+        }
+        BootAction::RecordVerificationFailure => {
+            writer.transition(State::Failed, "image_verification");
+            diag_event(
+                gateway_protocol::wss::report::DIAG_OTA_HEALTH_REJECTED.into(),
                 false,
             );
         }
@@ -550,6 +629,11 @@ fn job_report(record: Record) -> JobReport {
         _ => None,
     };
     if state == JobState::Succeeded {
+        if RUNNING_IMAGE_VERIFIED.load(Ordering::Acquire) {
+            let mut hex = [0; 64];
+            crate::identity::write_hex(&record.manifest.sha, &mut hex);
+            report.applied_sha256 = core::str::from_utf8(&hex).ok().map(String::from);
+        }
         report.applied_version = image(ptr::null()).and_then(|image| {
             CStr::from_bytes_until_nul(&image.version)
                 .ok()
@@ -569,4 +653,43 @@ pub fn report() -> Option<JobReport> {
 
 fn now() -> i64 {
     unsafe { esp_timer_get_time() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_image_chunks;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn partition_readback_covers_exact_image_length_and_stops_on_flash_error() {
+        let partition: Vec<u8> = (0..8192).map(|offset| (offset % 251) as u8).collect();
+        let image_size = 4101;
+        let mut offsets = Vec::new();
+        let mut signed_bytes = Vec::new();
+        assert!(read_image_chunks(
+            image_size,
+            |offset, bytes| {
+                offsets.push((offset, bytes.len()));
+                bytes.copy_from_slice(&partition[offset..offset + bytes.len()]);
+                true
+            },
+            |bytes| {
+                signed_bytes.extend_from_slice(bytes);
+                true
+            },
+        ));
+        assert_eq!(offsets, [(0, 2048), (2048, 2048), (4096, 5)]);
+        assert_eq!(signed_bytes, partition[..image_size]);
+
+        let mut chunks = 0;
+        assert!(!read_image_chunks(
+            image_size,
+            |offset, _| offset == 0,
+            |_| {
+                chunks += 1;
+                true
+            },
+        ));
+        assert_eq!(chunks, 1);
+    }
 }

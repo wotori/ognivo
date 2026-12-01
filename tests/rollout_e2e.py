@@ -1,6 +1,7 @@
 """Exercise staged Fleet OTA with real HTTPS and simulated mTLS gateways."""
 
 import asyncio
+import hashlib
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
@@ -108,6 +109,7 @@ async def exercise(tmp, binary):
     version = (ROOT / "VERSION").read_text().strip()
     image = ROOT / "dist" / f"ognivo-puls-g1-{version}-app.bin"
     release_id = f"ognivo-puls-g1-{version}"
+    digest = hashlib.sha256(image.read_bytes()).hexdigest()
     release_key = ec.generate_private_key(ec.SECP256R1())
     manifest = tmp / "release.jws"
     signed_manifest = sign(image.read_bytes(), version, release_key)
@@ -184,6 +186,23 @@ async def exercise(tmp, binary):
             assert http("POST", f"/rollouts/{rejected_id}/advance", {"wave": 2, "expires_at": expires}, str(uuid.uuid4()))[0] == 409
             assert http("POST", f"/rollouts/{rejected_id}/cancel", operation=str(uuid.uuid4()))[0] == 202
 
+            wrong_image_id = str(uuid.uuid4())
+            wrong_image_path = f"/rollouts/{wrong_image_id}"
+            assert create([[pilot.id], [held.id]], wrong_image_id)[0] == 202
+            await pilot.heartbeat()
+            wrong_image_job = await pilot.receive("ota.start")
+            wrong_digest = "0" * 64
+            await pilot.report(wrong_image_job["id"], applied_version=version, active_slot="ota_1",
+                               applied_sha256=wrong_digest)
+            wrong_image = http("GET", wrong_image_path)[1]
+            assert wrong_image["state"] == "blocked"
+            member = wrong_image["waves"][0]["devices"][0]
+            assert not member["confirmed"] and member["applied_sha256"] == wrong_digest
+            status, rejected = http("POST", wrong_image_path + "/advance",
+                                    {"wave": 2, "expires_at": expires}, str(uuid.uuid4()))
+            assert status == 409 and rejected["code"] == "rollout_not_ready"
+            assert http("POST", wrong_image_path + "/cancel", operation=str(uuid.uuid4()))[0] == 202
+
             rollout_id = str(uuid.uuid4())
             path = f"/rollouts/{rollout_id}"
             waves = [[pilot.id], [pending.id, busy.id], [held.id]]
@@ -199,8 +218,10 @@ async def exercise(tmp, binary):
             await pilot.heartbeat()
             planned = await pilot.receive("ota.start")
             assert planned["id"] == view["waves"][0]["devices"][0]["job_id"]
-            await pilot.report(planned["id"], applied_version=version, active_slot="ota_1")
-            assert http("GET", path)[1]["state"] == "awaiting_approval"
+            await pilot.report(planned["id"], applied_version=version, active_slot="ota_1", applied_sha256=digest)
+            ready = http("GET", path)[1]
+            assert ready["state"] == "awaiting_approval"
+            assert ready["waves"][0]["devices"][0]["applied_sha256"] == digest
             await held.heartbeat()
             await held.idle()
             assert http("GET", "/rollouts?limit=1")[1]["items"][0]["rollout_id"] == rollout_id

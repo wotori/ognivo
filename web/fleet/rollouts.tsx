@@ -199,10 +199,12 @@ function RolloutDetails({ rollout, busy, advance, cancel }: {
       <h3>{waveName(wave.wave)}</h3>
       <ul className="job-list">{wave.devices.map((device) => <li key={device.device_id}>
         <a href={`#${device.device_id}`}>{device.serial}</a>
-        <span>{device.confirmed ? "Версия подтверждена" : device.state === "held" ? "Ожидает запуска"
-          : device.state === "succeeded" ? "Версия или слот не подтверждены"
+        <span>{device.confirmed ? (device.applied_sha256 ? "Образ подтверждён" : "Версия подтверждена")
+          : device.state === "held" ? "Ожидает запуска"
+          : device.state === "succeeded" ? "Образ, версия или слот не подтверждены"
           : jobNames[device.state as keyof typeof jobNames] ?? device.state}</span>
         {device.applied_version && <small>{device.applied_version}{device.active_slot ? ` · ${device.active_slot}` : ""}</small>}
+        {device.applied_sha256 && <small title={device.applied_sha256}>SHA-256 {device.applied_sha256.slice(0, 12)}…</small>}
       </li>)}</ul>
     </div>)}
     <details><summary>Журнал действий</summary>

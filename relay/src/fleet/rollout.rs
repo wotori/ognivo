@@ -1,7 +1,7 @@
 //! Operator-approved firmware waves. Child jobs use the ordinary OTA path.
 use super::{
     ensure_update_available, header, now, ota_request, parse, private_json, utc, Artifact, Denied,
-    Fleet, Page, Reply, Shared,
+    Fleet, Page, ReleaseMetadata, Reply, Shared,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -109,6 +109,8 @@ struct Member {
     #[serde(skip_serializing_if = "Option::is_none")]
     applied_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    applied_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     active_slot: Option<String>,
 }
 
@@ -159,6 +161,9 @@ fn inspect(
     id: Uuid,
     record: &Rollout,
 ) -> Result<View, Denied> {
+    // The campaign retains the signed manifest that was verified at creation,
+    // independent of subsequent changes to the release catalogue.
+    let expected = ReleaseMetadata::claims(&record.manifest).ok_or(Denied(503, "storage"))?;
     let mut rows = db.prepare(
         "SELECT m.wave,m.device,m.job,j.state,j.expires,j.result FROM rollout_members m
          LEFT JOIN jobs j ON j.device=m.device AND j.id=m.job
@@ -195,6 +200,9 @@ fn inspect(
         let slot = result
             .as_ref()
             .and_then(|result| result["active_slot"].as_str());
+        let sha256 = result
+            .as_ref()
+            .and_then(|result| result["applied_sha256"].as_str());
         if waves.last().is_none_or(|last| last.wave != wave) {
             waves.push(Wave {
                 wave,
@@ -208,8 +216,10 @@ fn inspect(
             state: state.to_owned(),
             confirmed: state == "succeeded"
                 && version == Some(record.version.as_str())
-                && matches!(slot, Some("ota_0" | "ota_1")),
+                && matches!(slot, Some("ota_0" | "ota_1"))
+                && sha256.is_none_or(|sha| sha.eq_ignore_ascii_case(&expected.sha256)),
             applied_version: version.map(str::to_owned),
+            applied_sha256: sha256.map(str::to_owned),
             active_slot: slot.map(str::to_owned),
         });
     }

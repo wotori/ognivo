@@ -501,10 +501,14 @@ def main():
             assert page.get_by_role("button", name="Одобрить волну 2").count() == 0
             assert page.get_by_text("Ожидает запуска", exact=True).count() == 1
             campaign["state"] = "awaiting_approval"
-            campaign["waves"][0]["devices"][0].update(confirmed=True, state="succeeded", applied_version="0.1.13", active_slot="ota_1")
+            campaign["waves"][0]["devices"][0].update(
+                confirmed=True, state="succeeded", applied_version="0.1.13", active_slot="ota_1",
+                applied_sha256="ab" * 32,
+            )
             page.reload()
             page.get_by_role("button", name="Одобрить волну 2").click()
-            page.get_by_text("Версия подтверждена", exact=True).wait_for()
+            page.get_by_text("Образ подтверждён", exact=True).wait_for()
+            assert page.get_by_text("SHA-256 abababababab", exact=False).get_attribute("title") == "ab" * 32
             page.get_by_role("button", name="Отменить кампанию").click()
             page.get_by_text("Отменена · версия 0.1.13").wait_for()
             page.get_by_text("Журнал действий", exact=True).click()

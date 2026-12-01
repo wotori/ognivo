@@ -71,6 +71,7 @@ class Device:
                   "state": self.state, "active_slot": self.slot}
         if self.state == "succeeded":
             result["applied_version"] = self.image["version"]
+            result["applied_sha256"] = self.image["sha256"]
         if self.state == "rolled_back":
             result["reason"] = "previous_slot"
         return result
@@ -156,6 +157,7 @@ class BenchOtaTest(unittest.TestCase):
         self.assertEqual(events[0]["job_id"], JOB)
         self.assertEqual(events[-1]["outcome"], "succeeded")
         self.assertEqual(events[-1]["image"], CANDIDATE)
+        self.assertEqual(events[-1]["applied_sha256"], CANDIDATE["sha256"])
         self.assertEqual(events[-1]["slot"], "ota_1")
         self.assertNotIn("fixture-secret", saved)
         self.assertNotIn(".signature", saved)

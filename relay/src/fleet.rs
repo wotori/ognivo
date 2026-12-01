@@ -74,6 +74,10 @@ impl ReleaseMetadata {
             return None;
         }
 
+        Self::claims(jws)
+    }
+
+    fn claims(jws: &str) -> Option<Self> {
         let (_, claims_and_signature) = jws.split_once('.')?;
         let (claims, _) = claims_and_signature.split_once('.')?;
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()
