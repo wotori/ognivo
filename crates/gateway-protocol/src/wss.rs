@@ -625,7 +625,7 @@ mod message_tests {
     }
     #[test]
     fn roundtrips_typed_reports_and_preserves_reply_correlation() {
-        use report::{Heartbeat, JobReport, JobState};
+        use report::{CredentialMode, Heartbeat, JobReport, JobState};
         let id = "90d6dcd0-45d6-45a8-9d84-2ce106341bda";
         let sid = "42e8aed0-d636-47c5-86a6-497dc8b4f503";
         let command = "810fc64f-c28c-4a06-97e1-a5eafbe35965";
@@ -666,6 +666,7 @@ mod message_tests {
             status: None,
             config: None,
             firmware_job: None,
+            credential_mode: Some(CredentialMode::Active),
         };
         let sent = encode(
             "heartbeat",
@@ -677,10 +678,9 @@ mod message_tests {
         )
         .unwrap();
         let frame = Frame::decode(&sent, MAX_MESSAGE_BYTES).unwrap();
-        assert_eq!(
-            frame.heartbeat::<serde_json::Value>().unwrap().uptime_ms,
-            Some(600)
-        );
+        let report = frame.heartbeat::<serde_json::Value>().unwrap();
+        assert_eq!(report.uptime_ms, Some(600));
+        assert_eq!(report.credential_mode, Some(CredentialMode::Active));
     }
 
     #[test]

@@ -5,7 +5,7 @@ mod registry;
 mod time_bootstrap;
 mod web_session;
 use futures_util::{SinkExt, StreamExt};
-use gateway_protocol::wss::{self, MAX_MESSAGE_BYTES as MAX, SUBPROTOCOL};
+use gateway_protocol::wss::{self, report::CredentialMode, MAX_MESSAGE_BYTES as MAX, SUBPROTOCOL};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -296,7 +296,7 @@ async fn serve(
                                         delivery.message["session_id"]=json!(generation);
                                         messages.push(delivery.message);
                                     }
-                                    f.touch(id,generation)?;
+                                    f.touch(id,generation, heartbeat.credential_mode == Some(CredentialMode::Active))?;
                                 }
                                 messages
                             }

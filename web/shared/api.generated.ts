@@ -897,6 +897,11 @@ export interface components {
             issued_at: string | null;
             /** Format: date-time */
             confirmed_at: string | null;
+            /**
+             * Format: date-time
+             * @description Первый принятый heartbeat штатной WSS-сессии с новым сертификатом после сохранения основной пары.
+             */
+            promoted_at?: string | null;
             cancelled_by: string | null;
             /** Format: date-time */
             cancelled_at: string | null;

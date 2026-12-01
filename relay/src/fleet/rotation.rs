@@ -115,20 +115,66 @@ pub(super) fn operator_routes() -> Router<Shared> {
         )
 }
 
-pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
+pub(super) fn init(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS certificate_rotations(
             id TEXT PRIMARY KEY, device TEXT NOT NULL, organization TEXT NOT NULL,
             source_fingerprint BLOB NOT NULL, expires INTEGER NOT NULL,
             created_by TEXT NOT NULL, created_at TEXT NOT NULL,
             new_spki BLOB, csr_pem TEXT, next_fingerprint BLOB,
             certificate_pem TEXT, issuer_chain_pem TEXT, issued_by TEXT, issued_at TEXT,
-            confirmed_at TEXT, cancelled_by TEXT, cancelled_at TEXT);
+            confirmed_at TEXT, cancelled_by TEXT, cancelled_at TEXT, confirmed_generation TEXT, promoted_at TEXT);
          CREATE INDEX IF NOT EXISTS rotations_device ON certificate_rotations(device,organization);",
-    )
+    )?;
+    for (column, alter) in [
+        (
+            "confirmed_generation",
+            "ALTER TABLE certificate_rotations ADD COLUMN confirmed_generation TEXT",
+        ),
+        (
+            "promoted_at",
+            "ALTER TABLE certificate_rotations ADD COLUMN promoted_at TEXT",
+        ),
+    ] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('certificate_rotations') WHERE name=?)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !present {
+            tx.execute(alter, [])?;
+        }
+    }
+    tx.commit()
 }
 
-const FIELDS: &str = "id,source_fingerprint,expires,created_by,created_at,new_spki,csr_pem,next_fingerprint,certificate_pem,issuer_chain_pem,issued_by,issued_at,confirmed_at,cancelled_by,cancelled_at";
+pub(super) fn record_promotion(
+    tx: &rusqlite::Transaction<'_>,
+    device: Uuid,
+    org: &str,
+    generation: Uuid,
+) -> rusqlite::Result<()> {
+    // Match the certificate authenticated by TLS, within the same heartbeat
+    // transaction that checked ownership. No fingerprint is supplied by the peer.
+    tx.execute(
+        "UPDATE certificate_rotations SET promoted_at=?1
+         WHERE device=?2 AND organization=?3 AND confirmed_at IS NOT NULL AND promoted_at IS NULL
+           AND (confirmed_generation IS NULL OR confirmed_generation<>?4)
+           AND next_fingerprint=(SELECT fingerprint FROM device_sessions
+             WHERE device=?2 AND generation=?4 AND heartbeat=1 AND expires>?5)",
+        params![
+            utc(),
+            device.to_string(),
+            org,
+            generation.to_string(),
+            now()
+        ],
+    )?;
+    Ok(())
+}
+
+const FIELDS: &str = "id,source_fingerprint,expires,created_by,created_at,new_spki,csr_pem,next_fingerprint,certificate_pem,issuer_chain_pem,issued_by,issued_at,confirmed_at,cancelled_by,cancelled_at,promoted_at";
 
 struct Rotation {
     id: String,
@@ -145,6 +191,7 @@ struct Rotation {
     confirmed_at: Option<String>,
     cancelled_by: Option<String>,
     cancelled_at: Option<String>,
+    promoted_at: Option<String>,
 }
 
 impl Rotation {
@@ -170,6 +217,7 @@ impl Rotation {
             confirmed_at: row.get(12)?,
             cancelled_by: row.get(13)?,
             cancelled_at: row.get(14)?,
+            promoted_at: row.get(15)?,
         })
     }
 
@@ -197,6 +245,7 @@ impl Rotation {
             "candidate_certificate_sha256": self.candidate.as_deref().map(hex),
             "issued_by": self.issued_by, "issued_at": self.issued_at, "confirmed_at": self.confirmed_at,
             "cancelled_by": self.cancelled_by, "cancelled_at": self.cancelled_at,
+            "promoted_at": self.promoted_at,
         });
         if include_csr {
             result["csr_pem"] = json!(self.csr);
@@ -512,8 +561,10 @@ async fn confirm(
         return Err(NO_SESSION);
     }
     if tx.execute(
-        "UPDATE certificate_rotations SET confirmed_at=?1 WHERE id=?2 AND expires>?3",
-        params![utc(), id.to_string(), now()],
+        "UPDATE certificate_rotations SET confirmed_at=?1, confirmed_generation=(
+            SELECT generation FROM device_sessions WHERE device=?4
+         ) WHERE id=?2 AND expires>?3",
+        params![utc(), id.to_string(), now(), peer.device.to_string()],
     )? == 0
     {
         return Err(INACTIVE);

@@ -131,20 +131,21 @@ async def exercise(tmp, binary):
     changed = ec.generate_private_key(ec.SECP256R1())
     request = csr(private, "first")
 
-    async def hello(peer):
+    async def hello(peer, credential_mode=None):
         await peer.send(json.dumps({"v": 1, "type": "hello", "id": str(uuid.uuid4()),
             "body": {"device_id": device, "serial": "G1-ENROLL", "model": "ognivo-puls-g1",
                      "boot_id": str(uuid.uuid4()), "fw_version": "0.1.13", "hw_revision": "bench-1",
                      "supported_versions": [1], "ports": ["rs232", "rs485"], "capabilities": [], "config_revision": 0}}))
         welcome = json.loads(await asyncio.wait_for(peer.recv(), 3))
         assert welcome["type"] == "welcome"
-        await heartbeat(peer, welcome["session_id"])
+        await heartbeat(peer, welcome["session_id"], credential_mode)
         return welcome["session_id"]
 
-    async def heartbeat(peer, generation):
+    async def heartbeat(peer, generation, credential_mode=None):
         message_id = str(uuid.uuid4())
+        body = {} if credential_mode is None else {"credential_mode": credential_mode}
         await peer.send(json.dumps({"v": 1, "type": "heartbeat", "id": message_id,
-                                    "session_id": generation, "body": {}}))
+                                    "session_id": generation, "body": body}))
         ack = json.loads(await asyncio.wait_for(peer.recv(), 3))
         assert ack["type"] == "status" and ack["reply_to"] == message_id
 
@@ -282,15 +283,39 @@ async def exercise(tmp, binary):
 
         server.terminate()
         server.wait(timeout=5)
+        # Reopen the published rotation through the schema used before promotion tracking.
+        with sqlite3.connect(tmp / "fleet.db") as db:
+            db.execute("ALTER TABLE certificate_rotations DROP COLUMN promoted_at")
+            db.execute("ALTER TABLE certificate_rotations DROP COLUMN confirmed_generation")
         server, url, wss, renew = await start()
         assert renewal("POST", payload=rotate, tls=client) == (200, new_response)
         async with connect(wss, ssl=next_client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3) as peer:
-            generation = await hello(peer)
+            generation = await hello(peer, "trial")
             status, confirmed = renewal("POST", confirm, tls=next_client)
             assert status == 200 and confirmed["state"] == "confirmed"
             assert renewal("POST", confirm, tls=next_client) == (200, confirmed)
-            assert http("GET", rotation_item)[1]["state"] == "confirmed"
+            await heartbeat(peer, generation, "trial")
+            await heartbeat(peer, generation, "active")
+            pending = http("GET", rotation_item)[1]
+            assert pending["state"] == "confirmed" and pending["promoted_at"] is None
             assert http("DELETE", rotation_item)[0] == 409
+
+        server.terminate()
+        server.wait(timeout=5)
+        server, url, wss, renew = await start()
+        assert renewal("POST", confirm, tls=next_client) == (200, confirmed)
+        async with connect(wss, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3) as peer:
+            await hello(peer, "active")
+            assert http("GET", rotation_item)[1]["promoted_at"] is None
+
+        async with connect(wss, ssl=next_client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3) as peer:
+            generation = await hello(peer)
+            assert http("GET", rotation_item)[1]["promoted_at"] is None
+            await heartbeat(peer, generation, "active")
+            promoted = http("GET", rotation_item)[1]["promoted_at"]
+            assert promoted is not None
+            await heartbeat(peer, generation, "active")
+            assert http("GET", rotation_item)[1]["promoted_at"] == promoted
             subprocess.run([sys.executable, tool, registry, device, "revoke", "--certificate", certfile],
                            check=True, stdout=subprocess.DEVNULL)
             server.send_signal(signal.SIGHUP)
@@ -312,6 +337,7 @@ async def exercise(tmp, binary):
         server.wait(timeout=5)
         server, url, wss, renew = await start()
         assert renewal("POST", confirm, tls=next_client) == (200, confirmed)
+        assert http("GET", rotation_item)[1]["promoted_at"] == promoted
         server.terminate()
         server.wait(timeout=5)
         settings["enrollment_enabled"] = False

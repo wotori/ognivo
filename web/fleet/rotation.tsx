@@ -6,7 +6,7 @@ const states: Record<Rotation["state"], string> = {
   awaiting_csr: "Ожидает CSR от шлюза",
   awaiting_certificate: "Ожидает подписанный сертификат",
   ready: "Ожидает подтверждения шлюза",
-  confirmed: "Ротация подтверждена",
+  confirmed: "Проба сертификата подтверждена",
   cancelled: "Ротация отменена",
   expired: "Срок ротации истёк",
 };
@@ -106,7 +106,8 @@ export function RotationPanel({ id, api, onExpired, online }: {
       <button type="submit" disabled={busy || !online}>Начать ротацию</button>
     </form>}
     {rotations?.map((rotation, index) => <details className="rotation-record" key={rotation.rotation_id} open={index === 0 || active(rotation)}>
-      <summary>{states[rotation.state]} · {time(rotation.created_at)}</summary>
+      <summary>{rotation.state === "confirmed" && rotation.promoted_at
+        ? "Ротация завершена" : states[rotation.state]} · {time(rotation.created_at)}</summary>
       <dl className="facts">
         <dt>Заявка</dt><dd>{rotation.rotation_id}</dd>
         <dt>Действует до</dt><dd>{time(rotation.expires_at)}</dd>
@@ -118,16 +119,19 @@ export function RotationPanel({ id, api, onExpired, online }: {
         {rotation.issued_at && <>
           <dt>Сертификат опубликован</dt><dd>{time(rotation.issued_at)} · {rotation.issued_by}</dd>
         </>}
-        {rotation.confirmed_at && <><dt>Подтверждено шлюзом</dt><dd>{time(rotation.confirmed_at)}</dd></>}
+        {rotation.confirmed_at && <><dt>Пробный сеанс подтверждён</dt><dd>{time(rotation.confirmed_at)}</dd></>}
+        {rotation.promoted_at && <><dt>Новый сертификат принят как основной</dt><dd>{time(rotation.promoted_at)}</dd></>}
         {rotation.cancelled_at && <>
           <dt>Ротация отменена</dt><dd>{time(rotation.cancelled_at)} · {rotation.cancelled_by}</dd>
         </>}
       </dl>
       {rotation.state === "ready" && <p role="status">
-        Шлюз должен подключиться с новым сертификатом и подтвердить смену. Сохраните допуск обоих отпечатков до подтверждения.
+        Шлюз проверяет подключение с новым сертификатом. Сохраните допуск обоих отпечатков до подтверждения основной пары.
       </p>}
       {rotation.state === "confirmed" && <p role="status">
-        Шлюз подтвердил новый сертификат. Допуск прежнего отпечатка можно снять в реестре relay.
+        {rotation.promoted_at
+          ? "Шлюз подключился с новой основной парой. Допуск прежнего отпечатка можно снять в реестре relay."
+          : "Пробный сеанс подтверждён. Сохраните допуск обоих отпечатков, пока шлюз не подключится с новой основной парой."}
       </p>}
       {rotation.state === "cancelled" && rotation.candidate_certificate_sha256 && <p>
         Если новый отпечаток уже добавлен в реестр relay, снимите его допуск.

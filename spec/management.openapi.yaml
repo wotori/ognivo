@@ -1147,6 +1147,10 @@ components:
         issued_by: { type: [string, 'null'] }
         issued_at: { type: [string, 'null'], format: date-time }
         confirmed_at: { type: [string, 'null'], format: date-time }
+        promoted_at:
+          type: [string, 'null']
+          format: date-time
+          description: Первый принятый heartbeat штатной WSS-сессии с новым сертификатом после сохранения основной пары.
         cancelled_by: { type: [string, 'null'] }
         cancelled_at: { type: [string, 'null'], format: date-time }
         csr_pem: { type: [string, 'null'] }

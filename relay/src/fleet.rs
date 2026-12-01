@@ -180,6 +180,7 @@ pub struct Fleet {
     validation: Validation,
     devices: HashMap<Uuid, (String, String)>,
     enrollment: Option<enrollment::Enrollment>,
+    rotation_enabled: bool,
 }
 type Shared = Arc<Fleet>;
 
@@ -289,8 +290,22 @@ impl Fleet {
         Ok(())
     }
 
-    pub(crate) fn touch(&self, id: Uuid, generation: Uuid) -> Result<(), Error> {
-        ownership::touch(&self.db.lock().unwrap(), id, generation)
+    pub(crate) fn touch(
+        &self,
+        id: Uuid,
+        generation: Uuid,
+        active_credential: bool,
+    ) -> Result<(), Error> {
+        let mut db = self.db.lock().unwrap();
+        if !active_credential || !self.rotation_enabled {
+            return ownership::touch(&db, id, generation);
+        }
+        let (org, _) = self.devices.get(&id).ok_or("unknown fleet device")?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ownership::touch(&tx, id, generation)?;
+        rotation::record_promotion(&tx, id, org, generation)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn owns(&self, id: Uuid, generation: Uuid) -> rusqlite::Result<bool> {
@@ -1245,8 +1260,9 @@ pub async fn start(
     if opts.enrollment_enabled {
         enrollment::init(&db)?;
     }
-    if opts.certificate_renew_listen.is_some() {
-        rotation::init(&db)?;
+    let rotation_enabled = opts.certificate_renew_listen.is_some();
+    if rotation_enabled {
+        rotation::init(&mut db)?;
     }
     let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for (column, alter) in [
@@ -1337,6 +1353,7 @@ pub async fn start(
                 verifier: tls.verifier,
             },
         ),
+        rotation_enabled,
         db: Mutex::new(db),
         node,
         meteor_lines,

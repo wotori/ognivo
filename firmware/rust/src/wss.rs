@@ -7,7 +7,11 @@ use core::{
     sync::atomic::{AtomicU8, Ordering},
 };
 use gateway_core::config::{endpoint, Relay};
-use gateway_protocol::wss::{self, report::Heartbeat, Frame, Welcome, MAX_MESSAGE_BYTES};
+use gateway_protocol::wss::{
+    self,
+    report::{CredentialMode, Heartbeat},
+    Frame, Welcome, MAX_MESSAGE_BYTES,
+};
 
 use crate::{
     channels::Channels, commands, identity, ota, reports::DeviceSnapshot, rotation, serial_io,
@@ -208,6 +212,11 @@ impl ActiveSession<'_> {
             status: Some(DeviceSnapshot::read().status()),
             config: commands::config_report(),
             firmware_job: ota::report(),
+            credential_mode: Some(if self.trial.is_some() {
+                CredentialMode::Trial
+            } else {
+                CredentialMode::Active
+            }),
         };
         if !self.transport.send(wss::encode(
             "heartbeat",

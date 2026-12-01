@@ -205,6 +205,7 @@ def main():
                     "created_at": now.isoformat(), "created_by": "rotation-operator",
                     "previous_certificate_sha256": "12" * 32, "candidate_certificate_sha256": None,
                     "issued_at": None, "issued_by": None, "confirmed_at": None,
+                    "promoted_at": None,
                     "cancelled_at": None, "cancelled_by": None,
                 }
                 rotations.insert(0, rotation)
@@ -427,7 +428,11 @@ def main():
             assert rotation_panel.get_by_text("rotation-issuer", exact=False).is_visible()
             assert rotation_panel.get_by_text("Допуск прежнего отпечатка можно снять", exact=False).count() == 0
             active_rotation.update(state="confirmed", confirmed_at=datetime.now(timezone.utc).isoformat())
-            rotation_panel.get_by_text("Ротация подтверждена", exact=False).wait_for()
+            rotation_panel.get_by_text("Проба сертификата подтверждена", exact=False).wait_for()
+            rotation_panel.get_by_text("Пробный сеанс подтверждён. Сохраните допуск", exact=False).wait_for()
+            assert rotation_panel.get_by_text("Допуск прежнего отпечатка можно снять", exact=False).count() == 0
+            active_rotation["promoted_at"] = datetime.now(timezone.utc).isoformat()
+            rotation_panel.get_by_text("Ротация завершена", exact=False).wait_for()
             rotation_panel.get_by_text("Допуск прежнего отпечатка можно снять", exact=False).wait_for()
             assert rotation_panel.get_by_role("button", name="Отменить ротацию").count() == 0
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

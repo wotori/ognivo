@@ -370,6 +370,15 @@ pub struct Heartbeat<Config> {
     pub config: Option<ConfigReport<Config>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firmware_job: Option<JobReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_mode: Option<CredentialMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialMode {
+    Active,
+    Trial,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
