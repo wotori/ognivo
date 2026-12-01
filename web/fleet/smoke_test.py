@@ -7,7 +7,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from playwright.sync_api import sync_playwright
 
@@ -17,7 +17,10 @@ ID = "12345678-0000-4000-8000-000000000001"
 SECOND_ID = "12345678-0000-4000-8000-000000000002"
 OLD_ID = "12345678-0000-4000-8000-000000000003"
 CAMPAIGN_JOB = "12345678-0000-4000-8000-000000000004"
-SCOPES = ["gateway.read", "gateway.configure", "gateway.update", "gateway.diagnose"]
+SCOPES = ["gateway.read", "gateway.configure", "gateway.update", "gateway.diagnose", "gateway.enroll"]
+CLAIM_TOKEN = "dUXn_lK-H69X6d8_QflFos5I3hNAN-Qi7dpzA8yVrJ0"
+CSR = "-----BEGIN CERTIFICATE REQUEST-----\nZml4dHVyZQ==\n-----END CERTIFICATE REQUEST-----\n"
+CERTIFICATE = "-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n"
 PORT = {"state": "idle", "rx_bytes": 8, "tx_bytes": 9, "timeouts": 0}
 CONFIG = {
     "schema_version": 1,
@@ -51,6 +54,7 @@ def main():
     jobs = []
     writes = []
     campaign = {}
+    enrollments = []
 
     def status(device_id=ID):
         return {
@@ -141,6 +145,40 @@ def main():
         path = path.removeprefix(f"devices/{ID}")
         if path == "":
             reply(status())
+        elif path == "/enrollments":
+            assert "gateway.enroll" in state["scopes"]
+            if request.method == "GET":
+                reply({"items": enrollments})
+            else:
+                assert request.method == "POST"
+                assert not any(item["state"] in {"unclaimed", "pending"} for item in enrollments)
+                expiry = request.post_data_json["expires_at"]
+                now = datetime.now(timezone.utc)
+                assert 0 < (datetime.fromisoformat(expiry) - now).total_seconds() <= 1800
+                claim = {"enrollment_id": str(uuid4()), "state": "unclaimed", "expires_at": expiry,
+                         "created_at": now.isoformat(), "created_by": "tech", "issued_at": None,
+                         "revoked_at": None, "issued_by": None, "revoked_by": None}
+                enrollments.insert(0, claim)
+                reply({"enrollment_id": claim["enrollment_id"], "claim_token": CLAIM_TOKEN, "expires_at": expiry}, 201)
+        elif path.startswith("/enrollments/"):
+            assert "gateway.enroll" in state["scopes"]
+            claim_id = path.split("/")[2]
+            claim = next(item for item in enrollments if item["enrollment_id"] == claim_id)
+            if request.method == "GET":
+                assert claim["state"] == "pending"
+                reply({**claim, "csr_pem": CSR})
+            elif request.method == "DELETE":
+                claim.update(state="revoked", revoked_at=datetime.now(timezone.utc).isoformat(), revoked_by="tech")
+                reply(code=204)
+            else:
+                assert request.method == "PUT" and path.endswith("/certificate")
+                assert claim["state"] == "pending"
+                assert request.post_data_json == {"client_certificate_pem": CERTIFICATE, "issuer_chain_pem": ""}
+                if not state.get("pinned"):
+                    reply({"code": "enrollment_certificate_not_pinned"}, 409)
+                    return
+                claim.update(state="issued", issued_at=datetime.now(timezone.utc).isoformat(), issued_by="tech")
+                reply({**claim, "csr_pem": CSR})
         elif path == "/config" and request.method == "GET":
             trial = state["trial"]
             reply({
@@ -236,6 +274,42 @@ def main():
             assert page.get_by_text("G1-PLANT").count() == 0
             page.get_by_label("Найти среди загруженных").fill("")
             page.get_by_role("link", name="G1-PLANT", exact=False).click()
+            state["online"] = False
+            page.get_by_role("button", name="Регистрация", exact=True).click()
+            page.get_by_role("button", name="Выдать код регистрации").click()
+            secret = page.get_by_label("Код для шлюза")
+            secret.wait_for()
+            assert secret.input_value() == CLAIM_TOKEN
+            page.get_by_role("button", name="Отозвать код").click()
+            page.get_by_text("Код отозван.", exact=False).first.wait_for()
+            assert not secret.count()
+            page.get_by_role("button", name="Выдать код регистрации").click()
+            secret.wait_for()
+            claim = enrollments[0]
+            claim["state"] = "pending"
+            page.get_by_role("button", name="Обновить заявки").click()
+            with page.expect_download() as csr_download:
+                page.get_by_role("button", name="Скачать CSR").click()
+            assert csr_download.value.suggested_filename == f"ognivo-{claim['enrollment_id']}.csr.pem"
+            assert csr_download.value.path().read_text() == CSR
+            certificate_input = page.get_by_label("Сертификат шлюза (PEM)")
+            certificate_input.set_input_files({"name": "mistake.pem", "mimeType": "application/x-pem-file",
+                                               "buffer": b"-----BEGIN PRIVATE KEY-----\nZml4dHVyZQ==\n-----END PRIVATE KEY-----"})
+            publish = page.get_by_role("button", name="Опубликовать сертификат")
+            publish.click()
+            page.get_by_text("Выберите один сертификат шлюза", exact=False).wait_for()
+            certificate_input.set_input_files({"name": "gateway.pem", "mimeType": "application/x-pem-file",
+                                               "buffer": CERTIFICATE.encode()})
+            publish.click()
+            page.get_by_role("alert").filter(has_text="Добавьте отпечаток выданного сертификата").wait_for()
+            state["pinned"] = True
+            publish.click()
+            page.get_by_text("Сертификат опубликован. Отправьте", exact=False).wait_for()
+            assert secret.input_value() == CLAIM_TOKEN
+            page.get_by_role("button", name="Скрыть код").click()
+            assert not secret.count()
+            assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
+            state["online"] = True
             page.get_by_role("button", name="Настройки", exact=True).click()
             page.locator('[name="rs232.baud_rate"]').fill("19200")
             apply = page.get_by_role("button", name="Применить на 90 секунд")
@@ -305,6 +379,7 @@ def main():
             page.get_by_role("button", name="Настройки", exact=True).click()
             assert apply.count() == 0
             assert page.get_by_role("link", name="Кампании OTA").count() == 0
+            assert page.get_by_role("button", name="Регистрация", exact=True).count() == 0
             page.get_by_role("button", name="Прошивка", exact=True).click()
             assert page.get_by_role("form", name="Обновление устройства").count() == 0
             assert not errors, errors
@@ -313,7 +388,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Chromium: Fleet session, pagination, role controls, revisioned retry, trial gating, OTA outcome and rollout approval passed")
+    print("Chromium: Fleet session, role controls, enrollment, revisioned retry, trial gating, OTA and rollout approval passed")
 
 
 if __name__ == "__main__":

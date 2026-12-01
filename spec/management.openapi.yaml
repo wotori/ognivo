@@ -906,6 +906,7 @@ components:
         csr_pem: { type: [string, 'null'] }
     EnrollmentCertificate:
       type: object
+      description: Сертификат и цепочка после нормализации PEM занимают вместе не более 6142 байт.
       additionalProperties: false
       required: [client_certificate_pem, issuer_chain_pem]
       properties:

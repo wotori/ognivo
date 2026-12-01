@@ -123,11 +123,11 @@ class Provider(BaseHTTPRequestHandler):
         })
 
 
-def access_token(provider, at):
+def access_token(provider, at, scopes="gateway.read gateway.diagnose gateway.enroll"):
     return signed(provider.key, {
         "iss": provider.issuer, "sub": "operator", "aud": "fleet",
         "iat": at, "exp": at + 300, "organization": "bench",
-        "scope": "gateway.read gateway.diagnose",
+        "scope": scopes,
     })
 
 
@@ -171,12 +171,13 @@ def run(relay):
             "issuer": provider.issuer,
             "audience": "fleet",
             "issuer_public_pem": str(public_key),
+            "enrollment_enabled": True,
             "console": {
                 "origin": origin,
                 "client_id": "ognivo-console",
                 "client_secret_file": str(client_secret),
                 "issuer_ca_file": str(issuer_files / "ca.pem"),
-                "scopes": ["gateway.read", "gateway.diagnose"],
+                "scopes": ["gateway.read", "gateway.diagnose", "gateway.enroll"],
                 "assets": str(ROOT / "web" / "dist-fleet"),
             },
         }))
@@ -241,7 +242,7 @@ def run(relay):
             session = json.loads(payload)
             assert status == 200 and headers["Cache-Control"] == "private, no-store"
             assert session["organization"] == "bench" and set(session["scopes"]) == {
-                "gateway.read", "gateway.diagnose",
+                "gateway.read", "gateway.diagnose", "gateway.enroll",
             }
             assert set(session) == {"display_name", "organization", "scopes", "csrf_token"}
             assert request("/api/v1/devices")[0] == 200
@@ -254,6 +255,22 @@ def run(relay):
             assert request(endpoint, "POST", job, idempotency)[0] == 403
             assert request(endpoint, "POST", job, idempotency | csrf | {"Origin": provider.issuer})[0] == 403
             assert request(endpoint, "POST", job, idempotency | csrf)[0] == 202
+            enrollment = f"/api/v1/devices/{device_id}/enrollments"
+            assert request(enrollment, "POST", {"expires_at": job["expires_at"]})[0] == 403
+            assert request(enrollment, "POST", {"expires_at": job["expires_at"]},
+                           csrf | {"Origin": provider.issuer})[0] == 403
+            status, headers, payload = request(enrollment, "POST", {"expires_at": job["expires_at"]}, csrf)
+            assert status == 201 and headers["Cache-Control"] == "private, no-store"
+            issued = json.loads(payload)
+            assert len(issued["claim_token"]) == 43
+            _, _, payload = request(enrollment)
+            assert issued["claim_token"].encode() not in payload
+            assert json.loads(payload)["items"][0]["state"] == "unclaimed"
+            limited = access_token(provider, int(time.time()), scopes="gateway.read")
+            assert request(enrollment, headers={"Authorization": f"Bearer {limited}"})[0] == 403
+            claim = f"{enrollment}/{issued['enrollment_id']}"
+            assert request(claim, "DELETE", headers=csrf)[0] == 204
+            assert json.loads(request(claim)[2])["state"] == "revoked"
             assert request(f"/api/v1/devices/{device_id}/releases")[0] == 403
             assert request("/api/v1/rollouts")[0] == 403
             assert request("/api/v1/rollouts", "POST", {"release_id": "unknown", "waves": [],
@@ -271,7 +288,7 @@ def run(relay):
                 provider.shutdown()
                 provider_thread.join(timeout=5)
             provider.server_close()
-    print("Fleet console OIDC HTTPS, PKCE, callback replay, CSRF, scopes and logout passed")
+    print("Fleet console OIDC HTTPS, PKCE, callback replay, CSRF, scoped enrollment and logout passed")
 
 
 if __name__ == "__main__":

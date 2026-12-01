@@ -1,12 +1,16 @@
 import type {
   ConfigTrial, ConsoleSession, DeviceStatus, FirmwareManifest, FirmwareRollout, FleetConfigSnapshot, GatewayConfig, Job,
 } from "../shared/management";
+import type { components, operations } from "../shared/api.generated";
 
 export type Session = ConsoleSession;
 export type FleetDevice = DeviceStatus;
 export type FleetConfig = FleetConfigSnapshot & { etag: string | null };
 export type FleetJob = Job;
 export type Release = FirmwareManifest;
+export type Enrollment = components["schemas"]["EnrollmentStatus"];
+export type EnrollmentCertificate = components["schemas"]["EnrollmentCertificate"];
+export type EnrollmentCode = operations["createDeviceEnrollment"]["responses"][201]["content"]["application/json"];
 
 type Page<T> = { items: T[]; next_cursor: string | null };
 type Retry = { signature: string; key: string; body: string };
@@ -32,6 +36,17 @@ const errorMessages: Record<string, string> = {
   incompatible_rollout_device: "Для одного из шлюзов отсутствует отчёт о совместимой аппаратной ревизии.",
   unverified_release: "Для кампании требуется проверенный подписанный релиз.",
   invalid_rollout_waves: "Добавьте от двух до восьми непустых волн и до 64 разных шлюзов.",
+  enrollment_disabled: "На этом сервере регистрация шлюзов отключена.",
+  enrollment_in_progress: "У шлюза уже есть незавершённая заявка. Обновите список.",
+  enrollment_inactive: "Действие кода истекло или он отозван.",
+  invalid_enrollment_expiry: "Сервер отклонил срок действия кода. Проверьте часы компьютера.",
+  enrollment_csr_required: "Шлюз ещё не передал CSR. Дождитесь заявки.",
+  invalid_enrollment_certificate: "Проверьте срок, UUID, назначение сертификата и цепочку УЦ.",
+  enrollment_certificate_key_mismatch: "Сертификат выпущен для другого ключа. Используйте CSR этой заявки.",
+  enrollment_certificate_not_pinned: "Добавьте отпечаток выданного сертификата в реестр relay и обновите его.",
+  enrollment_bundle_too_large: "Сертификат и цепочка превышают предел прошивки.",
+  enrollment_already_issued: "Для заявки уже опубликован сертификат.",
+  unknown_enrollment: "Заявка больше недоступна. Обновите список.",
   busy: "Устройство уже выполняет работу. Повторите позже.",
 };
 
@@ -47,6 +62,8 @@ export function deviceId(value: string) {
 
 const devicePath = (id: string) => `/api/v1/devices/${encodeURIComponent(id)}`;
 const rolloutPath = (id: string) => `/api/v1/rollouts/${encodeURIComponent(id)}`;
+const enrollmentPath = (id: string) => `${devicePath(id)}/enrollments`;
+const claimPath = (id: string, claim: string) => `${enrollmentPath(id)}/${encodeURIComponent(claim)}`;
 
 function pagePath(path: string, cursor?: string) {
   const parameters = new URLSearchParams({ limit: "25" });
@@ -93,6 +110,34 @@ export class FleetApi {
 
   device(id: string, signal?: AbortSignal) {
     return this.read<FleetDevice>(devicePath(id), signal);
+  }
+
+  async enrollments(id: string, signal?: AbortSignal) {
+    return (await this.read<{ items: Enrollment[] }>(enrollmentPath(id), signal)).items;
+  }
+
+  enrollment(id: string, claim: string, signal?: AbortSignal) {
+    return this.read<Enrollment>(claimPath(id, claim), signal);
+  }
+
+  async createEnrollment(id: string, minutes: number): Promise<EnrollmentCode> {
+    const expiresAt = new Date(Date.now() + minutes * 60_000).toISOString();
+    const response = await this.request(enrollmentPath(id), {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expires_at: expiresAt }),
+    });
+    return response.json();
+  }
+
+  async revokeEnrollment(id: string, claim: string) {
+    await this.request(claimPath(id, claim), { method: "DELETE" });
+  }
+
+  async publishEnrollment(id: string, claim: string, certificate: EnrollmentCertificate): Promise<Enrollment> {
+    const response = await this.request(`${claimPath(id, claim)}/certificate`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(certificate),
+    });
+    return response.json();
   }
 
   async config(id: string, signal?: AbortSignal): Promise<FleetConfig | null> {

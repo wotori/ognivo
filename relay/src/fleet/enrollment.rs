@@ -30,6 +30,9 @@ use x509_parser::{
     prelude::{FromDer, GeneralName, X509Certificate, X509Version},
 };
 
+// The device stores both PEMs in a 6144-byte buffer with a separator and NUL.
+const MAX_BUNDLE_PEM_BYTES: usize = 6142;
+
 pub(super) struct Enrollment {
     pub registry: Registry,
     pub verifier: ClientTrust,
@@ -289,13 +292,17 @@ fn check_bundle(
         .verifier
         .verify_client_cert(&leaf, &chain, UnixTime::now())
         .map_err(|_| invalid())?;
-    let issuer_chain_pem = chain
+    let client_certificate_pem = pem_block("CERTIFICATE", leaf.as_ref());
+    let issuer_chain_pem: String = chain
         .iter()
         .map(|cert| pem_block("CERTIFICATE", cert.as_ref()))
         .collect();
+    if client_certificate_pem.len() + issuer_chain_pem.len() > MAX_BUNDLE_PEM_BYTES {
+        return Err(Denied(422, "enrollment_bundle_too_large"));
+    }
     Ok((
         Issued {
-            client_certificate_pem: pem_block("CERTIFICATE", leaf.as_ref()),
+            client_certificate_pem,
             issuer_chain_pem,
         },
         digest(leaf.as_ref()),

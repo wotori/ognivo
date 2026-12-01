@@ -23,7 +23,7 @@ from bench_identity import PEM, issue, key_bytes
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID, ObjectIdentifier
 from websockets.asyncio.client import connect
 
 
@@ -36,14 +36,16 @@ def csr(private_key, common):
             .sign(private_key, hashes.SHA256()).public_bytes(PEM).decode())
 
 
-def client_certificate(ca, private_key, device_id):
+def client_certificate(ca, private_key, device_id, padding=0):
     time = datetime.now(timezone.utc)
-    return (x509.CertificateBuilder().subject_name(name("G1-ENROLL")).issuer_name(ca[1].subject)
+    builder = (x509.CertificateBuilder().subject_name(name("G1-ENROLL")).issuer_name(ca[1].subject)
             .public_key(private_key.public_key()).serial_number(x509.random_serial_number())
             .not_valid_before(time - timedelta(minutes=1)).not_valid_after(time + timedelta(days=1))
             .add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier(f"urn:uuid:{device_id}")]), False)
-            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), False)
-            .sign(ca[0], hashes.SHA256()).public_bytes(PEM).decode())
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), False))
+    if padding:
+        builder = builder.add_extension(x509.UnrecognizedExtension(ObjectIdentifier("1.2.3.4"), b"x" * padding), False)
+    return builder.sign(ca[0], hashes.SHA256()).public_bytes(PEM).decode()
 
 
 def intermediate_ca(root):
@@ -163,6 +165,8 @@ async def exercise(tmp, binary):
         assert http("PUT", issue_path, bad_identity)[0] == 422
         bad_issuer = bundle | {"client_certificate_pem": client_certificate(issue("Untrusted test CA"), private, device)}
         assert http("PUT", issue_path, bad_issuer)[0] == 422
+        oversized = bundle | {"client_certificate_pem": client_certificate(issuing_ca, private, device, padding=4900)}
+        assert http("PUT", issue_path, oversized)[1]["code"] == "enrollment_bundle_too_large"
         assert http("PUT", issue_path, bundle | {"issuer_chain_pem": key_bytes(private).decode()})[0] == 422
         assert http("PUT", issue_path, bundle | {"issuer_chain_pem": certificate})[0] == 422
         assert http("PUT", issue_path, bundle)[1]["code"] == "enrollment_certificate_not_pinned"

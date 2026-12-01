@@ -710,6 +710,7 @@ export interface components {
             revoked_by: string | null;
             csr_pem?: string | null;
         };
+        /** @description Сертификат и цепочка после нормализации PEM занимают вместе не более 6142 байт. */
         EnrollmentCertificate: {
             /** @description Один открытый сертификат шлюза. */
             client_certificate_pem: string;
