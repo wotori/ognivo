@@ -180,7 +180,6 @@ pub struct Fleet {
     validation: Validation,
     devices: HashMap<Uuid, (String, String)>,
     enrollment: Option<enrollment::Enrollment>,
-    rotation_enabled: bool,
 }
 type Shared = Arc<Fleet>;
 
@@ -276,17 +275,25 @@ impl Fleet {
         id: Uuid,
         generation: Uuid,
         fingerprint: &crate::registry::Fingerprint,
-    ) -> Result<(), Error> {
-        if !self.devices.contains_key(&id) {
-            return Err("unknown fleet device".into());
-        }
-        ownership::claim(
-            &mut self.db.lock().unwrap(),
-            id,
-            generation,
-            &self.node,
-            fingerprint,
+    ) -> Result<bool, Error> {
+        let (org, _) = self.devices.get(&id).ok_or("unknown fleet device")?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let trial = rotation::unconfirmed_candidate(&tx, id, org, fingerprint)?;
+        ownership::claim(&tx, id, generation, &self.node, fingerprint)?;
+        tx.commit()?;
+        Ok(trial)
+    }
+
+    pub(crate) fn touch_rotation_trial(&self, id: Uuid, generation: Uuid) -> Result<(), Error> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ownership::touch(&tx, id, generation)?;
+        tx.execute(
+            "UPDATE devices SET status=json_set(status,'$.link','maintenance') WHERE id=?",
+            [id.to_string()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -297,7 +304,7 @@ impl Fleet {
         active_credential: bool,
     ) -> Result<(), Error> {
         let mut db = self.db.lock().unwrap();
-        if !active_credential || !self.rotation_enabled {
+        if !active_credential {
             return ownership::touch(&db, id, generation);
         }
         let (org, _) = self.devices.get(&id).ok_or("unknown fleet device")?;
@@ -1266,10 +1273,9 @@ pub async fn start(
     if opts.enrollment_enabled {
         enrollment::init(&db)?;
     }
-    let rotation_enabled = opts.certificate_renew_listen.is_some();
-    if rotation_enabled {
-        rotation::init(&mut db)?;
-    }
+    // Every relay using the shared database can receive the post-rotation WSS
+    // reconnect, even when only the designated node terminates renewal HTTPS.
+    rotation::init(&mut db)?;
     let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for (column, alter) in [
         (
@@ -1360,7 +1366,6 @@ pub async fn start(
                 verifier: tls.verifier,
             },
         ),
-        rotation_enabled,
         db: Mutex::new(db),
         node,
         meteor_lines,

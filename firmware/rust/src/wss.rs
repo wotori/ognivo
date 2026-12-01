@@ -208,13 +208,14 @@ impl ActiveSession<'_> {
         let id = PacketId::new();
         let sid = Some(self.id.as_str());
         let limit = self.config.max_message_bytes;
+        let trial = self.trial.is_some();
         let status = Heartbeat {
             boot_id: Some(self.boot_id.clone()),
             uptime_ms: Some((time / 1000) as u64),
-            status: Some(DeviceSnapshot::read().status()),
-            config: commands::config_report(),
-            firmware_job: ota::report(),
-            credential_mode: Some(if self.trial.is_some() {
+            status: (!trial).then(|| DeviceSnapshot::read().status()),
+            config: (!trial).then(commands::config_report).flatten(),
+            firmware_job: (!trial).then(ota::report).flatten(),
+            credential_mode: Some(if trial {
                 CredentialMode::Trial
             } else {
                 CredentialMode::Active
@@ -231,7 +232,7 @@ impl ActiveSession<'_> {
             return false;
         }
         self.heartbeats.sent(id, time);
-        if self.config.telemetry {
+        if self.config.telemetry && !trial {
             if let Some(batch) = telemetry::offer() {
                 let id = self.batch_in_flight.get_or_insert_with(PacketId::new);
                 return self.transport.send(wss::encode(
@@ -287,6 +288,9 @@ impl ActiveSession<'_> {
     }
 
     fn handle(&mut self, frame: &Frame<'_>) -> bool {
+        if self.trial.is_some() && frame.kind != "status" {
+            return true;
+        }
         let limit = self.config.max_message_bytes;
         match frame.kind {
             "telemetry.ack" => {

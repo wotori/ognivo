@@ -24,7 +24,7 @@ pub(super) fn setup(db: &mut Connection, node: &str) -> rusqlite::Result<()> {
 fn reconcile_orphans(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "UPDATE devices SET status=json_set(status,'$.link','offline')
-           WHERE json_extract(status,'$.link')='online'
+           WHERE json_extract(status,'$.link') IN ('online','maintenance')
            AND NOT EXISTS (SELECT 1 FROM device_sessions WHERE device=devices.id);
          UPDATE jobs SET state='unknown_outcome' WHERE state='applying'
            AND NOT EXISTS (SELECT 1 FROM device_sessions WHERE device=jobs.device);",
@@ -49,13 +49,12 @@ pub(super) fn reap(db: &mut Connection) -> rusqlite::Result<()> {
 }
 
 pub(super) fn claim(
-    db: &mut Connection,
+    tx: &rusqlite::Transaction<'_>,
     device: Uuid,
     generation: Uuid,
     node: &str,
     fingerprint: &Fingerprint,
 ) -> rusqlite::Result<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO device_sessions(device,generation,node,expires,fingerprint) VALUES (?,?,?,?,?)
          ON CONFLICT(device) DO UPDATE SET generation=excluded.generation,node=excluded.node,
@@ -73,7 +72,7 @@ pub(super) fn claim(
         "UPDATE jobs SET state='unknown_outcome' WHERE device=? AND state='applying'",
         [device.to_string()],
     )?;
-    tx.commit()
+    Ok(())
 }
 
 pub(super) fn touch(db: &Connection, device: Uuid, generation: Uuid) -> Result<(), Error> {
@@ -156,7 +155,9 @@ mod tests {
         setup(&mut db, "standby").unwrap();
         let device = Uuid::from_u128(1);
         let generation = Uuid::new_v4();
-        claim(&mut db, device, generation, "primary", &[1; 32]).unwrap();
+        let tx = db.transaction().unwrap();
+        claim(&tx, device, generation, "primary", &[1; 32]).unwrap();
+        tx.commit().unwrap();
         touch(&db, device, generation).unwrap();
         assert_eq!(
             heartbeat_fingerprint(&db, device).unwrap(),

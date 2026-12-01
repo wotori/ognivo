@@ -371,6 +371,7 @@ async def scenario(root, binary):
                 assert job(primary, wake_id)["state"] == "succeeded"
 
         async with connect_device(primary, modern) as (ws, sid):
+            await heartbeat(ws, sid, initial)
             # Reusing an ID with changed data rolls back all inserts in that batch.
             conflict = [
                 measurement | {"record_id": str(uuid4())},

@@ -174,6 +174,21 @@ pub(super) fn record_promotion(
     Ok(())
 }
 
+pub(super) fn unconfirmed_candidate(
+    db: &Connection,
+    device: Uuid,
+    org: &str,
+    fingerprint: &crate::registry::Fingerprint,
+) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT coalesce((SELECT confirmed_at IS NULL FROM certificate_rotations
+            WHERE device=?1 AND organization=?2 AND next_fingerprint=?3
+            ORDER BY rowid DESC LIMIT 1),0)",
+        params![device.to_string(), org, fingerprint.as_slice()],
+        |row| row.get(0),
+    )
+}
+
 const FIELDS: &str = "id,source_fingerprint,expires,created_by,created_at,new_spki,csr_pem,next_fingerprint,certificate_pem,issuer_chain_pem,issued_by,issued_at,confirmed_at,cancelled_by,cancelled_at,promoted_at";
 
 struct Rotation {

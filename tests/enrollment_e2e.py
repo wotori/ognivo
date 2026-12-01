@@ -75,10 +75,14 @@ async def exercise(tmp, binary):
     issuer = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public = tmp / "operator.pem"
     public.write_bytes(issuer.public_key().public_bytes(PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    image, manifest = tmp / "fixture-app.bin", tmp / "fixture.jws"
+    image.write_bytes(b"stand-in for an OTA image")
+    manifest.write_text("stand-in for a manifest")
     options = tmp / "fleet.json"
     settings = {"database": str(tmp / "fleet.db"), "listen": "127.0.0.1:0", "issuer": "bench", "audience": "fleet",
                 "issuer_public_pem": str(public), "enrollment_enabled": True,
-                "certificate_renew_listen": "127.0.0.1:0"}
+                "certificate_renew_listen": "127.0.0.1:0",
+                "releases": {"fixture": {"image": str(image), "manifest": str(manifest)}}}
     options.write_text(json.dumps(settings))
 
     async def read_log(server):
@@ -90,13 +94,13 @@ async def exercise(tmp, binary):
                 return line.split()
         raise AssertionError(f"missing relay output: {prefix}")
 
-    async def start():
+    async def start(config_file=options, *, has_renewal=True):
         server = subprocess.Popen([binary, "127.0.0.1:0", tmp / "relay.pem", tmp / "relay.key", tmp / "ca.pem", registry],
                                   stderr=subprocess.PIPE, text=True,
-                                  env=os.environ | {"OGNIVO_FLEET_CONFIG": str(options), "OGNIVO_REQUIRE_CERT_PINS": "1"})
+                                  env=os.environ | {"OGNIVO_FLEET_CONFIG": str(config_file), "OGNIVO_REQUIRE_CERT_PINS": "1"})
         try:
             fleet = await expect_log(server, "fleet ")
-            rotation = await expect_log(server, "certificate renewal ") if "certificate_renew_listen" in settings else None
+            rotation = await expect_log(server, "certificate renewal ") if has_renewal else None
             relay = await expect_log(server, "listening ")
             return server, f"https://{fleet[1]}", f"wss://{relay[1]}/device/v1/connect", f"https://{rotation[2]}" if rotation else None
         except BaseException:
@@ -107,10 +111,11 @@ async def exercise(tmp, binary):
     context = ssl.create_default_context(cafile=str(tmp / "ca.pem"))
     operator = jwt(issuer, "bench", "gateway.enroll")
     reader = jwt(issuer, "bench", "gateway.read gateway.configure")
+    work_token = jwt(issuer, "bench", "gateway.diagnose gateway.serial.exchange gateway.update")
     other = jwt(issuer, "other", "gateway.enroll")
 
-    def http(method, path, body=None, token=operator, *, origin=None, tls=None):
-        headers = {"Content-Type": "application/json"}
+    def http(method, path, body=None, token=operator, *, origin=None, tls=None, extra=None):
+        headers = {"Content-Type": "application/json", **(extra or {})}
         if token:
             headers["Authorization"] = "Bearer " + token
         request = urllib.request.Request((origin or url) + path, method=method, headers=headers,
@@ -121,7 +126,9 @@ async def exercise(tmp, binary):
             response = error
         with response:
             raw = response.read()
-            if response.status in (200, 201, 202):
+            if response.status in (200, 201, 202) and any(
+                marker in path for marker in ("/enroll", "/certificate", "/jobs/")
+            ):
                 assert "no-store" in response.headers["Cache-Control"]
             return response.status, json.loads(raw) if raw else None
 
@@ -131,14 +138,15 @@ async def exercise(tmp, binary):
     changed = ec.generate_private_key(ec.SECP256R1())
     request = csr(private, "first")
 
-    async def hello(peer, credential_mode=None):
+    async def hello(peer, credential_mode=None, *, first_heartbeat=True):
         await peer.send(json.dumps({"v": 1, "type": "hello", "id": str(uuid.uuid4()),
             "body": {"device_id": device, "serial": "G1-ENROLL", "model": "ognivo-puls-g1",
                      "boot_id": str(uuid.uuid4()), "fw_version": "0.1.13", "hw_revision": "bench-1",
                      "supported_versions": [1], "ports": ["rs232", "rs485"], "capabilities": [], "config_revision": 0}}))
         welcome = json.loads(await asyncio.wait_for(peer.recv(), 3))
         assert welcome["type"] == "welcome"
-        await heartbeat(peer, welcome["session_id"], credential_mode)
+        if first_heartbeat:
+            await heartbeat(peer, welcome["session_id"], credential_mode)
         return welcome["session_id"]
 
     async def heartbeat(peer, generation, credential_mode=None):
@@ -289,13 +297,36 @@ async def exercise(tmp, binary):
             db.execute("ALTER TABLE certificate_rotations DROP COLUMN confirmed_generation")
         server, url, wss, renew = await start()
         assert renewal("POST", payload=rotate, tls=client) == (200, new_response)
+        device_path = f"/api/v1/devices/{device}"
+        job_id = str(uuid.uuid4())
+        status, job = http("POST", device_path + "/commands", expire | {"kind": "diagnostics.collect"},
+                           work_token, extra={"Idempotency-Key": job_id})
+        assert (status, job["job_id"], job["state"]) == (202, job_id, "queued")
+        ota_id = str(uuid.uuid4())
+        status, job = http("POST", device_path + "/updates", expire | {"release_id": "fixture"},
+                           work_token, extra={"Idempotency-Key": ota_id})
+        assert (status, job["job_id"], job["state"]) == (202, ota_id, "queued")
+
+        def assert_no_operations():
+            status, problem = http("POST", device_path + "/ports/rs232/exchange",
+                                   {"data_b64": "AA=="}, work_token)
+            assert (status, problem["code"]) == (503, "offline")
+            for pending_id in (job_id, ota_id):
+                assert http("GET", f"{device_path}/jobs/{pending_id}", token=reader)[1]["state"] == "queued"
+
         async with connect(wss, ssl=next_client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3) as peer:
-            generation = await hello(peer, "trial")
+            generation = await hello(peer, first_heartbeat=False)
+            assert_no_operations()
+            # A pre-promotion fingerprint is restricted even without a mode field.
+            await heartbeat(peer, generation)
+            assert_no_operations()
+            assert http("GET", device_path, token=reader)[1]["link"] == "maintenance"
             status, confirmed = renewal("POST", confirm, tls=next_client)
             assert status == 200 and confirmed["state"] == "confirmed"
             assert renewal("POST", confirm, tls=next_client) == (200, confirmed)
             await heartbeat(peer, generation, "trial")
             await heartbeat(peer, generation, "active")
+            assert_no_operations()
             pending = http("GET", rotation_item)[1]
             assert pending["state"] == "confirmed" and pending["promoted_at"] is None
             assert http("DELETE", rotation_item)[0] == 409
@@ -304,16 +335,38 @@ async def exercise(tmp, binary):
         server.wait(timeout=5)
         server, url, wss, renew = await start()
         assert renewal("POST", confirm, tls=next_client) == (200, confirmed)
+        async with connect(wss, ssl=next_client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3) as peer:
+            await hello(peer, "trial")
+            assert_no_operations()
         async with connect(wss, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3) as peer:
             await hello(peer, "active")
             assert http("GET", rotation_item)[1]["promoted_at"] is None
+            command = json.loads(await asyncio.wait_for(peer.recv(), 3))
+            assert (command["type"], command["id"]) == ("diagnostics.collect", job_id)
+            await heartbeat(peer, command["session_id"], "active")
+            update = json.loads(await asyncio.wait_for(peer.recv(), 3))
+            assert (update["type"], update["id"]) == ("ota.start", ota_id)
+            assert uuid.UUID(update["body"]["download_token"])
+
+        standby_options = tmp / "standby.json"
+        standby_config = settings | {"relay_node": "standby", "enrollment_enabled": False}
+        standby_config.pop("certificate_renew_listen")
+        standby_options.write_text(json.dumps(standby_config))
+        standby, _, standby_wss, _ = await start(standby_options, has_renewal=False)
+        try:
+            async with connect(standby_wss, ssl=next_client, subprotocols=["meteor.gateway.v1"],
+                               proxy=None, open_timeout=3) as peer:
+                generation = await hello(peer)
+                assert http("GET", rotation_item)[1]["promoted_at"] is None
+                await heartbeat(peer, generation, "active")
+                promoted = http("GET", rotation_item)[1]["promoted_at"]
+                assert promoted is not None
+        finally:
+            standby.terminate()
+            standby.wait(timeout=5)
 
         async with connect(wss, ssl=next_client, subprotocols=["meteor.gateway.v1"], proxy=None, open_timeout=3) as peer:
-            generation = await hello(peer)
-            assert http("GET", rotation_item)[1]["promoted_at"] is None
-            await heartbeat(peer, generation, "active")
-            promoted = http("GET", rotation_item)[1]["promoted_at"]
-            assert promoted is not None
+            generation = await hello(peer, "active")
             await heartbeat(peer, generation, "active")
             assert http("GET", rotation_item)[1]["promoted_at"] == promoted
             subprocess.run([sys.executable, tool, registry, device, "revoke", "--certificate", certfile],
@@ -343,7 +396,7 @@ async def exercise(tmp, binary):
         settings["enrollment_enabled"] = False
         settings.pop("certificate_renew_listen")
         options.write_text(json.dumps(settings))
-        server, url, _, _ = await start()
+        server, url, _, _ = await start(has_renewal=False)
         assert http("POST", "/device/v1/enroll", post, None)[0] == 404
         assert http("GET", path)[0] == 404
     finally:

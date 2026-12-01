@@ -46,6 +46,35 @@ struct Session {
     work: tokio::sync::mpsc::Sender<meter::Operation>,
     samples: tokio::sync::broadcast::Sender<meter::StreamEvent>,
     download: Option<fleet::DownloadGrant>,
+    access: SessionAccess,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionAccess {
+    AwaitingHeartbeat,
+    RotationTrial,
+    Operational,
+}
+
+impl Session {
+    fn allows_operations(&self) -> bool {
+        self.access == SessionAccess::Operational
+    }
+
+    fn observe_heartbeat(&mut self, mode: Option<CredentialMode>) -> Result<(), &'static str> {
+        let trial = mode == Some(CredentialMode::Trial);
+        if self.allows_operations() && trial {
+            return Err("operational WSS session declared a credential trial");
+        }
+        if self.access == SessionAccess::AwaitingHeartbeat {
+            self.access = if trial {
+                SessionAccess::RotationTrial
+            } else {
+                SessionAccess::Operational
+            };
+        }
+        Ok(())
+    }
 }
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
 type Registry = Arc<Mutex<registry::Registry>>;
@@ -226,9 +255,15 @@ async fn serve(
         let registry = registry.lock().unwrap();
         registry.authorize_ingress(id, &fingerprint, ingress, peer)?;
         let mut sessions = sessions.lock().unwrap();
-        if let Some(fleet) = &fleet {
-            fleet.claim(id, generation, &fingerprint)?;
-        }
+        let access = if let Some(fleet) = &fleet {
+            if fleet.claim(id, generation, &fingerprint)? {
+                SessionAccess::RotationTrial
+            } else {
+                SessionAccess::AwaitingHeartbeat
+            }
+        } else {
+            SessionAccess::Operational
+        };
         if let Some(old) = sessions.insert(
             id,
             Session {
@@ -241,6 +276,7 @@ async fn serve(
                 work,
                 samples: samples.clone(),
                 download: None,
+                access,
             },
         ) {
             let _ = old.stop.send(true);
@@ -261,6 +297,8 @@ async fn serve(
             Some(op)=requests.recv()=>{
                 waiting.retain(|_,tx|!tx.is_closed());
                 if op.response.is_closed()||waiting.len()>=8{continue;}
+                if !sessions.lock().unwrap().get(&id)
+                    .is_some_and(|s|s.generation==generation&&s.allows_operations()){continue;}
                 if let Some(fleet)=&fleet{fleet.require_owner(id,generation)?;}
                 let m=json!({"v":1,"type":op.kind,"id":op.id,"session_id":generation,"body":op.body});
                 send_until_stopped(&mut ws, &mut stopped, m.to_string(), 3).await?;
@@ -279,28 +317,36 @@ async fn serve(
                         match frame.kind {
                             "heartbeat"|"status"=>{
                                 let heartbeat=frame.heartbeat::<Value>().map_err(|_|"invalid heartbeat")?;
+                                owner.observe_heartbeat(heartbeat.credential_mode)?;
                                 last=Instant::now();
                                 let ack=json!({"v":1,"type":"status","id":Uuid::new_v4(),"session_id":generation,"reply_to":frame.id,"body":{"online":true}});
                                 let mut messages=vec![ack];
-                                if let Some(f)=&fleet{
-                                    if let Some(update)=heartbeat.firmware_job{f.reconcile_ota(id,generation,update,ota_applied_sha256)?;}
-                                    if let Some(status)=heartbeat.status{
-                                        if status.device_id!=id.to_string() || status.serial!=serial {return Err("status identity mismatch".into());}
-                                        f.observe(id,generation,status,heartbeat.config)?;
+                                match (&fleet, owner.access) {
+                                    (Some(f), SessionAccess::RotationTrial) => {
+                                        f.touch_rotation_trial(id,generation)?;
                                     }
-                                    if resume_jobs {
-                                        f.resume_unanswered(id,generation,ota_rebind)?;
-                                        resume_jobs = false;
+                                    (Some(f), SessionAccess::Operational) => {
+                                        if let Some(update)=heartbeat.firmware_job{f.reconcile_ota(id,generation,update,ota_applied_sha256)?;}
+                                        if let Some(status)=heartbeat.status{
+                                            if status.device_id!=id.to_string() || status.serial!=serial {return Err("status identity mismatch".into());}
+                                            f.observe(id,generation,status,heartbeat.config)?;
+                                        }
+                                        if resume_jobs {
+                                            f.resume_unanswered(id,generation,ota_rebind)?;
+                                            resume_jobs = false;
+                                        }
+                                        if let Some(mut delivery)=f.next(id,generation,durable_jobs,ota_rebind,connection_wake)?{
+                                            if delivery.message["type"]=="ota.start"{owner.download=delivery.download;}
+                                            delivery.message["session_id"]=json!(generation);
+                                            messages.push(delivery.message);
+                                        }
+                                        f.touch(id,generation, heartbeat.credential_mode == Some(CredentialMode::Active))?;
                                     }
-                                    if let Some(mut delivery)=f.next(id,generation,durable_jobs,ota_rebind,connection_wake)?{
-                                        if delivery.message["type"]=="ota.start"{owner.download=delivery.download;}
-                                        delivery.message["session_id"]=json!(generation);
-                                        messages.push(delivery.message);
-                                    }
-                                    f.touch(id,generation, heartbeat.credential_mode == Some(CredentialMode::Active))?;
+                                    _ => {}
                                 }
                                 messages
                             }
+                            _ if !owner.allows_operations()=>vec![],
                             "serial.data"=>{
                                 frame.validate_relay_input(serial_chunk_bytes).map_err(|_|"invalid serial data")?;
                                 let _=samples.send(meter::StreamEvent::Data(serde_json::from_str(frame.body.get())?));

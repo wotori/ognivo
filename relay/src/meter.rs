@@ -132,7 +132,10 @@ pub(crate) async fn wire_exchange(
     };
     let tx = {
         let sessions = f.sessions.lock().unwrap();
-        let session = sessions.get(&id).ok_or(Denied(503, "offline"))?;
+        let session = sessions
+            .get(&id)
+            .filter(|session| session.allows_operations())
+            .ok_or(Denied(503, "offline"))?;
         if !f.owns(id, session.generation)? {
             return Err(Denied(503, "offline"));
         }
@@ -187,7 +190,10 @@ pub async fn stream(
     }
     let (tx, mut samples, chunk_bytes) = {
         let sessions = f.sessions.lock().unwrap();
-        let s = sessions.get(&id).ok_or(Denied(503, "offline"))?;
+        let s = sessions
+            .get(&id)
+            .filter(|session| session.allows_operations())
+            .ok_or(Denied(503, "offline"))?;
         if !f.owns(id, s.generation)? {
             return Err(Denied(503, "offline"));
         }
