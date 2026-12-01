@@ -57,10 +57,28 @@ class HttpStatus(ValueError):
         self.status = status
 
 
+class PinnedHttpsConnection(HTTPSConnection):
+    def __init__(self, host, address, context, timeout):
+        super().__init__(host, context=context, timeout=timeout)
+        self.address = address
+        self.context = context
+
+    def connect(self):
+        connection = socket.create_connection((self.address, self.port), self.timeout)
+        try:
+            self.sock = self.context.wrap_socket(connection, server_hostname=self.host)
+        except (OSError, ValueError):
+            connection.close()
+            raise
+
+
 class Gateway:
-    def __init__(self, host, ca):
-        context = ssl.create_default_context(cafile=str(ca))
-        self.connection = HTTPSConnection(host, timeout=8, context=context)
+    def __init__(self, host, ca, *, address=None, timeout=8):
+        context = ssl.create_default_context(cafile=str(ca) if ca is not None else None)
+        self.connection = (
+            HTTPSConnection(host, timeout=timeout, context=context)
+            if address is None else PinnedHttpsConnection(host, address, context, timeout)
+        )
         self.origin = "https://" + host
         self.cookie = ""
         self.csrf = ""
@@ -80,10 +98,10 @@ class Gateway:
             payload = json.dumps(payload).encode()
         self.connection.request(method, path, body=payload, headers=request_headers)
         response = self.connection.getresponse()
-        value = response.read(16385)
+        value = response.read(32769)
         if response.status != status:
             raise HttpStatus(method, path, response.status)
-        if len(value) > 16384:
+        if len(value) > 32768:
             raise ValueError(f"{path} returned an oversized response")
         return (json.loads(value) if value else None), response.headers
 

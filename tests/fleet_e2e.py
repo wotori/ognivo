@@ -22,7 +22,9 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
+from bench_fleet_config import Fleet, https_host
 from bench_identity import build
+from bench_probe import Gateway
 from meteor_exchange import crc16,exchange_rtu
 from sign_release import sign
 
@@ -436,6 +438,7 @@ async def exercise(tmp):
 
         async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
             sid = await ready(ws, True, trial_report=True)
+            fleet_host = https_host(url.removesuffix("/api/v1/devices"))
 
             async def observe(revision=0, active_config=None, **metadata):
                 config_report = {"active_revision": revision, "active_config": active_config or config, **metadata}
@@ -444,17 +447,17 @@ async def exercise(tmp):
                 assert json.loads(await ws.recv())["type"] == "status"
 
             def job(id):
-                status, result = http("GET", f"/{device}/jobs/{id}")
-                assert status == 200
-                return result
+                with Gateway(fleet_host, d/"ca.pem") as gateway:
+                    return Fleet(gateway, uuid.UUID(device), user).job(id)
 
             async def start_config(revision, active_config, candidate):
                 trial = str(uuid.uuid4())
-                status, fleet_config = http("GET", path)
-                assert status == 200
-                headers = {"If-Match": f'"{fleet_config["desired_revision"]}"', "Idempotency-Key": trial}
-                assert http("PUT", path, body | {"base_revision": revision, "config": candidate},
-                            extra=headers)[0] == 202
+                with Gateway(fleet_host, d/"ca.pem") as gateway, tempfile.TemporaryFile(mode="w+") as evidence:
+                    fleet = Fleet(gateway, uuid.UUID(device), user)
+                    fleet_config, headers = fleet.config()
+                    assert headers["ETag"] == f'"{fleet_config["desired_revision"]}"'
+                    fleet.submit("PUT", "/config", trial, body | {"base_revision": revision, "config": candidate},
+                                 evidence, **{"If-Match": headers["ETag"]})
                 await observe(revision, active_config)
                 command = json.loads(await ws.recv())
                 assert command["type"] == "config.apply" and command["id"] == trial
@@ -487,8 +490,8 @@ async def exercise(tmp):
             confirm = str(uuid.uuid4())
             confirmation = {"kind": "config.confirm", "target_job_id": trial,
                             "config_revision": 1, "expires_at": body["expires_at"]}
-            assert http("POST", f"/{device}/commands", confirmation,
-                        extra={"Idempotency-Key": confirm})[0] == 202
+            with Gateway(fleet_host, d/"ca.pem") as gateway, tempfile.TemporaryFile(mode="w+") as evidence:
+                Fleet(gateway, uuid.UUID(device), user).submit("POST", "/commands", confirm, confirmation, evidence)
             await observe(trial_job_id=trial, trial=applied)
             assert json.loads(await ws.recv())["id"] == confirm
             await reply(confirm, "succeeded", 1)
@@ -515,7 +518,7 @@ async def exercise(tmp):
                 await observe(3, another, last_trial=result | {"config_revision": 4})
                 await observe(2, another, last_trial=result | {"job_id": durable_job})
                 assert job(reverted)["state"] == "applying"
-                assert job(durable_job)["state"] == "unknown_outcome"
+                assert http("GET", f"/{device}/jobs/{durable_job}")[1]["state"] == "unknown_outcome"
                 await observe(2, another, last_trial=result)
                 await reply(reverted, "failed", 3)
                 await observe(2, another, last_trial=result)
