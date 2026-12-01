@@ -254,6 +254,28 @@ def main():
             page.locator('[name="tcp7.identity"]').select_option("hex")
             page.locator('[name="tcp7.identification_hex"]').fill("01a2")
             assert page.locator('[name="tcp7.max_bytes"]').is_hidden()
+            with page.expect_download() as download:
+                page.get_by_role("button", name="Скачать активные настройки").click()
+            assert download.value.suggested_filename == "ognivo-config-r0.json"
+            assert json.loads(download.value.path().read_text()) == CONFIG
+            page.get_by_role("button", name="Править JSON").click()
+            draft = page.get_by_label("Полная конфигурация").input_value()
+            config_file = page.get_by_label("Импорт настроек из JSON")
+            for data, error in (
+                (b"{", "Проверьте синтаксис JSON-файла."),
+                (b'{"schema_version": 2}', "Нужна полная конфигурация Ognivo с версией схемы 1."),
+                (b" " * (64 * 1024 + 1), "JSON-файл должен занимать до 64 КиБ."),
+                (json.dumps(CONFIG | {"connections": ["x" * 8192]}).encode(),
+                 "Конфигурация превышает 8 КиБ в компактном JSON."),
+            ):
+                config_file.set_input_files({"name": "invalid.json", "mimeType": "application/json", "buffer": data})
+                page.get_by_text(error, exact=True).wait_for()
+                assert page.get_by_label("Полная конфигурация").input_value() == draft
+            config_file.set_input_files({"name": "other-gateway.json", "mimeType": "application/json",
+                                         "buffer": draft.encode()})
+            page.get_by_text("Файл «other-gateway.json» открыт как черновик.", exact=False).wait_for()
+            assert state["trial"] is None
+            assert page.get_by_label("Полная конфигурация").input_value() == draft
             page.get_by_role("button", name="Применить на 90 секунд").click()
             page.get_by_text("IPv4 кандидата 192.0.2.20.", exact=False).wait_for()
             state["offline"] = False
@@ -298,6 +320,7 @@ def main():
             page.get_by_role("button", name="Выйти").click()
             login("viewer")
             page.get_by_role("button", name="Настройки", exact=True).click()
+            assert page.get_by_label("Импорт настроек из JSON").count() == 0
             assert page.get_by_role("button", name="Применить на 90 секунд").count() == 0
             page.get_by_role("button", name="Прошивка", exact=True).click()
             assert page.locator('input[type="file"]').count() == 0
@@ -307,7 +330,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Chromium: device CSP, mobile layout, login, configuration trial, OTA recovery and viewer role passed")
+    print("Chromium: device CSP, configuration backup and import, trials, OTA recovery and viewer role passed")
 
 
 if __name__ == "__main__":

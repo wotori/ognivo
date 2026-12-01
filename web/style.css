@@ -2,3 +2,4 @@
 label{grid-template-columns:minmax(0,1fr)}input,textarea,select{min-width:0;width:100%}select{font:inherit;padding:9px;border:1px solid #90998e;background:white;border-radius:4px}fieldset{margin:14px 0;border:1px solid #d3d9d2}details{margin:12px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}
 
 #connectionForms fieldset{min-width:0}.check{display:flex;align-items:center;gap:.5rem}.check input{width:auto;margin:0}
+#settingsFields{border:0;padding:0;margin:0;min-width:0}

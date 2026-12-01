@@ -14,7 +14,13 @@
 <p id="enrollmentState" role="status"></p><form id="enrollmentForm"><label>Код регистрации<input name="claim_token" type="password" autocomplete="off" minlength="43" maxlength="43" required></label>
 <button id="enrollmentSubmit">Зарегистрировать</button></form><button id="enrollmentRestart" hidden>Перезапустить шлюз</button></section>
 <section><h2>Последовательные порты</h2><div class="scroll"><table><thead><tr><th>Порт</th><th>Состояние</th><th>Приём, байт</th><th>Передача, байт</th><th>Тайм-ауты</th></tr></thead><tbody id="ports"></tbody></table></div></section>
-<section><h2>Конфигурация</h2><form id="configure">
+<section><h2>Конфигурация</h2>
+<div id="configFiles" hidden><button type="button" id="downloadConfig">Скачать активные настройки</button>
+<label>Импорт настроек из JSON<input type="file" id="importConfig" accept=".json,application/json"></label>
+<p id="importStatus" role="status" hidden>Файл открыт как черновик. Проверьте Ethernet и адреса relay перед пробным применением.</p>
+<button type="button" id="discardConfigImport" hidden>Отменить импорт</button></div>
+<form id="configure">
+<fieldset id="settingsFields" aria-label="Параметры шлюза">
 <label>Адрес Ethernet<select id="netmode"><option value="dhcp">Автоматически (DHCP)</option><option value="static">Статический адрес</option></select></label>
 <div id="staticip" hidden><label>IPv4<input id="ip" placeholder="192.168.1.20"></label><label>Длина префикса<input id="prefix" type="number" min="1" max="32"></label><label>Шлюз<input id="gw" placeholder="192.168.1.1"></label><label>DNS через запятую<input id="dns"></label></div>
 <p id="vpnPolicy" hidden>Управление через WireGuard маршрутизатора и mTLS. Разрешены только заводские IPv4-адреса relay.</p>
@@ -80,6 +86,7 @@
 <p data-modbus hidden>RS-485 · до 256 байт RTU и 260 байт TCP</p>
 </div>
 </fieldset></template>
+</fieldset>
 <details id="advanced"><summary>Расширенная конфигурация JSON</summary><label>Полная конфигурация<textarea id="conf" required spellcheck="false" rows="15"></textarea></label></details><button type="submit">Применить на 90 секунд</button></form>
 <div id="trial" hidden><p id="trialState"></p><button id="confirm">Подтвердить настройки</button> <button id="cancel">Вернуть прежние</button></div></section>
 <section><h2>Диагностика</h2><button id="events">Показать журнал</button> <button id="supportReport">Скачать отчёт</button><pre id="eventlog"></pre></section>

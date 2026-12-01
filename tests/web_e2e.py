@@ -169,17 +169,36 @@ def main():
             reserve.locator('[name=identityMode]').select_option("hex")
             reserve.locator('[name=identification]').fill("01a2")
             assert reserve.locator('[name=maxBytes]').is_hidden()
+            with page.expect_download() as download:
+                page.get_by_role("button", name="Скачать активные настройки").click()
+            assert download.value.suggested_filename == "ognivo-config-r0.json"
+            backup = download.value.path()
+            assert json.loads(backup.read_text()) == CFG
+            draft = page.locator("#conf").input_value()
+            page.get_by_label("Импорт настроек из JSON").set_input_files(backup)
+            page.locator("#importStatus").wait_for()
+            assert page.locator("#settingsFields").is_hidden()
+            assert json.loads(page.locator("#conf").input_value()) == CFG
+            assert state["candidate"] is None
+            page.get_by_role("button", name="Отменить импорт").click()
+            assert page.locator("#settingsFields").is_visible()
+            assert page.locator("#conf").input_value() == draft
+            page.get_by_label("Импорт настроек из JSON").set_input_files({
+                "name": "gateway-draft.json", "mimeType": "application/json", "buffer": draft.encode(),
+            })
+            page.locator("#importStatus").wait_for()
+            assert state["candidate"] is None
             submit=page.get_by_role("button",name="Применить на 90 секунд")
             status_reads=state["status_reads"]
             submit.click()
             confirm=page.locator("#confirm")
             page.get_by_text("Устройство применяет пробные настройки.",exact=False).wait_for()
             assert confirm.is_disabled()
-            page.locator("#secondary").fill("wss://draft.test/device/v1/connect")
+            page.locator("#conf").fill(draft.replace("wss://backup.test/", "wss://draft.test/"))
             state.update(trial_state="awaiting_confirmation",remaining=42)
             page.get_by_text("Осталось 42 с.",exact=False).wait_for()
             assert confirm.is_enabled()
-            assert page.locator("#secondary").input_value()=="wss://draft.test/device/v1/connect"
+            assert "wss://draft.test/device/v1/connect" in page.locator("#conf").input_value()
             state["offline"]=True
             page.get_by_text("Связь со шлюзом потеряна.",exact=False).wait_for()
             assert confirm.is_disabled() and state["status_reads"]==status_reads
@@ -239,6 +258,7 @@ def main():
             page.get_by_role("button",name="Войти").click()
             page.get_by_text("staged",exact=True).wait_for()
             page.get_by_text("Осталось 39 с.",exact=False).wait_for()
+            assert page.get_by_label("Импорт настроек из JSON").is_hidden()
             assert activate.is_hidden() and confirm.is_hidden() and page.locator("#cancel").is_hidden() and not errors,errors
             page.get_by_role("button",name="Выйти").click()
             page.locator("#login").wait_for()
@@ -252,5 +272,5 @@ def main():
             page.get_by_role("button",name="Выйти").click()
             page.locator("#login").wait_for();browser.close()
     finally:server.shutdown();server.server_close()
-    print("Chromium: configuration trials, connectivity loss, legacy fallback, OTA recovery and viewer permissions passed")
+    print("Chromium: configuration backup and draft, trials, connectivity loss, OTA recovery and viewer permissions passed")
 if __name__=="__main__":main()

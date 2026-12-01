@@ -3,6 +3,7 @@ const el = id => document.getElementById(id);
 let session, revision, reportedRevision, release;
 let trial, lastTrial, trialTimer, configRead, activeEthernet;
 let trialBusy = false, trialOffline = false;
+let confirmedConfig = null, previousDraft = null, configFileRead = 0;
 function notice(text) { el("notice").textContent = text; }
 async function api(path, method="GET", body, extra={}, signal) {
   const requestSession=session;
@@ -30,6 +31,8 @@ function screen(next) {
     configRead?.controller.abort();
     configRead=null;
     el("conf").value="";trial=null;lastTrial=null;reportedRevision=null;activeEthernet=null;trialBusy=false;trialOffline=false;
+    confirmedConfig=null;
+    clearConfigImport();
     showOta(null);
     showEnrollment(null);
     el("enrollmentForm").reset();
@@ -181,21 +184,83 @@ function updateJson() {
   el("conf").value=JSON.stringify(c,null,2);
 }
 el("configure").addEventListener("input",event=>{
-  if(event.target===el("conf")) {try{drawSettings(JSON.parse(el("conf").value));}catch{}return;}
+  configFileRead++;
+  if(event.target===el("conf")) {
+    if(previousDraft===null) {try{drawSettings(JSON.parse(el("conf").value));}catch{}}
+    return;
+  }
   el("staticip").hidden=el("netmode").value!=="static";
   try{updateJson();}catch(e){notice(e.message);}
 });
 handler(el("events"),"click",async()=>{const events=await api("diagnostics");el("eventlog").textContent=events.map(e=>(e.previous_boot?"Прошлая загрузка · ":"")+Math.floor(e.monotonic_ms/1000)+" с · "+e.level+" · "+e.code).join("\n")||"Журнал пуст";});
-handler(el("supportReport"), "click", async () => {
-  const report = await api("diagnostics/report");
-  const blob = new Blob([JSON.stringify(report, null, 2)], {type: "application/json"});
+function downloadJson(data, filename) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], {type: "application/json"});
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = "ognivo-diagnostics.json";
+  link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+handler(el("supportReport"), "click", async () => {
+  downloadJson(await api("diagnostics/report"), "ognivo-diagnostics.json");
 });
+const isObject = value => value && typeof value==="object" && !Array.isArray(value);
+function parseConfig(text) {
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch {
+    throw new Error("Проверьте синтаксис JSON-файла.");
+  }
+  if(config?.schema_version!==1 || !isObject(config.network?.ethernet) || !isObject(config.relay)
+    || !isObject(config.ports?.rs232) || !isObject(config.ports?.rs485)) {
+    throw new Error("Нужна полная конфигурация Ognivo с версией схемы 1.");
+  }
+  if(new TextEncoder().encode(JSON.stringify(config)).length>8*1024) {
+    throw new Error("Конфигурация превышает 8 КиБ в компактном JSON.");
+  }
+  return config;
+}
+function clearConfigImport(restore=false) {
+  configFileRead++;
+  if(restore && previousDraft!==null) el("conf").value=previousDraft;
+  previousDraft=null;
+  el("settingsFields").hidden=false;
+  el("settingsFields").disabled=false;
+  el("importStatus").hidden=true;
+  el("discardConfigImport").hidden=true;
+}
+
+handler(el("downloadConfig"), "click", async () => {
+  if(session?.role==="admin" && confirmedConfig) {
+    downloadJson(confirmedConfig, `ognivo-config-r${reportedRevision}.json`);
+  }
+});
+handler(el("importConfig"), "change", async event => {
+  const input=event.target;
+  const file=input.files[0];
+  input.value="";
+  if(input.disabled || !file) return;
+  const read=++configFileRead;
+  try {
+    if(file.size>64*1024) throw new Error("JSON-файл должен занимать до 64 КиБ.");
+    const config=parseConfig(await file.text());
+    if(read!==configFileRead || input.disabled) return;
+    previousDraft??=el("conf").value;
+    el("conf").value=JSON.stringify(config,null,2);
+    el("settingsFields").hidden=true;
+    el("settingsFields").disabled=true;
+    el("advanced").open=true;
+    el("importStatus").hidden=false;
+    el("discardConfigImport").hidden=false;
+    el("conf").focus();
+  } catch (error) {
+    if(read===configFileRead && !input.disabled) throw error;
+  }
+});
+handler(el("discardConfigImport"), "click", async () => clearConfigImport(true));
+
 const configSubmit=el("configure").querySelector('button[type="submit"]');
 const trialMessages={
   applying:"Устройство применяет пробные настройки.",
@@ -224,6 +289,9 @@ function showTrial(){
   configSubmit.hidden=!admin;
   configSubmit.disabled=trialBusy||!!trial||stale;
   el("addConnection").disabled=!admin||configSubmit.disabled;
+  el("configFiles").hidden=!admin||!confirmedConfig;
+  el("importConfig").disabled=!admin||!confirmedConfig||configSubmit.disabled;
+  el("discardConfigImport").disabled=configSubmit.disabled;
   el("trial").hidden=!trial&&!lastTrial;
   el("confirm").hidden=!admin||!trial;
   el("confirm").disabled=!canChange||!ready;
@@ -267,6 +335,7 @@ function queueTrialPoll(delay=1500){
 }
 function reportTrial(cfg){
   reportedRevision=cfg.active_revision;
+  confirmedConfig=cfg.active_config;
   const previous=trial;
   trial=cfg.trial??(cfg.trial_job_id?{
     job_id:cfg.trial_job_id,state:"awaiting_confirmation",legacy:true,
@@ -351,6 +420,7 @@ async function refresh(){
   });
   el("ports").replaceChildren();
   for(const [port,v] of Object.entries(status.ports)){const row=document.createElement("tr");entries(row,"td",[port,v.state,v.rx_bytes,v.tx_bytes,v.timeouts]);el("ports").append(row);}
+  clearConfigImport();
   revision=cfg.active_revision;activeEthernet=cfg.active_config.network.ethernet;el("conf").value=JSON.stringify(cfg.active_config,null,2);drawSettings(cfg.active_config);
   reportTrial(cfg);
   await otaStatus().catch(err=>{if(session) notice(err.message);});
@@ -405,7 +475,8 @@ handler(el("enrollmentRestart"),"click",async()=>{
 });
 handler(el("configure"),"submit",async()=>{
   if(configSubmit.disabled) return;
-  const config=JSON.parse(el("conf").value);
+  configFileRead++;
+  const config=parseConfig(el("conf").value);
   const ethernet_reconnect=reconnectHint(config.network.ethernet,activeEthernet);
   const headers={...key(),"If-Match":'"'+revision+'"'};
   await changeTrial(async currentSession=>{

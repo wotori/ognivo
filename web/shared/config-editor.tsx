@@ -1,11 +1,13 @@
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { ConfigSnapshot, Ethernet, GatewayConfig, PortName, SerialPort, TcpConnection } from "./management";
+import { useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { downloadJson, type ConfigSnapshot, type Ethernet, type GatewayConfig, type PortName, type SerialPort, type TcpConnection } from "./management";
 
 type SerialFormat = NonNullable<TcpConnection["serial"]>["rx"];
 const defaultLine: SerialFormat = { baud_rate: 9600, data_bits: 8, parity: "none", stop_bits: 1 };
 const ports = ["rs232", "rs485"] as const;
 const maxProfiles = 8;
 const profileIndexes = Array.from({ length: maxProfiles }, (_, index) => index);
+const maxConfigFileBytes = 64 * 1024;
+const maxConfigBytes = 8 * 1024;
 const words = (value: string) => value.split(/[,\n]+/).map((word) => word.trim()).filter(Boolean);
 
 class FieldError extends Error {
@@ -312,6 +314,31 @@ function ConnectionProfiles({ initial }: { initial: TcpConnection[] }) {
   );
 }
 
+function object(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+}
+
+function parseConfig(text: string): GatewayConfig {
+  let config: Record<string, unknown> | undefined;
+  try {
+    config = object(JSON.parse(text));
+  } catch {
+    throw new Error("Проверьте синтаксис JSON-файла.");
+  }
+  const ethernet = object(object(config?.network)?.ethernet);
+  const ports = object(config?.ports);
+  if (config?.schema_version !== 1 || !ethernet || !object(config?.relay)
+      || !object(ports?.rs232) || !object(ports?.rs485)) {
+    throw new Error("Нужна полная конфигурация Ognivo с версией схемы 1.");
+  }
+  if (new TextEncoder().encode(JSON.stringify(config)).length > maxConfigBytes) {
+    throw new Error("Конфигурация превышает 8 КиБ в компактном JSON.");
+  }
+  return config as unknown as GatewayConfig;
+}
+
 type EditorProps = {
   snapshot: ConfigSnapshot;
   disabled: boolean;
@@ -323,12 +350,16 @@ export function ConfigEditor({ snapshot, disabled, onApply }: EditorProps) {
   const [generation, setGeneration] = useState(0);
   const [json, setJson] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [importedFile, setImportedFile] = useState("");
   const fields = useRef<HTMLFormElement>(null);
+  const fileRead = useRef(0);
   const stale = snapshot.active_revision !== base.active_revision;
 
   function reset() {
     setBase(snapshot);
     setGeneration((previous) => previous + 1);
+    fileRead.current++;
+    setImportedFile("");
     setJson(null);
     setError("");
   }
@@ -352,23 +383,42 @@ export function ConfigEditor({ snapshot, disabled, onApply }: EditorProps) {
     }
   }
 
+  async function importConfig(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (disabled || stale || !file) return;
+
+    const read = ++fileRead.current;
+    setError("");
+    try {
+      if (file.size > maxConfigFileBytes) throw new Error("JSON-файл должен занимать до 64 КиБ.");
+      const config = parseConfig(await file.text());
+      if (read !== fileRead.current) return;
+      setJson(JSON.stringify(config, null, 2));
+      setImportedFile(file.name);
+    } catch (error) {
+      if (read === fileRead.current) setError((error as Error).message);
+    }
+  }
+
   function applyFields(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (disabled || stale) return;
+    fileRead.current++;
     const config = readFields();
     if (config) onApply(config, base.active_revision);
   }
 
   function applyJson(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (disabled || stale) return;
+    fileRead.current++;
     let config: GatewayConfig;
     try {
-      const parsed: unknown = JSON.parse(json ?? "");
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error();
-      }
-      config = parsed as GatewayConfig;
-    } catch {
-      setError("Введите объект конфигурации в формате JSON.");
+      config = parseConfig(json ?? "");
+    } catch (error) {
+      setError((error as Error).message);
       return;
     }
     setError("");
@@ -387,7 +437,9 @@ export function ConfigEditor({ snapshot, disabled, onApply }: EditorProps) {
         <span className="text-muted">Ревизия редактора {base.active_revision}</span>
         <button type="button" className="secondary" aria-pressed={json !== null} disabled={disabled}
           onClick={() => {
+            fileRead.current++;
             if (json !== null) {
+              setImportedFile("");
               setJson(null);
               setError("");
               return;
@@ -395,7 +447,15 @@ export function ConfigEditor({ snapshot, disabled, onApply }: EditorProps) {
             const config = readFields();
             if (config) setJson(JSON.stringify(config, null, 2));
           }}>{json === null ? "Править JSON" : "Вернуться к форме"}</button>
+        <button type="button" className="secondary"
+          onClick={() => downloadJson(snapshot.active_config, `ognivo-config-r${snapshot.active_revision}.json`)}>Скачать активные настройки</button>
       </div>
+      <label>Импорт настроек из JSON
+        <input type="file" accept=".json,application/json" onChange={importConfig} disabled={disabled || stale} />
+      </label>
+      {importedFile && <p role="status">
+        Файл «{importedFile}» открыт как черновик. Проверьте Ethernet и адреса relay перед пробным применением.
+      </p>}
       {stale && <p className="warning" role="status">Устройство сообщает ревизию {snapshot.active_revision}. Загрузите эти настройки перед изменением.</p>}
       {error && <p className="warning" role="alert">{error}</p>}
       <form key={generation} ref={fields} onSubmit={applyFields} hidden={json !== null} aria-label="Настройки шлюза">
@@ -435,7 +495,10 @@ export function ConfigEditor({ snapshot, disabled, onApply }: EditorProps) {
       </form>
       {json !== null && <form onSubmit={applyJson} aria-label="JSON конфигурации">
         <label>Полная конфигурация
-          <textarea rows={18} value={json} onChange={(event) => setJson(event.target.value)} disabled={disabled} spellCheck={false} required />
+          <textarea rows={18} value={json} onChange={(event) => {
+            fileRead.current++;
+            setJson(event.target.value);
+          }} disabled={disabled} spellCheck={false} required />
         </label>
         <div className="toolbar toolbar-start">{buttons}</div>
       </form>}

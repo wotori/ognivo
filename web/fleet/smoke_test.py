@@ -432,6 +432,17 @@ def main():
             page.locator('[name="tcp1.identification_hex"]').fill("01a2")
             assert page.locator('[name="tcp1.max_bytes"]').is_hidden()
             assert page.locator('[name="tcp1.delimiter_hex"]').count() == 0
+            with page.expect_download() as download:
+                page.get_by_role("button", name="Скачать активные настройки").click()
+            assert download.value.suggested_filename == "ognivo-config-r2.json"
+            assert json.loads(download.value.path().read_text()) == state["config"]
+            page.get_by_role("button", name="Править JSON").click()
+            draft = page.get_by_label("Полная конфигурация").input_value()
+            page.get_by_label("Импорт настроек из JSON").set_input_files({
+                "name": "fleet-draft.json", "mimeType": "application/json", "buffer": draft.encode(),
+            })
+            page.get_by_text("Файл «fleet-draft.json» открыт как черновик.", exact=False).wait_for()
+            assert not writes
             apply = page.get_by_role("button", name="Применить на 90 секунд")
             apply.click()
             page.get_by_text("Устройство уже выполняет работу. Повторите позже.").wait_for()
