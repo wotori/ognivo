@@ -12,7 +12,10 @@ CFG={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy"
      "ports":{p:{"mode":mode,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p, mode in [("rs232","raw"),("rs485","modbus_gateway")]}}
 port={"state":"idle","rx_bytes":8,"tx_bytes":9,"timeouts":0}
 OTA_JOB="f0c91f0f-2bd0-4df7-9699-b2c89e8aac15"
-state={"valid":False,"role":"admin","job":None,"confirmed":False,"config":CFG,"ota":None}
+ROLLBACK_JOB="8dae5494-4500-49fe-83a0-8c336b6c7a6a"
+LEGACY_JOB="725a61db-988d-4c76-b51d-a8362a032f3f"
+state={"valid":False,"role":"admin","job":None,"revision":0,"config":CFG,"candidate":None,"ota":None,
+       "trial_state":"applying","remaining":51,"last_trial":None,"offline":False,"legacy":False,"status_reads":0}
 class Quiet(SimpleHTTPRequestHandler):
     def log_message(self,*args):pass
 def mocked(route):
@@ -23,9 +26,16 @@ def mocked(route):
         if req.method=="DELETE":state["valid"]=False;route.fulfill(status=204);return
         reply({"role":state["role"],"csrf_token":"token","password_change_required":False} if state["valid"] else {"code":"login_required"},200 if state["valid"] else 401)
     elif path=="status":
+        state["status_reads"]+=1
         reply({"serial":"G1-TEST","fw_version":"0.1.0","active_slot":"ota_0","link":"online","time_quality":"trusted","ports":{"rs232":port,"rs485":port}})
     elif path=="config":
-        reply({"active_revision":int(state["confirmed"]),"active_config":state["config"],"trial_job_id":state["job"]})
+        if state["offline"]:route.abort();return
+        snapshot={"active_revision":state["revision"],"active_config":state["config"],"trial_job_id":state["job"]}
+        if state["job"] and not state["legacy"]:
+            snapshot["trial"]={"job_id":state["job"],"config_revision":state["revision"]+1,
+                               "state":state["trial_state"],"remaining_seconds":state["remaining"]}
+        if state["last_trial"] and not state["legacy"]:snapshot["last_trial"]=state["last_trial"]
+        reply(snapshot)
     elif path=="config/trials":
         assert req.headers["x-csrf-token"]=="token" and req.headers["if-match"]=='"0"'
         assert req.post_data_json["config"] == {
@@ -44,10 +54,15 @@ def mocked(route):
                  "transport": {"mode": "server", "tcp_port": 4502, "allowed_sources": ["192.0.2.9"]}}
             ],
         }
-        state["config"]=req.post_data_json["config"]
+        state["candidate"]=req.post_data_json["config"]
         state["job"]=req.headers["idempotency-key"];reply({"job_id":state["job"],"state":"awaiting_confirmation"},202)
     elif path.endswith("/confirm"):
-        assert state["job"] in path;state.update(job=None,confirmed=True);reply({"state":"succeeded"},202)
+        assert path==f"config/trials/{state['job']}/confirm" and state["role"]=="admin"
+        assert req.headers["x-csrf-token"]=="token" and req.headers["idempotency-key"]
+        assert state["legacy"] or state["trial_state"]=="awaiting_confirmation"
+        result={"job_id":state["job"],"state":"succeeded","config_revision":state["revision"]+1}
+        state.update(job=None,config=state["candidate"],revision=result["config_revision"],last_trial=result)
+        reply(result,202)
     elif path=="firmware/jobs/current":
         assert state["valid"] and req.method=="GET"
         if state["ota"] is None:route.fulfill(status=204)
@@ -93,14 +108,39 @@ def main():
             second.locator('[name=protocol]').select_option("modbus_tcp")
             second.locator('[name=tcpPort]').fill("4502")
             second.locator('[name=sources]').fill("192.0.2.9")
-            page.get_by_role("button",name="Применить на 90 секунд").click()
-            page.get_by_role("button",name="Подтвердить настройки").click()
-            page.wait_for_function("document.getElementById('trial').hidden")
-            assert state["confirmed"] and not errors,errors
+            submit=page.get_by_role("button",name="Применить на 90 секунд")
+            status_reads=state["status_reads"]
+            submit.click()
+            confirm=page.locator("#confirm")
+            page.get_by_text("Устройство применяет пробные настройки.",exact=False).wait_for()
+            assert confirm.is_disabled()
+            page.locator("#secondary").fill("wss://draft.test/device/v1/connect")
+            state.update(trial_state="awaiting_confirmation",remaining=42)
+            page.get_by_text("Осталось 42 с.",exact=False).wait_for()
+            assert confirm.is_enabled()
+            assert page.locator("#secondary").input_value()=="wss://draft.test/device/v1/connect"
+            state["offline"]=True
+            page.get_by_text("Связь со шлюзом потеряна.",exact=False).wait_for()
+            assert confirm.is_disabled() and state["status_reads"]==status_reads
+            state["offline"]=False
+            page.reload()
+            page.get_by_text("Осталось 42 с.",exact=False).wait_for()
+            confirm.click()
+            page.get_by_text("Настройки подтверждены. Активная ревизия 1.").wait_for()
+            assert state["revision"]==1 and confirm.is_hidden() and submit.is_disabled() and not errors,errors
+            page.get_by_role("button",name="Обновить",exact=True).click()
+            page.wait_for_function("document.querySelector('#connection1 [name=identityMode]').value === 'eldis'")
+            assert submit.is_enabled()
             assert first.locator('[name=identityMode]').input_value() == "eldis"
             assert first.locator('[name=eldisSerial]').input_value() == "305419896"
             assert second.locator('[name=port]').input_value() == "rs485"
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), page.evaluate("Array.from(document.querySelectorAll('*')).filter(n=>n.getBoundingClientRect().right>innerWidth).map(n=>[n.tagName,n.id,n.offsetWidth])")
+            state.update(job=ROLLBACK_JOB,trial_state="reverting",remaining=0)
+            page.get_by_role("button",name="Обновить",exact=True).click()
+            page.get_by_text("Устройство восстанавливает прежние настройки.",exact=False).wait_for()
+            assert confirm.is_disabled() and page.locator("#cancel").is_disabled()
+            state.update(job=None,last_trial={"job_id":ROLLBACK_JOB,"state":"rolled_back","config_revision":1})
+            page.get_by_text("Устройство вернуло прежние настройки. Активная ревизия 1.").wait_for()
             activate=page.locator("#activate")
             assert page.locator("#otaState").inner_text()=="" and activate.is_hidden()
             state["ota"]={"job_id":OTA_JOB,"kind":"firmware_update","state":"staged","progress_percent":100}
@@ -119,14 +159,25 @@ def main():
             page.wait_for_function("document.getElementById('otaState').textContent === ''")
             page.get_by_role("button",name="Выйти").click()
             page.locator("#login").wait_for()
-            state.update(role="viewer",ota={"job_id":OTA_JOB,"kind":"firmware_update","state":"staged"})
+            state.update(role="viewer",job=ROLLBACK_JOB,trial_state="awaiting_confirmation",remaining=39,
+                         ota={"job_id":OTA_JOB,"kind":"firmware_update","state":"staged"})
             page.locator('#login input[name="username"]').fill("viewer")
             page.locator("#login input[type=password]").fill("bench-only")
             page.get_by_role("button",name="Войти").click()
             page.get_by_text("staged",exact=True).wait_for()
-            assert activate.is_hidden() and not errors,errors
+            page.get_by_text("Осталось 39 с.",exact=False).wait_for()
+            assert activate.is_hidden() and confirm.is_hidden() and page.locator("#cancel").is_hidden() and not errors,errors
+            page.get_by_role("button",name="Выйти").click()
+            page.locator("#login").wait_for()
+            state.update(role="admin",job=LEGACY_JOB,legacy=True)
+            page.locator('#login input[name="username"]').fill("admin")
+            page.locator("#login input[type=password]").fill("bench-only")
+            page.get_by_role("button",name="Войти").click()
+            page.get_by_text("Идёт проба настроек. Подтвердите связь по актуальному адресу шлюза.").wait_for()
+            confirm.click()
+            page.get_by_text("Настройки подтверждены. Активная ревизия 2.").wait_for()
             page.get_by_role("button",name="Выйти").click()
             page.locator("#login").wait_for();browser.close()
     finally:server.shutdown();server.server_close()
-    print("Chromium: configuration, mobile layout, OTA job recovery and viewer permissions passed")
+    print("Chromium: configuration trials, connectivity loss, legacy fallback, OTA recovery and viewer permissions passed")
 if __name__=="__main__":main()

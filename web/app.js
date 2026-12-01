@@ -1,20 +1,34 @@
 "use strict";
 const el = id => document.getElementById(id);
-let session, revision, trial, release, timer;
+let session, revision, reportedRevision, release;
+let trial, lastTrial, trialTimer, configRead;
+let trialBusy = false, trialOffline = false;
 function notice(text) { el("notice").textContent = text; }
-async function api(path, method="GET", body, extra={}) {
+async function api(path, method="GET", body, extra={}, signal) {
+  const requestSession=session;
   const headers={...extra};
   if (session && method!=="GET") headers["X-CSRF-Token"]=session.csrf_token;
   if (body!==undefined && !(body instanceof Blob)) { headers["Content-Type"]="application/json"; body=JSON.stringify(body); }
-  const res=await fetch("/api/v1/"+path,{method,headers,body,cache:"no-store"});
-  if (!res.ok) { const p=await res.json().catch(()=>({})); if(res.status===401) screen(null); throw Error(p.code||"HTTP "+res.status); }
+  const res=await fetch("/api/v1/"+path,{method,headers,body,signal,cache:"no-store"});
+  if (!res.ok) {
+    const problem=await res.json().catch(()=>({}));
+    if(res.status===401&&session===requestSession) screen(null);
+    throw Object.assign(Error(problem.code||"HTTP "+res.status),{status:res.status});
+  }
   return res.status===204?null:res.json();
 }
 function handler(node,event,action) {node.addEventListener(event,async e=>{e.preventDefault();notice("");try{await action(e);}catch(err){notice(err.message);}});}
 function screen(next) {
   session=next;el("auth").hidden=!!next;el("change").hidden=!next?.password_change_required;
   el("dashboard").hidden=!next||next.password_change_required;el("logout").hidden=!next;
-  if(!next){clearInterval(timer);el("conf").value="";trial=null;showOta(null);}
+  if(!next){
+    clearTimeout(trialTimer);
+    configRead?.controller.abort();
+    configRead=null;
+    el("conf").value="";trial=null;lastTrial=null;reportedRevision=null;trialBusy=false;trialOffline=false;
+    showOta(null);
+  }
+  showTrial();
 }
 function entries(element,tag,values){for(const value of values){const n=document.createElement(tag);n.textContent=value;element.append(n);}}
 function editField(parent,title,id,values) {
@@ -132,8 +146,114 @@ el("configure").addEventListener("input",event=>{
   try{updateJson();}catch(e){notice(e.message);}
 });
 handler(el("events"),"click",async()=>{const events=await api("diagnostics");el("eventlog").textContent=events.map(e=>Math.floor(e.monotonic_ms/1000)+" с · "+e.level+" · "+e.code).join("\n")||"Журнал пуст";});
+const configSubmit=el("configure").querySelector("button");
+const trialMessages={
+  applying:"Устройство применяет пробные настройки.",
+  awaiting_confirmation:"Пробные настройки применены. Проверьте связь по актуальному адресу шлюза.",
+  reverting:"Устройство восстанавливает прежние настройки.",
+  checking:"Устройство приняло запрос. Проверяем результат.",
+  legacy:"Идёт проба настроек. Подтвердите связь по актуальному адресу шлюза.",
+};
+const trialResults={
+  succeeded:"Настройки подтверждены.",
+  cancelled:"Проба отменена. Прежние настройки восстановлены.",
+  rolled_back:"Устройство вернуло прежние настройки.",
+  unverified:"Проба завершилась. Обновите страницу, чтобы загрузить действующие настройки.",
+};
+function showTrial(){
+  const admin=session?.role==="admin";
+  const canChange=admin&&trial&&trial.remaining_seconds!==0&&!trialBusy&&!trialOffline;
+  const ready=trial?.state==="awaiting_confirmation";
+  const stale=Number.isInteger(reportedRevision)&&revision!==reportedRevision;
+  configSubmit.hidden=!admin;
+  configSubmit.disabled=trialBusy||!!trial||stale;
+  el("trial").hidden=!trial&&!lastTrial;
+  el("confirm").hidden=!admin||!trial;
+  el("confirm").disabled=!canChange||!ready;
+  el("cancel").hidden=!admin||!trial;
+  el("cancel").disabled=!canChange||!(trial.state==="applying"||ready);
+
+  let message="";
+  if(trial&&trialOffline){
+    message="Связь со шлюзом потеряна. Проверяем доступность по текущему HTTPS-адресу.";
+  }else if(trial){
+    message=trialMessages[trial.legacy?"legacy":trial.state]||trialMessages.checking;
+    if(Number.isFinite(trial.remaining_seconds)) message+=" Осталось "+trial.remaining_seconds+" с.";
+  }else if(lastTrial){
+    message=trialResults[lastTrial.state]||trialResults.unverified;
+    if(Number.isInteger(lastTrial.config_revision)) message+=" Активная ревизия "+lastTrial.config_revision+".";
+    if(admin&&stale) message+=" Нажмите «Обновить», чтобы загрузить новую ревизию.";
+  }
+  el("trialState").textContent=message;
+}
+function readConfig(){
+  if(configRead) return configRead.promise;
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),5000);
+  const promise=api("config","GET",undefined,{},controller.signal).finally(()=>{
+    clearTimeout(timeout);
+    if(configRead?.controller===controller) configRead=null;
+  });
+  configRead={controller,promise};
+  return promise;
+}
+function queueTrialPoll(delay=1500){
+  clearTimeout(trialTimer);
+  if(session&&trial&&!trialBusy) trialTimer=setTimeout(pollTrial,delay);
+}
+function reportTrial(cfg){
+  reportedRevision=cfg.active_revision;
+  const previous=trial;
+  trial=cfg.trial??(cfg.trial_job_id?{
+    job_id:cfg.trial_job_id,state:"awaiting_confirmation",legacy:true,
+  }:null);
+  if(trial) lastTrial=null;
+  else if(cfg.last_trial) lastTrial=cfg.last_trial;
+  else if(previous&&lastTrial?.job_id!==previous.job_id) lastTrial={job_id:previous.job_id,state:"unverified"};
+  trialOffline=false;
+  showTrial();
+  queueTrialPoll();
+}
+async function pollTrial(){
+  const currentSession=session;
+  if(!currentSession||!trial||trialBusy) return;
+  try {
+    const cfg=await readConfig();
+    if(session===currentSession&&!trialBusy) reportTrial(cfg);
+  }catch{
+    if(session===currentSession&&!trialBusy){
+      trialOffline=true;
+      showTrial();
+      queueTrialPoll();
+    }
+  }
+}
+async function changeTrial(write){
+  const currentSession=session;
+  if(trialBusy||currentSession?.role!=="admin") return;
+  trialBusy=true;
+  clearTimeout(trialTimer);
+  showTrial();
+  try {
+    await configRead?.promise.catch(()=>{});
+    if(session===currentSession) await write(currentSession);
+  }catch(error){
+    if(session===currentSession&&trial&&!error.status) trialOffline=true;
+    throw error;
+  }finally{
+    if(session===currentSession){
+      trialBusy=false;
+      showTrial();
+      queueTrialPoll(0);
+    }
+  }
+}
 async function refresh(){
-  const status=await api("status"),cfg=await api("config");
+  const currentSession=session;
+  const status=await api("status");
+  if(session!==currentSession||trialBusy) return;
+  const cfg=await readConfig();
+  if(session!==currentSession||trialBusy) return;
   const facts=el("facts");facts.replaceChildren();
   for(const [key,val] of Object.entries({"Серийный номер":status.serial,"Прошивка":status.fw_version,"Слот":status.active_slot,"Relay":status.link,"Время":status.time_quality,"Ревизия":cfg.active_revision})){
     entries(facts,"dt",[key]);entries(facts,"dd",[val]);
@@ -145,8 +265,7 @@ async function refresh(){
   el("ports").replaceChildren();
   for(const [port,v] of Object.entries(status.ports)){const row=document.createElement("tr");entries(row,"td",[port,v.state,v.rx_bytes,v.tx_bytes,v.timeouts]);el("ports").append(row);}
   revision=cfg.active_revision;el("conf").value=JSON.stringify(cfg.active_config,null,2);drawSettings(cfg.active_config);
-  trial=cfg.trial_job_id;el("trial").hidden=!trial;
-  if(trial) el("trialState").textContent="Идёт проба настроек. Подтвердите связь по актуальному адресу шлюза.";
+  reportTrial(cfg);
   await otaStatus().catch(err=>{if(session) notice(err.message);});
 }
 async function otaStatus(){
@@ -168,12 +287,34 @@ handler(el("newpass"),"submit",async()=>{const f=el("newpass");await api("admin/
 handler(el("refresh"),"click",refresh);
 handler(el("clock"),"click",async()=>{await api("time","PUT",{utc:new Date().toISOString().replace(/\.\d{3}Z$/,"Z")});await refresh();});
 handler(el("configure"),"submit",async()=>{
+  if(configSubmit.disabled) return;
   const config=JSON.parse(el("conf").value);
-  const job=await api("config/trials","POST",{config},{...key(),"If-Match":'"'+revision+'"'});
-  trial=job.job_id;el("trial").hidden=false;const until=Date.now()+90000;clearInterval(timer);
-  timer=setInterval(()=>{const left=Math.max(0,Math.ceil((until-Date.now())/1000));el("trialState").textContent=left?"До возврата прежних настроек около "+left+" с.":"Уточните состояние кнопкой «Обновить».";if(!left)clearInterval(timer);},500);
+  const headers={...key(),"If-Match":'"'+revision+'"'};
+  await changeTrial(async currentSession=>{
+    try {
+      const job=await api("config/trials","POST",{config},headers);
+      if(session===currentSession) trial={job_id:job.job_id,state:"applying"};
+    }catch(error){
+      if(session===currentSession&&!error.status){
+        trial={job_id:headers["Idempotency-Key"],state:"checking"};
+        trialOffline=true;
+      }
+      throw error;
+    }
+  });
 });
-for(const [id,method,suffix] of [["confirm","POST","/confirm"],["cancel","DELETE",""]])handler(el(id),"click",async()=>{await api("config/trials/"+trial+suffix,method,undefined,key());clearInterval(timer);await refresh();});
+for(const [id,method,suffix] of [["confirm","POST","/confirm"],["cancel","DELETE",""]]){
+  handler(el(id),"click",async()=>{
+    if(el(id).disabled||!trial) return;
+    const active=trial;
+    await changeTrial(async currentSession=>{
+      const job=await api("config/trials/"+active.job_id+suffix,method,undefined,key());
+      if(session!==currentSession) return;
+      trial={job_id:active.job_id,state:"checking"};
+      if(active.legacy&&id==="confirm"&&job?.state==="succeeded") lastTrial=job;
+    });
+  });
+}
 handler(el("firmware"),"submit",async()=>{
   const data=new FormData(el("firmware"));const app=data.get("image");if(app.size<1||app.size>4194304)throw Error("Размер приложения должен быть от 1 байта до 4 МиБ");
   const job=await api("firmware/jobs","POST",{manifest_jws:(await data.get("manifest").text()).trim()},key());
