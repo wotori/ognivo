@@ -14,7 +14,7 @@ function handler(node,event,action) {node.addEventListener(event,async e=>{e.pre
 function screen(next) {
   session=next;el("auth").hidden=!!next;el("change").hidden=!next?.password_change_required;
   el("dashboard").hidden=!next||next.password_change_required;el("logout").hidden=!next;
-  if(!next){clearInterval(timer);el("conf").value="";trial=null;release=null;}
+  if(!next){clearInterval(timer);el("conf").value="";trial=null;showOta(null);}
 }
 function entries(element,tag,values){for(const value of values){const n=document.createElement(tag);n.textContent=value;element.append(n);}}
 function editField(parent,title,id,values) {
@@ -147,12 +147,19 @@ async function refresh(){
   revision=cfg.active_revision;el("conf").value=JSON.stringify(cfg.active_config,null,2);drawSettings(cfg.active_config);
   trial=cfg.trial_job_id;el("trial").hidden=!trial;
   if(trial) el("trialState").textContent="Идёт проба настроек. Подтвердите связь по актуальному адресу шлюза.";
-  if(release) await otaStatus();
+  await otaStatus().catch(err=>{if(session) notice(err.message);});
 }
 async function otaStatus(){
-  const job=await api("jobs/"+release);
-  el("otaState").textContent=job.state+(job.progress_percent===undefined?"":" · "+job.progress_percent+"%")+(job.reason?" · "+job.reason:"");
-  el("activate").hidden=job.state!=="staged";
+  const currentSession=session;
+  const job=await api("firmware/jobs/current");
+  if(session===currentSession) showOta(job);
+}
+function showOta(job){
+  release=job?.job_id??null;
+  const progress=job?.progress_percent===undefined?null:job.progress_percent+"%";
+  const fields=[job?.state,progress,job?.applied_version,job?.reason];
+  el("otaState").textContent=fields.filter(Boolean).join(" · ");
+  el("activate").hidden=job?.state!=="staged"||session?.role!=="admin";
 }
 const key=()=>({"Idempotency-Key":crypto.randomUUID()});
 handler(el("login"),"submit",async()=>{const f=el("login");screen(await api("session","POST",Object.fromEntries(new FormData(f))));f.password.value="";if(!session.password_change_required)await refresh();});
@@ -169,9 +176,14 @@ handler(el("configure"),"submit",async()=>{
 for(const [id,method,suffix] of [["confirm","POST","/confirm"],["cancel","DELETE",""]])handler(el(id),"click",async()=>{await api("config/trials/"+trial+suffix,method,undefined,key());clearInterval(timer);await refresh();});
 handler(el("firmware"),"submit",async()=>{
   const data=new FormData(el("firmware"));const app=data.get("image");if(app.size<1||app.size>4194304)throw Error("Размер приложения должен быть от 1 байта до 4 МиБ");
-  const job=await api("firmware/jobs","POST",{manifest_jws:(await data.get("manifest").text()).trim()},key());release=job.job_id;
+  const job=await api("firmware/jobs","POST",{manifest_jws:(await data.get("manifest").text()).trim()},key());
+  showOta(job);
   el("otaState").textContent="Идёт запись в резервный слот…";
-  await api("firmware/jobs/"+release+"/image","PUT",app,{"Content-Type":"application/octet-stream"});await otaStatus();
+  showOta(await api("firmware/jobs/"+job.job_id+"/image","PUT",app,{"Content-Type":"application/octet-stream"}));
 });
-handler(el("activate"),"click",async()=>{if(!window.confirm("Перезагрузить шлюз с новой прошивкой?"))return;await api("firmware/jobs/"+release+"/activate","POST",undefined,key());el("activate").hidden=true;el("otaState").textContent="Шлюз перезагружается";});
+handler(el("activate"),"click",async()=>{
+  if(!release||session?.role!=="admin"||!window.confirm("Перезагрузить шлюз с новой прошивкой?"))return;
+  showOta(await api("firmware/jobs/"+release+"/activate","POST",undefined,key()));
+  el("otaState").textContent="Шлюз перезагружается";
+});
 (async()=>{try{screen(await api("session"));if(!session.password_change_required)await refresh();}catch(e){screen(null);}})();

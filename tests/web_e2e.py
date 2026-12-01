@@ -11,7 +11,8 @@ ROOT=Path(__file__).resolve().parents[1]
 CFG={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy":"mtls","endpoints":["wss://relay.test/device/v1/connect"]},
      "ports":{p:{"mode":mode,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p, mode in [("rs232","raw"),("rs485","modbus_gateway")]}}
 port={"state":"idle","rx_bytes":8,"tx_bytes":9,"timeouts":0}
-state={"valid":False,"job":None,"confirmed":False,"config":CFG}
+OTA_JOB="f0c91f0f-2bd0-4df7-9699-b2c89e8aac15"
+state={"valid":False,"role":"admin","job":None,"confirmed":False,"config":CFG,"ota":None}
 class Quiet(SimpleHTTPRequestHandler):
     def log_message(self,*args):pass
 def mocked(route):
@@ -20,7 +21,7 @@ def mocked(route):
     if path=="session":
         if req.method=="POST":state["valid"]=True
         if req.method=="DELETE":state["valid"]=False;route.fulfill(status=204);return
-        reply({"role":"admin","csrf_token":"token","password_change_required":False} if state["valid"] else {"code":"login_required"},200 if state["valid"] else 401)
+        reply({"role":state["role"],"csrf_token":"token","password_change_required":False} if state["valid"] else {"code":"login_required"},200 if state["valid"] else 401)
     elif path=="status":
         reply({"serial":"G1-TEST","fw_version":"0.1.0","active_slot":"ota_0","link":"online","time_quality":"trusted","ports":{"rs232":port,"rs485":port}})
     elif path=="config":
@@ -47,6 +48,14 @@ def mocked(route):
         state["job"]=req.headers["idempotency-key"];reply({"job_id":state["job"],"state":"awaiting_confirmation"},202)
     elif path.endswith("/confirm"):
         assert state["job"] in path;state.update(job=None,confirmed=True);reply({"state":"succeeded"},202)
+    elif path=="firmware/jobs/current":
+        assert state["valid"] and req.method=="GET"
+        if state["ota"] is None:route.fulfill(status=204)
+        else:reply(state["ota"])
+    elif path==f"firmware/jobs/{OTA_JOB}/activate":
+        assert req.method=="POST" and state["role"]=="admin"
+        assert req.headers["x-csrf-token"]=="token" and req.headers["idempotency-key"]
+        state["ota"]={**state["ota"],"state":"rebooting"};reply(state["ota"],202)
     elif path=="diagnostics":reply([])
     else:raise AssertionError(path)
 def main():
@@ -92,8 +101,32 @@ def main():
             assert first.locator('[name=eldisSerial]').input_value() == "305419896"
             assert second.locator('[name=port]').input_value() == "rs485"
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), page.evaluate("Array.from(document.querySelectorAll('*')).filter(n=>n.getBoundingClientRect().right>innerWidth).map(n=>[n.tagName,n.id,n.offsetWidth])")
+            activate=page.locator("#activate")
+            assert page.locator("#otaState").inner_text()=="" and activate.is_hidden()
+            state["ota"]={"job_id":OTA_JOB,"kind":"firmware_update","state":"staged","progress_percent":100}
+            page.reload()
+            activate.wait_for(state="visible")
+            assert page.locator("#otaState").inner_text()=="staged · 100%"
+            page.once("dialog",lambda dialog:dialog.accept())
+            activate.click()
+            page.get_by_text("Шлюз перезагружается").wait_for()
+            assert state["ota"]["state"]=="rebooting" and activate.is_hidden()
+            state["ota"]={"job_id":OTA_JOB,"kind":"firmware_update","state":"succeeded","applied_version":"0.1.12"}
+            page.get_by_role("button",name="Обновить",exact=True).click()
+            page.get_by_text("succeeded · 0.1.12").wait_for()
+            state["ota"]=None
+            page.get_by_role("button",name="Обновить",exact=True).click()
+            page.wait_for_function("document.getElementById('otaState').textContent === ''")
+            page.get_by_role("button",name="Выйти").click()
+            page.locator("#login").wait_for()
+            state.update(role="viewer",ota={"job_id":OTA_JOB,"kind":"firmware_update","state":"staged"})
+            page.locator('#login input[name="username"]').fill("viewer")
+            page.locator("#login input[type=password]").fill("bench-only")
+            page.get_by_role("button",name="Войти").click()
+            page.get_by_text("staged",exact=True).wait_for()
+            assert activate.is_hidden() and not errors,errors
             page.get_by_role("button",name="Выйти").click()
             page.locator("#login").wait_for();browser.close()
     finally:server.shutdown();server.server_close()
-    print("Chromium: login, status, mobile layout, config trial, confirmation and logout passed")
+    print("Chromium: configuration, mobile layout, OTA job recovery and viewer permissions passed")
 if __name__=="__main__":main()

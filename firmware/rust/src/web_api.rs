@@ -361,6 +361,10 @@ fn route(request: &Request, path: &str) -> Response {
         (_, path) if path.starts_with("/api/v1/config/trials/") => {
             change_trial(request, &path["/api/v1/config/trials/".len()..])
         }
+        (Method::Get, "/api/v1/firmware/jobs/current") => match ota::report() {
+            Some(report) => request.json(200, serde_json::to_vec(&report)),
+            None => Ok(request.send(204, c"application/json", &[])),
+        },
         (_, path) if write && path.starts_with("/api/v1/firmware/jobs") => {
             ota::http::handle(request, path)
         }
