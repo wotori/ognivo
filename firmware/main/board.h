@@ -17,6 +17,11 @@
 #define RS485_RX 16
 #define RS485_DIR 17
 
+typedef struct {
+    uint32_t address, mask, gateway, generation;
+} board_ipv4_path_t;
+
+bool board_ethernet_path(board_ipv4_path_t *path);
 void board_hardware_start(void);
 void board_enable_boot_entropy(void);
 void board_attach_ethernet(esp_netif_t *net);

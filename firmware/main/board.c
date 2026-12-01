@@ -14,18 +14,48 @@
 #include "esp_netif.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
+#include <stdatomic.h>
 
 esp_netif_t *ethernet;
+// The default event loop owns updates. Bit zero is carrier state and the
+// other bits distinguish successive links even when DHCP assigns the same IP.
+static atomic_uint_least32_t ethernet_link;
 static portMUX_TYPE diagnostic_mutex=portMUX_INITIALIZER_UNLOCKED;
 void diagnostics_lock(void) { portENTER_CRITICAL(&diagnostic_mutex); }
 void diagnostics_unlock(void) { portEXIT_CRITICAL(&diagnostic_mutex); }
 
 
+static void ethernet_link_changed(void *ctx, esp_event_base_t base, int32_t id, void *data)
+{
+    if ((id != ETHERNET_EVENT_CONNECTED && id != ETHERNET_EVENT_DISCONNECTED) ||
+        *(const esp_eth_handle_t *)data != esp_netif_get_io_driver(ctx)) return;
+
+    uint32_t generation = atomic_load_explicit(&ethernet_link, memory_order_relaxed);
+    atomic_store_explicit(&ethernet_link, ((generation + 2u) & ~1u) |
+        (id == ETHERNET_EVENT_CONNECTED), memory_order_release);
+}
+
 static void got_address(void *ctx, esp_event_base_t base, int32_t id, void *data)
 {
-    diag_event(DIAG_ETHERNET_IP,true);
     const ip_event_got_ip_t *event = data;
+    if (event->esp_netif != ctx) return;
+    if (event->ip_changed) {
+        atomic_fetch_add_explicit(&ethernet_link, 2u, memory_order_release);
+    }
+    diag_event(DIAG_ETHERNET_IP,true);
     ESP_LOGI("ethernet", "DHCP " IPSTR, IP2STR(&event->ip_info.ip));
+}
+
+bool board_ethernet_path(board_ipv4_path_t *path)
+{
+    uint32_t before = atomic_load_explicit(&ethernet_link, memory_order_acquire);
+    esp_netif_ip_info_t ip;
+    if (!(before & 1u) || !ethernet || !esp_netif_is_netif_up(ethernet) ||
+        esp_netif_get_ip_info(ethernet, &ip) != ESP_OK || !ip.ip.addr ||
+        before != atomic_load_explicit(&ethernet_link, memory_order_acquire)) return false;
+    *path = (board_ipv4_path_t){.address = ip.ip.addr, .mask = ip.netmask.addr,
+        .gateway = ip.gw.addr, .generation = before};
+    return true;
 }
 
 void board_enable_boot_entropy(void) { bootloader_random_enable(); }
@@ -33,7 +63,8 @@ void board_enable_boot_entropy(void) { bootloader_random_enable(); }
 void board_attach_ethernet(esp_netif_t *net)
 {
     ethernet = net;
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, got_address, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, ethernet_link_changed, net));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, got_address, net));
 }
 
 #ifndef OGNIVO_CARGO_APP

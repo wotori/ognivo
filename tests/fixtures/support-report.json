@@ -34,6 +34,7 @@
   },
   "events": [
     {"code": "ota.rollback", "level": "warning", "monotonic_ms": 250, "previous_boot": true},
-    {"code": "input.1.closed", "level": "info", "monotonic_ms": 40000}
+    {"code": "input.1.closed", "level": "info", "monotonic_ms": 40000},
+    {"code": "ethernet.path_changed", "level": "warning", "monotonic_ms": 40500}
   ]
 }

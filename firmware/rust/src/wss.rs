@@ -9,7 +9,7 @@ use core::{
 use gateway_core::config::{endpoint, Relay};
 use gateway_protocol::wss::{
     self,
-    report::{CredentialMode, Heartbeat},
+    report::{CredentialMode, Heartbeat, DIAG_ETHERNET_PATH_CHANGED},
     Frame, Welcome, MAX_MESSAGE_BYTES,
 };
 
@@ -25,10 +25,45 @@ type Buffer = [u8; MAX_MESSAGE_BYTES];
 
 extern "C" {
     fn esp_timer_get_time() -> i64;
-    fn relay_ethernet_ready() -> bool;
+    fn board_ethernet_path(out: &mut NetworkPath) -> bool;
     fn relay_spawn(task: extern "C" fn(*mut c_void));
     fn relay_finish();
     fn relay_link_changed(online: bool);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NetworkPath {
+    address: u32,
+    mask: u32,
+    gateway: u32,
+    generation: u32,
+}
+
+impl NetworkPath {
+    fn read() -> Option<Self> {
+        let mut path = Self::default();
+        unsafe { board_ethernet_path(&mut path) }.then_some(path)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionContext {
+    path: NetworkPath,
+    configuration_epoch: u32,
+}
+
+impl SessionContext {
+    fn read(configuration_epoch: u32) -> Option<Self> {
+        Some(Self {
+            path: NetworkPath::read()?,
+            configuration_epoch,
+        })
+    }
+
+    fn is_current(self) -> bool {
+        Self::read(settings::settings_epoch()) == Some(self)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -126,11 +161,14 @@ fn session(
     transport: Transport,
     buffer: &mut Buffer,
     endpoint: Endpoint<'_>,
-    configuration_epoch: u32,
+    context: SessionContext,
     relay: &Relay,
     rotation: &mut rotation::Scheduler,
     trial: Option<&mut rotation::Trial>,
 ) -> bool {
+    if !context.is_current() {
+        return false;
+    }
     let request = PacketId::new();
     let snapshot = DeviceSnapshot::read();
     let boot_id = snapshot.boot_id();
@@ -161,7 +199,7 @@ fn session(
     let Some(session_id) = welcome.session_id.map(alloc::string::String::from) else {
         return false;
     };
-    if config.router_vpn != vpn || settings::settings_epoch() != configuration_epoch {
+    if config.router_vpn != vpn || !context.is_current() {
         return false;
     }
     if let Some(max) = relay.serial_chunk_bytes {
@@ -174,7 +212,7 @@ fn session(
         transport,
         id: session_id,
         boot_id,
-        configuration_epoch,
+        context,
         config,
         channels,
         heartbeats: Heartbeats::new(now(), interval),
@@ -192,7 +230,7 @@ struct ActiveSession<'a> {
     transport: Transport,
     id: alloc::string::String,
     boot_id: alloc::string::String,
-    configuration_epoch: u32,
+    context: SessionContext,
     config: Welcome,
     channels: Channels,
     heartbeats: Heartbeats,
@@ -250,7 +288,7 @@ impl ActiveSession<'_> {
 
     fn run(mut self, buffer: &mut Buffer) {
         let limit = self.config.max_message_bytes;
-        while settings::settings_epoch() == self.configuration_epoch {
+        while self.context.is_current() {
             let time = now();
             self.channels.expire();
             if self.trial_deadline.is_some_and(|deadline| time >= deadline)
@@ -281,7 +319,10 @@ impl ActiveSession<'_> {
             let Ok(frame) = self.transport.receive(buffer, limit, time + 3_000_000) else {
                 break;
             };
-            if frame.in_session(&self.id).is_err() || !self.handle(&frame) {
+            if !self.context.is_current()
+                || frame.in_session(&self.id).is_err()
+                || !self.handle(&frame)
+            {
                 break;
             }
         }
@@ -401,11 +442,18 @@ extern "C" fn task(_: *mut c_void) {
     let mut time_retry = Retry::new();
     let mut next_time_attempt = 0;
     let mut rotation = rotation::Scheduler::new();
-    let mut previous_epoch = None;
+    let mut previous_context = None;
     let mut ethernet_seen = false;
     loop {
-        let config = settings::network_snapshot().filter(|_| unsafe { relay_ethernet_ready() });
-        let Some(settings::NetworkSnapshot { links, epoch, .. }) = config else {
+        let Some(settings::NetworkSnapshot { links, epoch, .. }) = settings::network_snapshot()
+        else {
+            serial_io::delay(1_000);
+            continue;
+        };
+        let Some(context) = SessionContext::read(epoch) else {
+            if previous_context.take().is_some() {
+                crate::diagnostics::diag_event(DIAG_ETHERNET_PATH_CHANGED.into(), false);
+            }
             serial_io::delay(1_000);
             continue;
         };
@@ -413,8 +461,13 @@ extern "C" fn task(_: *mut c_void) {
             crate::diagnostics::record_ethernet_ready();
             ethernet_seen = true;
         }
-        if previous_epoch != Some(epoch) {
-            previous_epoch = Some(epoch);
+        if previous_context != Some(context) {
+            if previous_context
+                .is_some_and(|previous: SessionContext| previous.path != context.path)
+            {
+                crate::diagnostics::diag_event(DIAG_ETHERNET_PATH_CHANGED.into(), true);
+            }
+            previous_context = Some(context);
             retry = Retry::new();
             time_retry = Retry::new();
             next_time_attempt = 0;
@@ -441,6 +494,9 @@ extern "C" fn task(_: *mut c_void) {
             serial_io::delay(1_000);
             continue;
         }
+        if !context.is_current() {
+            continue;
+        }
         if rotation.enabled() {
             // Confirmation must use the same node for its HTTPS request and
             // WSS heartbeat. The factory endpoint identifies that node.
@@ -460,7 +516,7 @@ extern "C" fn task(_: *mut c_void) {
                                 port,
                                 position: (index + 1) as u8,
                             },
-                            epoch,
+                            context,
                             relay,
                             &mut rotation,
                             Some(&mut trial),
@@ -486,13 +542,16 @@ extern "C" fn task(_: *mut c_void) {
                         port,
                         position: (slot + 1) as u8,
                     },
-                    epoch,
+                    context,
                     relay,
                     &mut rotation,
                     None,
                 ))
             })
             .unwrap_or(false);
+        if !context.is_current() {
+            continue;
+        }
         let mut jitter = [0; 4];
         identity::fill_random(&mut jitter);
         serial_io::delay(retry.delay(connected, u32::from_ne_bytes(jitter)));
@@ -501,7 +560,52 @@ extern "C" fn task(_: *mut c_void) {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_relay_position, Online, Retry};
+    use super::{active_relay_position, NetworkPath, Online, Retry, SessionContext};
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    static MOCK_LINK: AtomicU32 = AtomicU32::new(0);
+    static MOCK_GATEWAY: AtomicU32 = AtomicU32::new(1);
+
+    #[no_mangle]
+    extern "C" fn board_ethernet_path(path: &mut NetworkPath) -> bool {
+        let generation = MOCK_LINK.load(Ordering::Relaxed);
+        if generation == 0 {
+            return false;
+        }
+        *path = NetworkPath {
+            address: 2,
+            mask: 255,
+            gateway: MOCK_GATEWAY.load(Ordering::Relaxed),
+            generation,
+        };
+        true
+    }
+
+    #[test]
+    fn relay_context_expires_on_path_loss_same_ip_reconnect_or_gateway_change() {
+        let epoch = crate::settings::settings_epoch();
+        assert!(SessionContext::read(epoch).is_none());
+        MOCK_LINK.store(1, Ordering::Relaxed);
+        let original = SessionContext::read(epoch).unwrap();
+        assert!(original.is_current());
+
+        MOCK_LINK.store(0, Ordering::Relaxed);
+        assert!(!original.is_current());
+        MOCK_LINK.store(2, Ordering::Relaxed);
+        let reconnected = SessionContext::read(epoch).unwrap();
+        assert_eq!(reconnected.path.address, original.path.address);
+        assert!(!original.is_current());
+        assert!(reconnected.is_current());
+
+        MOCK_GATEWAY.store(3, Ordering::Relaxed);
+        assert!(!reconnected.is_current());
+        let new_context = SessionContext::read(epoch).unwrap();
+        assert!(new_context.is_current());
+        assert!(!SessionContext::read(epoch.wrapping_add(1))
+            .unwrap()
+            .is_current());
+        MOCK_LINK.store(0, Ordering::Relaxed);
+    }
 
     #[no_mangle]
     extern "C" fn relay_link_changed(_online: bool) {}
