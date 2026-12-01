@@ -16,6 +16,7 @@ use gateway_core::{
 };
 use gateway_protocol::wss::report::{
     ConfigReport, ConfigTrial, ConfigTrialOutcome, ConfigTrialOutcomeState, ConfigTrialState,
+    EthernetReconnect,
 };
 use serde_json::{json, Value};
 
@@ -256,11 +257,28 @@ impl Runtime {
             } else {
                 ConfigTrialState::Applying
             };
+            let ethernet_reconnect = match (
+                &snapshot.active.network.ethernet,
+                &candidate.config.network.ethernet,
+            ) {
+                (Ethernet::Dhcp, Ethernet::Dhcp) => None,
+                (Ethernet::Static { .. }, Ethernet::Dhcp) => Some(EthernetReconnect::Dhcp),
+                (
+                    Ethernet::Static {
+                        address: active, ..
+                    },
+                    Ethernet::Static { address, .. },
+                ) if active == address => None,
+                (_, Ethernet::Static { address, .. }) => {
+                    Some(EthernetReconnect::Static { address: *address })
+                }
+            };
             Some(ConfigTrial {
                 job_id: candidate.id.clone(),
                 config_revision: candidate.base.checked_add(1)?,
                 state,
                 remaining_seconds,
+                ethernet_reconnect,
             })
         });
         // Report a terminal outcome after the effective configuration has reached the board.
@@ -549,6 +567,7 @@ mod tests {
     use super::{
         Access, Config, ConfigTrialOutcomeState, ConfigTrialState, Runtime, Schedule, Snapshot,
     };
+    use super::{Ethernet, EthernetReconnect};
     use core::sync::atomic::{AtomicBool, Ordering};
 
     static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -575,11 +594,23 @@ mod tests {
             confirmed: None,
             restored_expired: false,
         };
-        snapshot.start(0, "trial", active).unwrap();
+        let address = "192.0.2.20".parse().unwrap();
+        let mut candidate = active;
+        candidate.network.ethernet = Ethernet::Static {
+            address,
+            prefix_length: 24,
+            gateway: None,
+            dns: vec![],
+        };
+        snapshot.start(0, "trial", candidate).unwrap();
         runtime.queue(&snapshot, 0);
         let trial = runtime.report(snapshot.clone(), 0).trial.unwrap();
         assert_eq!(trial.config_revision, 1);
         assert_eq!(trial.remaining_seconds, 90);
+        assert_eq!(
+            trial.ethernet_reconnect,
+            Some(EthernetReconnect::Static { address })
+        );
         assert!(matches!(trial.state, ConfigTrialState::Applying));
 
         runtime.schedule.applied();

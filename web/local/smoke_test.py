@@ -73,6 +73,9 @@ def main():
         if path == "status":
             reply(STATUS)
         elif path == "config":
+            if state.get("offline"):
+                route.abort()
+                return
             reply({
                 "active_revision": state["revision"], "active_config": state["config"],
                 "trial_job_id": state["trial"]["job_id"] if state["trial"] else None,
@@ -93,7 +96,9 @@ def main():
             state["trial"] = {
                 "job_id": req.headers["idempotency-key"], "config_revision": 1,
                 "state": "applying", "remaining_seconds": 90,
+                "ethernet_reconnect": {"mode": "static", "address": "192.0.2.20"},
             }
+            state["offline"] = True
             reply({"job_id": state["trial"]["job_id"], "state": "applying"}, 202)
         elif path == f"config/trials/{state['trial']['job_id'] if state['trial'] else ''}/confirm":
             assert state["trial"]["state"] == "awaiting_confirmation"
@@ -148,6 +153,8 @@ def main():
             login("admin")
             assert page.locator("tbody tr").count() == 2
             page.get_by_role("button", name="Настройки", exact=True).click()
+            page.locator('[name="ethernet.mode"]').select_option("static")
+            page.locator('[name="ethernet.address"]').fill("192.0.2.20")
             page.locator('textarea[name="relay.backups"]').fill("wss://backup.test/device/v1/connect")
             page.locator('[name="rs232.baud_rate"]').fill("19200")
             page.get_by_text("Профили TCP для приборов").click()
@@ -157,10 +164,15 @@ def main():
             page.locator('[name="tcp0.identity"]').select_option("hex")
             page.locator('[name="tcp0.identification_hex"]').fill("aa52")
             page.get_by_role("button", name="Применить на 90 секунд").click()
+            page.get_by_text("IPv4 кандидата 192.0.2.20.", exact=False).wait_for()
+            state["offline"] = False
             page.get_by_text("Шлюз применяет конфигурацию.").wait_for()
             assert page.get_by_role("button", name="Подтвердить настройки").is_disabled()
             state["trial"].update(state="awaiting_confirmation", remaining_seconds=82)
+            page.reload()
+            page.get_by_role("button", name="Настройки", exact=True).click()
             page.get_by_text("Осталось 82 с · кандидат 1").wait_for()
+            page.get_by_text("IPv4 кандидата 192.0.2.20.", exact=False).wait_for()
             page.get_by_role("button", name="Подтвердить настройки").click()
             page.get_by_text("Настройки подтверждены.").wait_for()
             assert page.locator('[name="rs232.baud_rate"]').input_value() == "19200"

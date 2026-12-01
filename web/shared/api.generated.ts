@@ -558,6 +558,17 @@ export interface components {
             /** @enum {unknown} */
             state: "applying" | "awaiting_confirmation" | "reverting";
             remaining_seconds: number;
+            ethernet_reconnect?: components["schemas"]["EthernetReconnect"];
+        };
+        /** @description Способ найти Ethernet-адрес кандидата при изменении адресации. */
+        EthernetReconnect: {
+            /** @constant */
+            mode: "dhcp";
+        } | {
+            /** @constant */
+            mode: "static";
+            /** Format: ipv4 */
+            address: string;
         };
         ConfigTrialOutcome: {
             /** Format: uuid */

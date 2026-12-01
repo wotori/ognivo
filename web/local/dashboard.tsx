@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
-import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, GatewayConfig, Job } from "../shared/management";
+import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, Ethernet, EthernetReconnect, GatewayConfig, Job } from "../shared/management";
 import { ApiError, errorMessage, LocalApi, type Session } from "./api";
 
 const tabs = [
@@ -57,6 +57,13 @@ type DashboardProps = {
   onLogout: (notice?: string) => void;
 };
 
+function reconnectHint(candidate: Ethernet, active?: Ethernet): EthernetReconnect | null {
+  if (candidate.mode === "static" && (active?.mode !== "static" || active.address !== candidate.address)) {
+    return { mode: "static", address: candidate.address };
+  }
+  return candidate.mode === "dhcp" && active?.mode === "static" ? { mode: "dhcp" } : null;
+}
+
 export function Dashboard({ session, onLogout }: DashboardProps) {
   const api = useMemo(() => new LocalApi(session), [session]);
   const [tab, setTab] = useState<(typeof tabs)[number][0]>("status");
@@ -65,6 +72,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
   const [events, setEvents] = useState<DiagnosticEvent[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const [submittedReconnect, setSubmittedReconnect] = useState<EthernetReconnect | null>(null);
   const [configGeneration, setConfigGeneration] = useState(0);
   const running = useRef(false);
   const firmwareId = useRef<string | undefined>(undefined);
@@ -89,10 +97,11 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
     firmwareId.current = current?.job_id;
     setFirmware(current);
     setSnapshot({ status, config });
+    setSubmittedReconnect(null);
   }, [api]);
 
   const trialId = snapshot?.config.trial?.job_id ?? snapshot?.config.trial_job_id;
-  const active = Boolean(trialId || (firmware && progressing.has(firmware.state)));
+  const active = Boolean(trialId || submittedReconnect || (firmware && progressing.has(firmware.state)));
 
   useEffect(() => {
     const controller = new AbortController();
@@ -135,6 +144,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
 
   function apply(config: GatewayConfig, revision: number) {
     action(async () => {
+      setSubmittedReconnect(reconnectHint(config.network.ethernet, snapshot?.config.active_config.network.ethernet));
       const body = JSON.stringify({ config, revision });
       if (configRequest.current?.body !== body) {
         configRequest.current = { body, key: crypto.randomUUID() };
@@ -142,6 +152,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
       try {
         await api.startTrial(config, revision, configRequest.current.key);
       } catch (error) {
+        if (error instanceof ApiError) setSubmittedReconnect(null);
         if (error instanceof ApiError && error.code === "stale_revision") {
           await refresh();
         }
@@ -207,6 +218,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
   }
 
   const trial = snapshot?.config.trial;
+  const reconnect = trial?.state === "reverting" ? null : trial?.ethernet_reconnect ?? submittedReconnect;
   const confirmed = snapshot?.config.last_trial;
   const canConfirm = !trial || (trial.state === "awaiting_confirmation" && trial.remaining_seconds > 0);
   const canUpload = !firmware || (!progressing.has(firmware.state) && firmware.state !== "staged");
@@ -266,16 +278,23 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
           </section>
           <section hidden={tab !== "config"} aria-labelledby="heading-config">
             <h1 id="heading-config">Настройки</h1>
-            {trialId && (
+            {(trialId || reconnect) && (
               <div className="operation" role="status">
                 <strong>Пробное применение</strong>
                 <p>{trial?.state === "applying"
                   ? "Шлюз применяет конфигурацию."
+                  : !trialId ? "Проверяем состояние пробы."
                   : trial?.state === "reverting"
                     ? "Шлюз возвращает прежние настройки."
                     : "Подтвердите связь по актуальному адресу шлюза."}</p>
                 {trial && <p>Осталось {trial.remaining_seconds} с · кандидат {trial.config_revision}</p>}
-                {admin && <div className="toolbar toolbar-start">
+                {reconnect && <p>
+                  {reconnect.mode === "static"
+                    ? `IPv4 кандидата ${reconnect.address}.`
+                    : "Адрес кандидата выдаст DHCP. Найдите его в списке аренд."}
+                  {" "}Направьте зарегистрированное HTTPS-имя шлюза на этот адрес и откройте страницу по имени.
+                </p>}
+                {admin && trialId && <div className="toolbar toolbar-start">
                   <button type="button" disabled={busy || !canConfirm} onClick={() => finish(true)}>Подтвердить настройки</button>
                   <button type="button" className="secondary" disabled={busy || trial?.state === "reverting"}
                     onClick={() => finish(false)}>Вернуть прежние</button>
@@ -287,7 +306,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
                 : confirmed.state === "cancelled" ? "Проба отменена." : "Шлюз восстановил прежние настройки."}
             </p>}
             {admin
-              ? <ConfigEditor key={configGeneration} snapshot={snapshot.config} disabled={busy || Boolean(trialId)} onApply={apply} />
+              ? <ConfigEditor key={configGeneration} snapshot={snapshot.config} disabled={busy || Boolean(trialId || submittedReconnect)} onApply={apply} />
               : <pre>{JSON.stringify(snapshot.config.active_config, null, 2)}</pre>}
           </section>
           <section hidden={tab !== "firmware"} aria-labelledby="heading-firmware">

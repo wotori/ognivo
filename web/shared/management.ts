@@ -5,6 +5,7 @@ type Schemas = components["schemas"];
 export type GatewayConfig = Schemas["GatewayConfig"];
 export type PortName = keyof GatewayConfig["ports"];
 export type Ethernet = Schemas["EthernetConfig"];
+export type EthernetReconnect = Schemas["EthernetReconnect"];
 export type SerialPort = Schemas["PortConfig"];
 export type TcpConnection = Schemas["TcpConnection"];
 export type TcpTransport = TcpConnection["transport"];

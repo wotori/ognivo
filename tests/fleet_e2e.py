@@ -419,10 +419,15 @@ async def exercise(tmp):
                 packet = env("job.result", {"job_id": id, "state": state, "config_revision": revision})
                 await ws.send(json.dumps(packet | {"session_id": sid, "reply_to": id}))
 
-            candidate = config | {"ports": config["ports"] | {
+            candidate = config | {"network": {"ethernet": {
+                "mode": "static", "address": "192.0.2.20", "prefix_length": 24,
+            }}, "ports": config["ports"] | {
                 "rs232": config["ports"]["rs232"] | {"baud_rate": 19200}}}
             trial = await start_config(0, config, candidate)
-            pending = {"job_id": trial, "config_revision": 1, "state": "applying", "remaining_seconds": 90}
+            pending = {
+                "job_id": trial, "config_revision": 1, "state": "applying", "remaining_seconds": 90,
+                "ethernet_reconnect": {"mode": "static", "address": "192.0.2.20"},
+            }
             await reply(trial, "awaiting_confirmation", 1)
             await observe(trial_job_id=trial, trial=pending)
             assert job(trial)["state"] == "applying"

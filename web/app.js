@@ -1,7 +1,7 @@
 "use strict";
 const el = id => document.getElementById(id);
 let session, revision, reportedRevision, release;
-let trial, lastTrial, trialTimer, configRead;
+let trial, lastTrial, trialTimer, configRead, activeEthernet;
 let trialBusy = false, trialOffline = false;
 function notice(text) { el("notice").textContent = text; }
 async function api(path, method="GET", body, extra={}, signal) {
@@ -25,7 +25,7 @@ function screen(next) {
     clearTimeout(trialTimer);
     configRead?.controller.abort();
     configRead=null;
-    el("conf").value="";trial=null;lastTrial=null;reportedRevision=null;trialBusy=false;trialOffline=false;
+    el("conf").value="";trial=null;lastTrial=null;reportedRevision=null;activeEthernet=null;trialBusy=false;trialOffline=false;
     showOta(null);
   }
   showTrial();
@@ -160,6 +160,12 @@ const trialResults={
   rolled_back:"Устройство вернуло прежние настройки.",
   unverified:"Проба завершилась. Обновите страницу, чтобы загрузить действующие настройки.",
 };
+function reconnectHint(candidate, active){
+  if(candidate.mode==="static"&&(active?.mode!=="static"||active.address!==candidate.address))
+    return {mode:"static",address:candidate.address};
+  if(candidate.mode==="dhcp"&&active?.mode==="static") return {mode:"dhcp"};
+  return null;
+}
 function showTrial(){
   const admin=session?.role==="admin";
   const canChange=admin&&trial&&trial.remaining_seconds!==0&&!trialBusy&&!trialOffline;
@@ -184,6 +190,13 @@ function showTrial(){
     if(Number.isInteger(lastTrial.config_revision)) message+=" Активная ревизия "+lastTrial.config_revision+".";
     if(admin&&stale) message+=" Нажмите «Обновить», чтобы загрузить новую ревизию.";
   }
+  const reconnect=trial?.ethernet_reconnect;
+  if(trial?.state!=="reverting"&&reconnect){
+    message+=reconnect.mode==="static"
+      ? " IPv4 кандидата "+reconnect.address+"."
+      : " Адрес кандидата выдаст DHCP. Найдите его в списке аренд.";
+    message+=" Направьте зарегистрированное HTTPS-имя шлюза на этот адрес и откройте страницу по имени.";
+  }
   el("trialState").textContent=message;
 }
 function readConfig(){
@@ -207,6 +220,7 @@ function reportTrial(cfg){
   trial=cfg.trial??(cfg.trial_job_id?{
     job_id:cfg.trial_job_id,state:"awaiting_confirmation",legacy:true,
   }:null);
+  if(trial?.legacy&&trial.job_id===previous?.job_id) trial.ethernet_reconnect=previous.ethernet_reconnect;
   if(trial) lastTrial=null;
   else if(cfg.last_trial) lastTrial=cfg.last_trial;
   else if(previous&&lastTrial?.job_id!==previous.job_id) lastTrial={job_id:previous.job_id,state:"unverified"};
@@ -264,7 +278,7 @@ async function refresh(){
   });
   el("ports").replaceChildren();
   for(const [port,v] of Object.entries(status.ports)){const row=document.createElement("tr");entries(row,"td",[port,v.state,v.rx_bytes,v.tx_bytes,v.timeouts]);el("ports").append(row);}
-  revision=cfg.active_revision;el("conf").value=JSON.stringify(cfg.active_config,null,2);drawSettings(cfg.active_config);
+  revision=cfg.active_revision;activeEthernet=cfg.active_config.network.ethernet;el("conf").value=JSON.stringify(cfg.active_config,null,2);drawSettings(cfg.active_config);
   reportTrial(cfg);
   await otaStatus().catch(err=>{if(session) notice(err.message);});
 }
@@ -289,14 +303,15 @@ handler(el("clock"),"click",async()=>{await api("time","PUT",{utc:new Date().toI
 handler(el("configure"),"submit",async()=>{
   if(configSubmit.disabled) return;
   const config=JSON.parse(el("conf").value);
+  const ethernet_reconnect=reconnectHint(config.network.ethernet,activeEthernet);
   const headers={...key(),"If-Match":'"'+revision+'"'};
   await changeTrial(async currentSession=>{
     try {
       const job=await api("config/trials","POST",{config},headers);
-      if(session===currentSession) trial={job_id:job.job_id,state:"applying"};
+      if(session===currentSession) trial={job_id:job.job_id,state:"applying",ethernet_reconnect};
     }catch(error){
       if(session===currentSession&&!error.status){
-        trial={job_id:headers["Idempotency-Key"],state:"checking"};
+        trial={job_id:headers["Idempotency-Key"],state:"checking",ethernet_reconnect};
         trialOffline=true;
       }
       throw error;

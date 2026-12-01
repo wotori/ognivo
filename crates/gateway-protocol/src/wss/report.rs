@@ -1,4 +1,5 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use core::net::Ipv4Addr;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -93,6 +94,15 @@ pub struct ConfigTrial {
     pub config_revision: u32,
     pub state: ConfigTrialState,
     pub remaining_seconds: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ethernet_reconnect: Option<EthernetReconnect>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum EthernetReconnect {
+    Dhcp,
+    Static { address: Ipv4Addr },
 }
 
 #[derive(Debug, Deserialize, Serialize)]

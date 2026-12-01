@@ -15,7 +15,7 @@ OTA_JOB="f0c91f0f-2bd0-4df7-9699-b2c89e8aac15"
 ROLLBACK_JOB="8dae5494-4500-49fe-83a0-8c336b6c7a6a"
 LEGACY_JOB="725a61db-988d-4c76-b51d-a8362a032f3f"
 state={"valid":False,"role":"admin","job":None,"revision":0,"config":CFG,"candidate":None,"ota":None,
-       "trial_state":"applying","remaining":51,"last_trial":None,"offline":False,"legacy":False,"status_reads":0}
+       "trial_state":"applying","trial_ip":None,"remaining":51,"last_trial":None,"offline":False,"legacy":False,"status_reads":0}
 class Quiet(SimpleHTTPRequestHandler):
     def log_message(self,*args):pass
 def mocked(route):
@@ -34,12 +34,15 @@ def mocked(route):
         if state["job"] and not state["legacy"]:
             snapshot["trial"]={"job_id":state["job"],"config_revision":state["revision"]+1,
                                "state":state["trial_state"],"remaining_seconds":state["remaining"]}
+            if state["trial_ip"]:
+                snapshot["trial"]["ethernet_reconnect"]={"mode":"static","address":state["trial_ip"]}
         if state["last_trial"] and not state["legacy"]:snapshot["last_trial"]=state["last_trial"]
         reply(snapshot)
     elif path=="config/trials":
         assert req.headers["x-csrf-token"]=="token" and req.headers["if-match"]=='"0"'
         assert req.post_data_json["config"] == {
             **CFG,
+            "network": {"ethernet": {"mode": "static", "address": "192.0.2.20", "prefix_length": 24, "dns": []}},
             "relay": {"policy": "mtls", "endpoints": [CFG["relay"]["endpoints"][0],
                 "wss://backup.test/device/v1/connect", "wss://reserve.test/device/v1/connect"],
                 "identification_hex": "a500", "serial_chunk_bytes": 512},
@@ -55,6 +58,7 @@ def mocked(route):
             ],
         }
         state["candidate"]=req.post_data_json["config"]
+        state["trial_ip"]=state["candidate"]["network"]["ethernet"]["address"]
         state["job"]=req.headers["idempotency-key"];reply({"job_id":state["job"],"state":"awaiting_confirmation"},202)
     elif path.endswith("/confirm"):
         assert path==f"config/trials/{state['job']}/confirm" and state["role"]=="admin"
@@ -86,6 +90,8 @@ def main():
             page.get_by_role("button",name="Войти").click()
             page.get_by_text("G1-TEST").wait_for()
             assert page.locator("#ports tr").count()==2
+            page.locator("#netmode").select_option("static")
+            page.locator("#ip").fill("192.0.2.20")
             page.get_by_text("Расширенные параметры relay").click()
             page.locator("#secondary").fill("wss://backup.test/device/v1/connect")
             page.locator("#relayBackups").fill("wss://reserve.test/device/v1/connect")
@@ -122,9 +128,11 @@ def main():
             state["offline"]=True
             page.get_by_text("Связь со шлюзом потеряна.",exact=False).wait_for()
             assert confirm.is_disabled() and state["status_reads"]==status_reads
+            assert "IPv4 кандидата 192.0.2.20" in page.locator("#trialState").inner_text()
             state["offline"]=False
             page.reload()
             page.get_by_text("Осталось 42 с.",exact=False).wait_for()
+            page.get_by_text("IPv4 кандидата 192.0.2.20",exact=False).wait_for()
             confirm.click()
             page.get_by_text("Настройки подтверждены. Активная ревизия 1.").wait_for()
             assert state["revision"]==1 and confirm.is_hidden() and submit.is_disabled() and not errors,errors
@@ -135,10 +143,11 @@ def main():
             assert first.locator('[name=eldisSerial]').input_value() == "305419896"
             assert second.locator('[name=port]').input_value() == "rs485"
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), page.evaluate("Array.from(document.querySelectorAll('*')).filter(n=>n.getBoundingClientRect().right>innerWidth).map(n=>[n.tagName,n.id,n.offsetWidth])")
-            state.update(job=ROLLBACK_JOB,trial_state="reverting",remaining=0)
+            state.update(job=ROLLBACK_JOB,trial_state="reverting",remaining=0,trial_ip="192.0.2.30")
             page.get_by_role("button",name="Обновить",exact=True).click()
             page.get_by_text("Устройство восстанавливает прежние настройки.",exact=False).wait_for()
             assert confirm.is_disabled() and page.locator("#cancel").is_disabled()
+            assert "192.0.2.30" not in page.locator("#trialState").inner_text()
             state.update(job=None,last_trial={"job_id":ROLLBACK_JOB,"state":"rolled_back","config_revision":1})
             page.get_by_text("Устройство вернуло прежние настройки. Активная ревизия 1.").wait_for()
             activate=page.locator("#activate")

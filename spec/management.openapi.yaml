@@ -679,6 +679,20 @@ components:
         config_revision: { type: integer, minimum: 1 }
         state: { enum: [applying, awaiting_confirmation, reverting] }
         remaining_seconds: { type: integer, minimum: 0, maximum: 90 }
+        ethernet_reconnect:
+          $ref: '#/components/schemas/EthernetReconnect'
+    EthernetReconnect:
+      description: Способ найти Ethernet-адрес кандидата при изменении адресации.
+      oneOf:
+        - type: object
+          required: [mode]
+          properties:
+            mode: { const: dhcp }
+        - type: object
+          required: [mode, address]
+          properties:
+            mode: { const: static }
+            address: { type: string, format: ipv4 }
     ConfigTrialOutcome:
       type: object
       required: [job_id, config_revision, state]
