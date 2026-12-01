@@ -12,4 +12,3 @@ extern char boot_id[37];
 extern esp_netif_t *ethernet;
 bool trusted_time(void);
 void management_start(void);
-extern bool relay_online;

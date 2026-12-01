@@ -2,6 +2,7 @@ use core::{
     ffi::{c_char, c_void, CStr},
     sync::atomic::{AtomicBool, Ordering},
 };
+use gateway_protocol::{deadline::utc_from_calendar, wss::report::CertificateValidity};
 
 static TIME_TRUSTED: AtomicBool = AtomicBool::new(false);
 
@@ -14,7 +15,45 @@ extern "C" {
     fn identity_clock_floor(floor: &mut i64) -> bool;
     fn identity_store_clock_floor(epoch: i64) -> bool;
     fn identity_set_clock(epoch: i64) -> bool;
+    fn diagnostic_certificates_init();
+    fn diagnostic_certificates(out: &mut [CertificateWindow; 2]);
     fn relay_utc() -> i64;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CertificateWindow {
+    status: i32,
+    not_before: [i32; 6],
+    not_after: [i32; 6],
+}
+
+impl CertificateWindow {
+    fn validity(self, now: Option<i64>) -> CertificateValidity {
+        use CertificateValidity::*;
+        if self.status == 0 {
+            return Missing;
+        }
+        let bounds = utc_from_calendar(self.not_before).zip(utc_from_calendar(self.not_after));
+        let Some((start, end)) = bounds.filter(|&(start, end)| self.status == 1 && end >= start)
+        else {
+            return Invalid;
+        };
+        match now {
+            None => UntrustedClock,
+            Some(now) if now < start => NotYetValid,
+            Some(now) if now > end => Expired,
+            Some(now) if end.saturating_sub(now) <= 30 * 86_400 => Expiring,
+            Some(_) => Valid,
+        }
+    }
+}
+
+pub fn certificate_validity(now: Option<i64>) -> [CertificateValidity; 2] {
+    let mut windows = [CertificateWindow::default(); 2];
+    // The adapter parses the provisioned certificates only at startup.
+    unsafe { diagnostic_certificates(&mut windows) };
+    windows.map(|window| window.validity(now))
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -68,6 +107,7 @@ pub fn start() -> bool {
                 .is_ok_and(gateway_protocol::wss::uuid)
     };
     if provisioned {
+        unsafe { diagnostic_certificates_init() };
         let mut floor = 0;
         let retained = unsafe {
             identity_rtc_retained()
@@ -110,7 +150,8 @@ pub fn set_clock(epoch: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_retained_time;
+    use super::{valid_retained_time, CertificateValidity, CertificateWindow};
+    use gateway_protocol::deadline::parse;
 
     #[test]
     fn retained_time_requires_a_saved_floor_and_excludes_rollback() {
@@ -120,5 +161,38 @@ mod tests {
         assert!(!valid_retained_time(floor - 1, floor));
         assert!(!valid_retained_time(floor, 0));
         assert!(!valid_retained_time(4_102_444_800, floor));
+    }
+
+    #[test]
+    fn certificate_report_uses_utc_boundaries_and_requires_trusted_time() {
+        use CertificateValidity::*;
+        let window = CertificateWindow {
+            status: 1,
+            not_before: [2026, 1, 1, 0, 0, 0],
+            not_after: [2026, 3, 1, 0, 0, 0],
+        };
+        assert_eq!(window.validity(None), UntrustedClock);
+        assert_eq!(window.validity(parse("2025-12-31T23:59:59Z")), NotYetValid);
+        assert_eq!(window.validity(parse("2026-01-01T00:00:00Z")), Valid);
+        assert_eq!(window.validity(parse("2026-01-30T00:00:00Z")), Expiring);
+        assert_eq!(window.validity(parse("2026-03-01T00:00:00Z")), Expiring);
+        assert_eq!(window.validity(parse("2026-03-01T00:00:01Z")), Expired);
+        assert_eq!(CertificateWindow::default().validity(None), Missing);
+        assert_eq!(
+            CertificateWindow {
+                not_after: [2026, 2, 30, 0, 0, 0],
+                ..window
+            }
+            .validity(None),
+            Invalid
+        );
+        assert_eq!(
+            CertificateWindow {
+                status: -1,
+                ..window
+            }
+            .validity(None),
+            Invalid
+        );
     }
 }

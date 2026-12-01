@@ -763,7 +763,10 @@ export interface components {
             uptime_ms: number;
             ethernet_up: boolean;
             relay_online: boolean;
+            relay_position?: number;
             time_trusted: boolean;
+            local_certificate_validity?: components["schemas"]["CertificateValidity"];
+            relay_client_certificate_validity?: components["schemas"]["CertificateValidity"];
             task_count: number;
             free_internal_bytes: number;
             minimum_internal_bytes: number;
@@ -781,6 +784,11 @@ export interface components {
             rs232: components["schemas"]["SupportPort"];
             rs485: components["schemas"]["SupportPort"];
         };
+        /**
+         * @description Состояние срока действия загруженного сертификата по доверенным часам устройства.
+         * @enum {unknown}
+         */
+        CertificateValidity: "missing" | "invalid" | "untrusted_clock" | "not_yet_valid" | "valid" | "expiring" | "expired";
         SupportPort: {
             /** @enum {unknown} */
             state: "disabled" | "idle" | "leased" | "exchanging" | "fault";
@@ -794,6 +802,12 @@ export interface components {
             crc_errors: number;
             /** Format: uint64 */
             overruns: number;
+            /** Format: uint64 */
+            last_rx_ms?: number;
+            /** Format: uint64 */
+            last_tx_ms?: number;
+            /** Format: uint64 */
+            last_modbus_reply_ms?: number;
         };
         DiagnosticEvent: {
             code: string;

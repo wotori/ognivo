@@ -163,6 +163,9 @@ mod tests {
             port.timeouts = u64::MAX;
             port.crc_errors = u64::MAX;
             port.overruns = u64::MAX;
+            port.last_rx_ms = Some(u64::MAX);
+            port.last_tx_ms = Some(u64::MAX);
+            port.last_modbus_reply_ms = Some(u64::MAX);
         }
         let longest = DIAGNOSTIC_CODES
             .iter()

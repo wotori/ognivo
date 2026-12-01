@@ -1,7 +1,10 @@
 mod transport;
 
 use alloc::{ffi::CString, vec::Vec};
-use core::ffi::{c_void, CStr};
+use core::{
+    ffi::{c_void, CStr},
+    sync::atomic::{AtomicU8, Ordering},
+};
 use gateway_core::config::{endpoint, Relay};
 use gateway_protocol::wss::{self, report::Heartbeat, Frame, Welcome, MAX_MESSAGE_BYTES};
 
@@ -35,9 +38,18 @@ impl PacketId {
 }
 
 struct Online;
+static ACTIVE_RELAY_POSITION: AtomicU8 = AtomicU8::new(0);
+
+pub fn active_relay_position() -> Option<u8> {
+    match ACTIVE_RELAY_POSITION.load(Ordering::Acquire) {
+        0 => None,
+        position => Some(position),
+    }
+}
 
 impl Online {
-    fn start() -> Self {
+    fn start(position: u8) -> Self {
+        ACTIVE_RELAY_POSITION.store(position, Ordering::Release);
         unsafe { relay_link_changed(true) };
         Self
     }
@@ -45,6 +57,7 @@ impl Online {
 
 impl Drop for Online {
     fn drop(&mut self) {
+        ACTIVE_RELAY_POSITION.store(0, Ordering::Release);
         unsafe { relay_link_changed(false) };
     }
 }
@@ -100,6 +113,7 @@ fn session(
     relay_host: &CStr,
     configuration_epoch: u32,
     relay: &Relay,
+    relay_position: u8,
 ) -> bool {
     let request = PacketId::new();
     let snapshot = DeviceSnapshot::read();
@@ -132,7 +146,7 @@ fn session(
     if let Some(max) = relay.serial_chunk_bytes {
         config.max_data_chunk_bytes = config.max_data_chunk_bytes.min(usize::from(max));
     }
-    let _online = Online::start();
+    let _online = Online::start(relay_position);
     let channels = Channels::new(config.max_open_channels, config.max_data_chunk_bytes);
     let interval = config.heartbeat_interval_s;
     ActiveSession {
@@ -351,7 +365,14 @@ extern "C" fn task(_: *mut c_void) {
             .and_then(|(host, port)| {
                 let host = CString::new(host).ok()?;
                 let transport = Transport::connect(&host, port)?;
-                Some(session(transport, buffer, &host, epoch, relay))
+                Some(session(
+                    transport,
+                    buffer,
+                    &host,
+                    epoch,
+                    relay,
+                    (slot + 1) as u8,
+                ))
             })
             .unwrap_or(false);
         let mut jitter = [0; 4];
@@ -362,7 +383,19 @@ extern "C" fn task(_: *mut c_void) {
 
 #[cfg(test)]
 mod tests {
-    use super::Retry;
+    use super::{active_relay_position, Online, Retry};
+
+    #[no_mangle]
+    extern "C" fn relay_link_changed(_online: bool) {}
+
+    #[test]
+    fn relay_position_exists_only_during_an_authenticated_session() {
+        assert_eq!(active_relay_position(), None);
+        let online = Online::start(3);
+        assert_eq!(active_relay_position(), Some(3));
+        drop(online);
+        assert_eq!(active_relay_position(), None);
+    }
 
     #[test]
     fn alternates_provisioned_endpoints_and_caps_backoff() {

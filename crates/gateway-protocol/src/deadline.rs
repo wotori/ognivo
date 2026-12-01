@@ -1,4 +1,4 @@
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::{format_description::well_known::Rfc3339, Date, OffsetDateTime};
 
 pub fn parse(text: &str) -> Option<i64> {
     OffsetDateTime::parse(text, &Rfc3339)
@@ -8,6 +8,22 @@ pub fn parse(text: &str) -> Option<i64> {
 
 pub fn is_live(expires_at: i64, now: i64) -> bool {
     matches!(expires_at.checked_sub(now), Some(1..=86_400))
+}
+
+pub fn utc_from_calendar([year, month, day, hour, minute, second]: [i32; 6]) -> Option<i64> {
+    Date::from_calendar_date(
+        year,
+        u8::try_from(month).ok()?.try_into().ok()?,
+        u8::try_from(day).ok()?,
+    )
+    .ok()?
+    .with_hms(
+        u8::try_from(hour).ok()?,
+        u8::try_from(minute).ok()?,
+        u8::try_from(second).ok()?,
+    )
+    .ok()
+    .map(|time| time.assume_utc().unix_timestamp())
 }
 
 #[cfg(test)]

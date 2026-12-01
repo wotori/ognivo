@@ -25,6 +25,9 @@ struct PortSnapshot {
     timeouts: u64,
     errors: u64,
     overruns: u64,
+    last_rx: u64,
+    last_tx: u64,
+    last_modbus_reply: u64,
     enabled: bool,
     busy: bool,
 }
@@ -44,7 +47,6 @@ pub struct DeviceSnapshot {
     psram_free: u32,
     task_count: u32,
     build: [u8; 8],
-    online: bool,
     time_trusted: bool,
     ethernet_up: bool,
 }
@@ -70,6 +72,9 @@ impl PortSnapshot {
             timeouts: self.timeouts,
             crc_errors: self.errors,
             overruns: self.overruns,
+            last_rx_ms: self.last_rx.checked_sub(1),
+            last_tx_ms: self.last_tx.checked_sub(1),
+            last_modbus_reply_ms: self.last_modbus_reply.checked_sub(1),
         }
     }
 }
@@ -92,12 +97,19 @@ impl DeviceSnapshot {
     pub fn support(&self) -> SupportDiagnostics {
         let [rs232, rs485] = self.ports.map(PortSnapshot::support);
         let (telemetry_capacity, telemetry_queued) = crate::telemetry::queue_usage();
+        let relay_position = crate::wss::active_relay_position();
+        let utc = crate::identity::utc();
+        let [local_certificate, relay_client_certificate] =
+            crate::identity::certificate_validity(utc);
         SupportDiagnostics {
             schema_version: 1,
             uptime_ms: (crate::tcp::now() / 1000) as u64,
             ethernet_up: self.ethernet_up,
-            relay_online: self.online,
-            time_trusted: self.time_trusted,
+            relay_online: relay_position.is_some(),
+            relay_position,
+            time_trusted: utc.is_some(),
+            local_certificate_validity: Some(local_certificate),
+            relay_client_certificate_validity: Some(relay_client_certificate),
             task_count: self.task_count,
             free_internal_bytes: self.internal_free,
             minimum_internal_bytes: self.internal_minimum,
@@ -192,7 +204,7 @@ impl DeviceSnapshot {
             fw_version: self.string(self.version),
             build_id: Some(self.build_id()),
             hw_revision: HW_REVISION.into(),
-            link: if self.online {
+            link: if crate::wss::active_relay_position().is_some() {
                 Link::Online
             } else {
                 Link::Offline

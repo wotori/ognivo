@@ -192,7 +192,13 @@ pub struct SupportDiagnostics {
     pub uptime_ms: u64,
     pub ethernet_up: bool,
     pub relay_online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_position: Option<u8>,
     pub time_trusted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_certificate_validity: Option<CertificateValidity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_client_certificate_validity: Option<CertificateValidity>,
     pub task_count: u32,
     pub free_internal_bytes: u32,
     pub minimum_internal_bytes: u32,
@@ -221,6 +227,18 @@ pub enum SupportSlot {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificateValidity {
+    Missing,
+    Invalid,
+    UntrustedClock,
+    NotYetValid,
+    Valid,
+    Expiring,
+    Expired,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SupportPort {
     pub state: PortState,
@@ -229,6 +247,12 @@ pub struct SupportPort {
     pub timeouts: u64,
     pub crc_errors: u64,
     pub overruns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_rx_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tx_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modbus_reply_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

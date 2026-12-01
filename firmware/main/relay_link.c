@@ -12,8 +12,6 @@ typedef struct {
     esp_transport_handle_t tls, websocket;
 } relay_handles_t;
 
-bool relay_online;
-
 bool relay_ethernet_ready(void)
 {
     esp_netif_ip_info_t ip;
@@ -30,7 +28,6 @@ bool relay_send_text(esp_transport_handle_t ws, const uint8_t *bytes, size_t siz
 
 void relay_link_changed(bool online)
 {
-    __atomic_store_n(&relay_online, online, __ATOMIC_RELEASE);
     diag_event(online ? DIAG_RELAY_UP : DIAG_RELAY_DOWN, online);
     if (online) ESP_LOGI("relay", "authenticated session established");
 }

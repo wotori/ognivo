@@ -247,8 +247,11 @@ impl Channels {
         let bytes = &bytes[..count];
         let mut response = [0; 256];
         let count = match (index, data.profile_id) {
-            (1, Some("modbus.read")) if modbus::allowed_read(bytes) => {
-                serial_io::rtu(port(index), bytes, &mut response).unwrap_or(0)
+            (1, Some("modbus.read")) => {
+                let request = modbus::permitted_read(bytes).ok_or("profile_denied")?;
+                let count = serial_io::rtu(port(index), bytes, &mut response).unwrap_or(0);
+                let _ = modbus::record_reply(request.reply(&response[..count]));
+                count
             }
             (0, Some("rs232.idle")) => {
                 let mut count = 0;

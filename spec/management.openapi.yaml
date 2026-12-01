@@ -1014,7 +1014,10 @@ components:
         uptime_ms: { type: integer, format: uint64, minimum: 0 }
         ethernet_up: { type: boolean }
         relay_online: { type: boolean }
+        relay_position: { type: integer, minimum: 1, maximum: 9 }
         time_trusted: { type: boolean }
+        local_certificate_validity: { $ref: '#/components/schemas/CertificateValidity' }
+        relay_client_certificate_validity: { $ref: '#/components/schemas/CertificateValidity' }
         task_count: { type: integer, minimum: 0 }
         free_internal_bytes: { type: integer, minimum: 0 }
         minimum_internal_bytes: { type: integer, minimum: 0 }
@@ -1028,6 +1031,9 @@ components:
         dropped_measurements: { type: integer, minimum: 0 }
         rs232: { $ref: '#/components/schemas/SupportPort' }
         rs485: { $ref: '#/components/schemas/SupportPort' }
+    CertificateValidity:
+      description: Состояние срока действия загруженного сертификата по доверенным часам устройства.
+      enum: [missing, invalid, untrusted_clock, not_yet_valid, valid, expiring, expired]
     SupportPort:
       type: object
       additionalProperties: false
@@ -1039,6 +1045,9 @@ components:
         timeouts: { type: integer, format: uint64, minimum: 0 }
         crc_errors: { type: integer, format: uint64, minimum: 0 }
         overruns: { type: integer, format: uint64, minimum: 0 }
+        last_rx_ms: { type: integer, format: uint64, minimum: 0 }
+        last_tx_ms: { type: integer, format: uint64, minimum: 0 }
+        last_modbus_reply_ms: { type: integer, format: uint64, minimum: 0 }
     DiagnosticEvent:
       type: object
       required: [code, level, monotonic_ms]

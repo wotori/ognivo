@@ -4,7 +4,10 @@
     "uptime_ms": 41000,
     "ethernet_up": true,
     "relay_online": true,
+    "relay_position": 2,
     "time_trusted": true,
+    "local_certificate_validity": "valid",
+    "relay_client_certificate_validity": "expiring",
     "task_count": 15,
     "free_internal_bytes": 53120,
     "minimum_internal_bytes": 44028,
@@ -16,8 +19,8 @@
     "telemetry_capacity": 96,
     "telemetry_queued": 3,
     "dropped_measurements": 1,
-    "rs232": {"state": "idle", "rx_bytes": 8, "tx_bytes": 9, "timeouts": 0, "crc_errors": 0, "overruns": 0},
-    "rs485": {"state": "leased", "rx_bytes": 18, "tx_bytes": 19, "timeouts": 1, "crc_errors": 1, "overruns": 0}
+    "rs232": {"state": "idle", "rx_bytes": 8, "tx_bytes": 9, "timeouts": 0, "crc_errors": 0, "overruns": 0, "last_rx_ms": 1200, "last_tx_ms": 1020},
+    "rs485": {"state": "leased", "rx_bytes": 18, "tx_bytes": 19, "timeouts": 1, "crc_errors": 1, "overruns": 0, "last_rx_ms": 1450, "last_tx_ms": 1350, "last_modbus_reply_ms": 1452}
   },
   "events": [{"code": "ota", "level": "warning", "monotonic_ms": 250}]
 }

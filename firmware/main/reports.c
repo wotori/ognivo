@@ -7,7 +7,45 @@
 #include "ports.h"
 #include "settings.h"
 #include "spool.h"
+#include "mbedtls/x509_crt.h"
 #include <string.h>
+
+typedef struct {
+    int32_t status;
+    int32_t not_before[6], not_after[6];
+} diagnostic_certificate_t;
+
+static diagnostic_certificate_t certificates[2];
+
+static void copy_date(int32_t out[6], const mbedtls_x509_time *time)
+{
+    const int32_t values[] = {time->year, time->mon, time->day, time->hour, time->min, time->sec};
+    memcpy(out, values, sizeof(values));
+}
+
+static void read_certificate(const char *pem, diagnostic_certificate_t *out)
+{
+    if (!pem[0]) return;
+    mbedtls_x509_crt chain;
+    mbedtls_x509_crt_init(&chain);
+    out->status = mbedtls_x509_crt_parse(&chain, (const uint8_t *)pem, strlen(pem) + 1) == 0 ? 1 : -1;
+    if (out->status == 1) {
+        copy_date(out->not_before, &chain.valid_from);
+        copy_date(out->not_after, &chain.valid_to);
+    }
+    mbedtls_x509_crt_free(&chain);
+}
+
+void diagnostic_certificates_init(void)
+{
+    read_certificate(unit.local_cert, &certificates[0]);
+    read_certificate(unit.client_cert, &certificates[1]);
+}
+
+void diagnostic_certificates(diagnostic_certificate_t out[2])
+{
+    memcpy(out, certificates, sizeof(certificates));
+}
 
 typedef struct {
     port_stats_t counters;
@@ -20,7 +58,7 @@ typedef struct {
     port_snapshot_t ports[2];
     uint32_t revision, dropped, internal_free, internal_minimum, psram_free, task_count;
     uint8_t build[8];
-    bool online, time_trusted, ethernet_up;
+    bool time_trusted, ethernet_up;
 } device_snapshot_t;
 
 void device_snapshot(device_snapshot_t *out)
@@ -37,7 +75,6 @@ void device_snapshot(device_snapshot_t *out)
         .internal_minimum = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         .psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         .task_count = uxTaskGetNumberOfTasks(),
-        .online = __atomic_load_n(&relay_online, __ATOMIC_ACQUIRE),
         .time_trusted = trusted_time(),
         .ethernet_up = ethernet && esp_netif_is_netif_up(ethernet),
     };

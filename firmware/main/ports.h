@@ -2,10 +2,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
-typedef struct { uint64_t rx, tx, timeouts, errors, overruns; } port_stats_t;
+typedef struct {
+    uint64_t rx, tx, timeouts, errors, overruns;
+    uint64_t last_rx, last_tx, last_modbus_reply;
+} port_stats_t;
 void ports_install_driver(int port);
 void ports_init(void);
 void port_crc_error(int p);
+void port_modbus_reply(int p);
 bool port_busy(int p);
 void port_release(int port);
 int port_read(int port, void *buf, size_t cap, unsigned ms);

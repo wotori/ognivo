@@ -31,6 +31,30 @@ static void monitor_uart(void *arg){
     }
 }
 void port_crc_error(int p){COUNT(p,errors,1);}
+
+static uint64_t diagnostic_stamp(void)
+{
+    // Zero means no completed I/O since boot.
+    return 1 + (uint64_t)(esp_timer_get_time() / 1000);
+}
+
+void port_modbus_reply(int p)
+{
+    uint64_t stamp = diagnostic_stamp();
+    portENTER_CRITICAL(&stats_lock);
+    stats[p].last_modbus_reply = stamp;
+    portEXIT_CRITICAL(&stats_lock);
+}
+
+static void count_read(int p, int received)
+{
+    uint64_t stamp = diagnostic_stamp();
+    portENTER_CRITICAL(&stats_lock);
+    stats[p].rx += received;
+    stats[p].last_rx = stamp;
+    portEXIT_CRITICAL(&stats_lock);
+}
+
 bool port_busy(int p){return lock[p] && xSemaphoreGetMutexHolder(lock[p])!=NULL;}
 port_stats_t port_stats(int p)
 {
@@ -66,9 +90,16 @@ static int write_uart(int p, const uint8_t *data, size_t size, const line_t *lin
     if (!ognivo_port_write_fits(line, size)) return -1;
     // Let the SDK refill the FIFO from its interrupt to keep RTU frames contiguous.
     int sent = uart_write_bytes(p, data, size);
-    if (sent > 0) COUNT(p, tx, sent);
     esp_err_t drained = uart_wait_tx_done(p, pdMS_TO_TICKS(5000));
-    return sent == (int)size && drained == ESP_OK ? sent : -1;
+    bool completed = sent == (int)size && drained == ESP_OK;
+    if (sent > 0) {
+        uint64_t stamp = completed ? diagnostic_stamp() : 0;
+        portENTER_CRITICAL(&stats_lock);
+        stats[p].tx += sent;
+        if (stamp) stats[p].last_tx = stamp;
+        portEXIT_CRITICAL(&stats_lock);
+    }
+    return completed ? sent : -1;
 }
 
 static int configure_uart(int p, port_worker_t *worker, const line_t *line)
@@ -92,7 +123,7 @@ static void uart_worker(void *arg)
         switch(request->operation) {
             case IO_READ:
                 result=uart_read_bytes(p,request->read,request->size,pdMS_TO_TICKS(request->wait_ms));
-                if (result>0) COUNT(p,rx,result);
+                if (result > 0) count_read(p, result);
                 break;
             case IO_WRITE:
                 result=write_uart(p,request->write,request->size,&worker->line);
