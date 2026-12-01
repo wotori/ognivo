@@ -76,16 +76,6 @@ pub fn tcp_reply(data: &[u8], out: &mut [u8; MAX_TCP]) -> Option<usize> {
 }
 
 pub fn permitted_read(bytes: &[u8]) -> Option<Read> {
-    let &[unit, function, first_hi, first_lo, count_hi, count_lo, _, _] = bytes else {
-        return None;
-    };
-    let request = Read::checked(
-        unit,
-        function,
-        u16::from_be_bytes([first_hi, first_lo]),
-        u16::from_be_bytes([count_hi, count_lo]),
-    )
-    .ok()?;
-    (permitted_read_range(&request) && modbus::crc16(&bytes[..6]).to_le_bytes() == bytes[6..])
-        .then_some(request)
+    let request = Read::from_rtu(bytes).ok()?;
+    permitted_read_range(&request).then_some(request)
 }

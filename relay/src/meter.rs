@@ -7,7 +7,10 @@ use axum::{
     Json,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use gateway_protocol::modbus::{tcp_reply, Read, MAX_TCP};
+use gateway_protocol::{
+    modbus::{tcp_reply, Read, MAX_TCP},
+    wss::Port,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -46,37 +49,79 @@ async fn request(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Exchange {
-    data_b64: String,
+    pub(crate) data_b64: String,
 }
+pub(crate) fn port_name(port: Port) -> &'static str {
+    match port {
+        Port::Rs232 => "rs232",
+        Port::Rs485 => "rs485",
+    }
+}
+
+fn exchange_scope(port: Port) -> &'static str {
+    match port {
+        Port::Rs232 => "gateway.serial.exchange",
+        Port::Rs485 => "gateway.meter.read",
+    }
+}
+
+pub(crate) fn decode(payload: &str) -> Result<Vec<u8>, Denied> {
+    STANDARD
+        .decode(payload)
+        .map_err(|_| Denied(422, "invalid_base64"))
+}
+
 pub async fn exchange(
     State(f): State<Arc<Fleet>>,
     Path((id, port)): Path<(Uuid, String)>,
     h: HeaderMap,
     Json(input): Json<Exchange>,
 ) -> Result<Response, Denied> {
-    f.authorize(
-        &h,
-        id,
-        if port == "rs485" {
-            "gateway.meter.read"
-        } else {
-            "gateway.serial.exchange"
-        },
-    )?;
-    let data = STANDARD
-        .decode(&input.data_b64)
-        .map_err(|_| Denied(422, "invalid_base64"))?;
-    let (wire, request_meta, profile) = match port.as_str() {
-        "rs485" => {
+    let port = match port.as_str() {
+        "rs232" => Some(Port::Rs232),
+        "rs485" => Some(Port::Rs485),
+        _ => None,
+    };
+    f.authorize(&h, id, exchange_scope(port.unwrap_or(Port::Rs232)))?;
+    let port = port.ok_or(Denied(422, "unsupported_port_or_size"))?;
+    let data = decode(&input.data_b64)?;
+    let (wire, request_meta) = match port {
+        Port::Rs485 => {
             let (tid, read) =
                 Read::from_tcp(&data).map_err(|_| Denied(422, "invalid_read_request"))?;
             if read.unit != 1 {
                 return Err(Denied(403, "unit_not_permitted"));
             }
-            (read.rtu().to_vec(), Some((tid, read)), "modbus.read")
+            (read.rtu().to_vec(), Some((tid, read)))
         }
-        "rs232" if !data.is_empty() && data.len() <= 256 => (data, None, "rs232.idle"),
-        _ => return Err(Denied(422, "unsupported_port_or_size")),
+        Port::Rs232 if !data.is_empty() && data.len() <= 256 => (data, None),
+        Port::Rs232 => return Err(Denied(422, "unsupported_port_or_size")),
+    };
+    let bytes = wire_exchange(&f, id, port, &wire)
+        .await?
+        .ok_or(Denied(502, "unknown_outcome"))?;
+    let response = if let Some((tid, req)) = request_meta {
+        let verified = req
+            .reply(&bytes)
+            .map_err(|_| Denied(502, "invalid_rtu_reply"))?;
+        let mut out = [0; MAX_TCP];
+        let n = tcp_reply(tid, verified, &mut out).map_err(|_| Denied(502, "invalid_mbap"))?;
+        out[..n].to_vec()
+    } else {
+        bytes
+    };
+    Ok(Json(json!({"data_b64":STANDARD.encode(response)})).into_response())
+}
+
+pub(crate) async fn wire_exchange(
+    f: &Fleet,
+    id: Uuid,
+    port: Port,
+    wire: &[u8],
+) -> Result<Option<Vec<u8>>, Denied> {
+    let profile = match port {
+        Port::Rs232 => "rs232.idle",
+        Port::Rs485 => "modbus.read",
     };
     let tx = {
         let sessions = f.sessions.lock().unwrap();
@@ -90,7 +135,7 @@ pub async fn exchange(
     let opened = request(
         &tx,
         "serial.open",
-        json!({"port_id":port,"mode":"exchange","channel_id":channel,"lease_ms":8000}),
+        json!({"port_id":port_name(port),"mode":"exchange","channel_id":channel,"lease_ms":8000}),
     )
     .await?;
     if opened["type"] != "serial.opened" || opened["body"]["channel_id"] != channel {
@@ -103,27 +148,24 @@ pub async fn exchange(
     )
     .await;
     let _ = request(&tx, "serial.close", json!({"channel_id":channel})).await;
-    let r = reply?;
-    if r["type"] != "serial.result"
-        || r["body"]["channel_id"] != channel
-        || r["body"]["status"] != "ok"
-    {
-        return Err(Denied(502, "unknown_outcome"));
+    let received = reply?;
+    if received["type"] != "serial.result" || received["body"]["channel_id"] != channel {
+        return Err(Denied(502, "invalid_serial_reply"));
     }
-    let bytes = STANDARD
-        .decode(r["body"]["data_b64"].as_str().unwrap_or(""))
-        .map_err(|_| Denied(502, "invalid_serial_reply"))?;
-    let response = if let Some((tid, req)) = request_meta {
-        let verified = req
-            .reply(&bytes)
-            .map_err(|_| Denied(502, "invalid_rtu_reply"))?;
-        let mut out = [0; MAX_TCP];
-        let n = tcp_reply(tid, verified, &mut out).map_err(|_| Denied(502, "invalid_mbap"))?;
-        out[..n].to_vec()
-    } else {
-        bytes
-    };
-    Ok(Json(json!({"data_b64":STANDARD.encode(response)})).into_response())
+    let body = &received["body"];
+    if body["status"] == "unknown_outcome" {
+        return Ok(None);
+    }
+    if body["status"] != "ok" {
+        return Err(Denied(502, "invalid_serial_reply"));
+    }
+    let bytes = body["data_b64"]
+        .as_str()
+        .filter(|data| !data.is_empty())
+        .and_then(|data| STANDARD.decode(data).ok())
+        .filter(|data| (1..=256).contains(&data.len()))
+        .ok_or(Denied(502, "invalid_serial_reply"))?;
+    Ok(Some(bytes))
 }
 
 pub async fn stream(

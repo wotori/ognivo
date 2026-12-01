@@ -33,6 +33,7 @@ use tokio_rustls::rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use uuid::Uuid;
 
 mod enrollment;
+mod meteor;
 mod ownership;
 mod rollout;
 mod rotation;
@@ -89,6 +90,8 @@ pub struct Options {
     listen: SocketAddr,
     database: String,
     relay_node: Option<String>,
+    #[serde(default)]
+    meteor_lines: Vec<meteor::Binding>,
     issuer: String,
     audience: String,
     issuer_public_pem: String,
@@ -139,6 +142,7 @@ pub struct Fleet {
     pub(crate) sessions: crate::Sessions,
     db: Mutex<Connection>,
     node: String,
+    meteor_lines: meteor::Lines,
     key: DecodingKey,
     validation: Validation,
     devices: HashMap<Uuid, (String, String)>,
@@ -174,18 +178,26 @@ fn parse(value: &str) -> Result<Value, Denied> {
     serde_json::from_str(value).map_err(|_| Denied(503, "storage"))
 }
 impl Fleet {
-    fn claims(&self, h: &HeaderMap, scope: &str) -> Result<Claims, Denied> {
+    fn authenticated(&self, h: &HeaderMap) -> Result<Claims, Denied> {
         let token = header(h, "authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(Denied(401, "access_token_required"))?;
         let c = jsonwebtoken::decode::<Claims>(token, &self.key, &self.validation)
             .map_err(|_| Denied(401, "invalid_token"))?
             .claims;
-        if c.sub.is_empty() || c.organization.is_empty() || !c.has_scope(scope) {
+        if c.sub.is_empty() || c.organization.is_empty() {
             return Err(Denied(403, "insufficient_scope"));
         }
         Ok(c)
     }
+    fn claims(&self, h: &HeaderMap, scope: &str) -> Result<Claims, Denied> {
+        let claims = self.authenticated(h)?;
+        if !claims.has_scope(scope) {
+            return Err(Denied(403, "insufficient_scope"));
+        }
+        Ok(claims)
+    }
+
     pub(crate) fn browser_operator(
         &self,
         bearer: &axum::http::HeaderValue,
@@ -1095,6 +1107,7 @@ pub async fn start(
             )?;
         }
     }
+    let meteor_lines = meteor::load(opts.meteor_lines, &devices)?;
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
     validation.set_audience(&[opts.audience]);
@@ -1144,6 +1157,7 @@ pub async fn start(
             .then_some(enrollment::Enrollment { registry, verifier }),
         db: Mutex::new(db),
         node,
+        meteor_lines,
         validation,
         key: DecodingKey::from_rsa_pem(&fs::read(opts.issuer_public_pem)?)?,
     });
@@ -1189,6 +1203,7 @@ pub async fn start(
             post(crate::meter::exchange),
         )
         .route("/device/v1/releases/{release}/image", get(download))
+        .merge(meteor::routes())
         .merge(if opts.enrollment_enabled {
             enrollment::device_routes()
         } else {

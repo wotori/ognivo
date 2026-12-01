@@ -912,6 +912,52 @@ paths:
             application/json:
               schema: *exchangeData
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/meteor/lines/{deviceImei}/{customId}:
+    servers: *fleet
+    parameters: &meteorRoute
+      - name: deviceImei
+        in: path
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 32 }
+      - name: customId
+        in: path
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 64 }
+      - name: is_server_mode
+        in: query
+        schema: { type: boolean, default: false }
+    get:
+      tags: [Fleet]
+      operationId: getMeteorLine
+      description: Состояние шлюза и порта из последнего отчёта. Привязка определяется организацией токена и зарегистрированным маршрутом METEOR. Требует права той же линии, что и обмен.
+      security: *fleetAccess
+      responses:
+        '200':
+          description: Состояние зарегистрированной линии шлюза.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeteorLineStatus' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/meteor/lines/{deviceImei}/{customId}/exchange:
+    servers: *fleet
+    parameters: *meteorRoute
+    post:
+      tags: [Fleet]
+      operationId: exchangeMeteorLine
+      description: Прозрачный обмен RS232 требует gateway.meteor.serial.exchange. RS485 принимает кадр Modbus RTU с CRC для чтения зарегистрированного Unit ID и требует gateway.meteor.modbus.read.
+      security: *fleetAccess
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: *exchangeData
+      responses:
+        '200':
+          description: Ответ прибора или неподтверждённый исход последовательного обмена.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeteorExchangeResult' }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/devices/{deviceId}/ports/{port}/stream:
     servers: *fleet
     parameters:
@@ -1040,6 +1086,26 @@ components:
               code: { type: string }
               detail: { type: string }
   schemas:
+    MeteorLineStatus:
+      type: object
+      required: [gateway_id, gateway_link, gateway_observed_at, port, port_state, unit_id]
+      properties:
+        gateway_id: { type: string, format: uuid }
+        gateway_link: { enum: [online, offline, connecting, maintenance] }
+        gateway_observed_at: { type: [string, 'null'], format: date-time }
+        port: { enum: [rs232, rs485] }
+        port_state: { enum: [idle, leased, disabled, exchanging, fault, null] }
+        unit_id: { type: [integer, 'null'], minimum: 1, maximum: 247 }
+    MeteorExchangeResult:
+      type: object
+      required: [outcome, data_b64]
+      oneOf:
+        - properties:
+            outcome: { const: reply }
+            data_b64: { type: string, contentEncoding: base64, minLength: 4, maxLength: 344 }
+        - properties:
+            outcome: { const: unknown_outcome }
+            data_b64: { type: 'null' }
     DeviceRotationProgress:
       type: object
       required: [rotation_id, state, expires_at]

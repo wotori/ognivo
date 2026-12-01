@@ -90,6 +90,20 @@ impl Read {
             )?,
         ))
     }
+    pub fn from_rtu(data: &[u8]) -> Result<Self, Error> {
+        let [unit, function, first_hi, first_lo, count_hi, count_lo, crc_lo, crc_hi] = data else {
+            return Err(Error::Length);
+        };
+        if crc16(&data[..6]).to_le_bytes() != [*crc_lo, *crc_hi] {
+            return Err(Error::Crc);
+        }
+        Self::checked(
+            *unit,
+            *function,
+            u16::from_be_bytes([*first_hi, *first_lo]),
+            u16::from_be_bytes([*count_hi, *count_lo]),
+        )
+    }
     pub fn rtu(&self) -> [u8; 8] {
         let mut msg = [self.unit, self.function, 0, 0, 0, 0, 0, 0];
         msg[2..4].copy_from_slice(&self.first.to_be_bytes());
@@ -170,6 +184,10 @@ mod tests {
     fn fixture_and_negative_temperature() {
         assert_eq!(crc16(b"123456789"), 0x4b37);
         assert_eq!(SHT30.rtu(), [1, 4, 0, 0, 0, 2, 0x71, 0xcb]);
+        let mut request = SHT30.rtu();
+        assert_eq!(Read::from_rtu(&request), Ok(SHT30));
+        request[7] ^= 1;
+        assert_eq!(Read::from_rtu(&request), Err(Error::Crc));
         let mut r = [1, 4, 4, 0x27, 0x21, 0x02, 0x18, 0, 0];
         let crc = crc16(&r[..7]);
         r[7..].copy_from_slice(&crc.to_le_bytes());

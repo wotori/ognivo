@@ -759,6 +759,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/meteor/lines/{deviceImei}/{customId}": {
+        parameters: {
+            query?: {
+                is_server_mode?: boolean;
+            };
+            header?: never;
+            path: {
+                deviceImei: string;
+                customId: string;
+            };
+            cookie?: never;
+        };
+        /** @description Состояние шлюза и порта из последнего отчёта. Привязка определяется организацией токена и зарегистрированным маршрутом METEOR. Требует права той же линии, что и обмен. */
+        get: operations["getMeteorLine"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/meteor/lines/{deviceImei}/{customId}/exchange": {
+        parameters: {
+            query?: {
+                is_server_mode?: boolean;
+            };
+            header?: never;
+            path: {
+                deviceImei: string;
+                customId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Прозрачный обмен RS232 требует gateway.meteor.serial.exchange. RS485 принимает кадр Modbus RTU с CRC для чтения зарегистрированного Unit ID и требует gateway.meteor.modbus.read. */
+        post: operations["exchangeMeteorLine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/devices/{deviceId}/ports/{port}/stream": {
         parameters: {
             query?: never;
@@ -786,6 +830,28 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        MeteorLineStatus: {
+            /** Format: uuid */
+            gateway_id: string;
+            /** @enum {unknown} */
+            gateway_link: "online" | "offline" | "connecting" | "maintenance";
+            /** Format: date-time */
+            gateway_observed_at: string | null;
+            /** @enum {unknown} */
+            port: "rs232" | "rs485";
+            /** @enum {unknown} */
+            port_state: "idle" | "leased" | "disabled" | "exchanging" | "fault" | null;
+            unit_id: number | null;
+        };
+        MeteorExchangeResult: {
+            /** @constant */
+            outcome?: "reply";
+            data_b64?: string;
+        } | {
+            /** @constant */
+            outcome?: "unknown_outcome";
+            data_b64?: null;
+        };
         DeviceRotationProgress: {
             /** Format: uuid */
             rotation_id: string;
@@ -2443,6 +2509,64 @@ export interface operations {
                     "application/json": {
                         data_b64: string;
                     };
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getMeteorLine: {
+        parameters: {
+            query?: {
+                is_server_mode?: boolean;
+            };
+            header?: never;
+            path: {
+                deviceImei: string;
+                customId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Состояние зарегистрированной линии шлюза. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MeteorLineStatus"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    exchangeMeteorLine: {
+        parameters: {
+            query?: {
+                is_server_mode?: boolean;
+            };
+            header?: never;
+            path: {
+                deviceImei: string;
+                customId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    data_b64: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Ответ прибора или неподтверждённый исход последовательного обмена. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MeteorExchangeResult"];
                 };
             };
             default: components["responses"]["Error"];
