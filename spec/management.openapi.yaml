@@ -362,6 +362,29 @@ paths:
       responses:
         '202': { $ref: '#/components/responses/JobAccepted' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/devices/{deviceId}/releases:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    get:
+      tags: [Fleet]
+      operationId: listDeviceFirmwareReleases
+      summary: Получить проверенные релизы для аппаратной ревизии устройства
+      description: Требует право обновления. Каталог пуст без ключа проверки релизов или отчёта об аппаратной ревизии.
+      security: *fleetAccess
+      responses:
+        '200':
+          description: Метаданные совместимых подписанных релизов.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/FirmwareManifest' }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/devices/{deviceId}/updates:
     servers: *fleet
     parameters:
