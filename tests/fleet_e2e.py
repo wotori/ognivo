@@ -16,7 +16,8 @@ import urllib.request
 import uuid
 
 from cryptography.hazmat.primitives import hashes,serialization
-from cryptography.hazmat.primitives.asymmetric import rsa,padding
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
@@ -113,19 +114,44 @@ async def exercise(tmp):
     version=(Path(__file__).resolve().parents[1]/"VERSION").read_text().strip()
     image=Path(__file__).resolve().parents[1]/"dist"/f"ognivo-puls-g1-{version}-app.bin"
     release_id=f"ognivo-puls-g1-{version}";manifest=tmp/"release.jws"
-    manifest.write_bytes(sign(image.read_bytes(),version,serialization.load_pem_private_key((d/"release.key").read_bytes(),password=None)))
+    release_key = serialization.load_pem_private_key((d/"release.key").read_bytes(), password=None)
+    release_public = tmp/"release-public.pem"
+    release_public.write_bytes(release_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    token = sign(image.read_bytes(), version, release_key)
+    manifest.write_bytes(token)
+    header, payload, _ = token.split(b".")
+    metadata = json.loads(base64.urlsafe_b64decode(payload + b"=="))
+
+    def alternative_release(id, signing_key, **changed_metadata):
+        claims = metadata | {"release_id": id} | changed_metadata
+        message = header + b"." + segment(json.dumps(claims, separators=(",", ":")).encode())
+        r, s = decode_dss_signature(signing_key.sign(message, ec.ECDSA(hashes.SHA256())))
+        manifest_path = tmp/f"{id}.jws"
+        manifest_path.write_bytes(message + b"." + segment(r.to_bytes(32, "big") + s.to_bytes(32, "big")))
+        return {"image": str(image), "manifest": str(manifest_path)}
     # Start from the deployed jobs schema to exercise its additive migration.
     with sqlite3.connect(tmp / "fleet.db") as db:
         db.execute("""CREATE TABLE jobs(device TEXT NOT NULL,id TEXT NOT NULL,wire TEXT,
             kind TEXT,actor TEXT,original TEXT,request TEXT,state TEXT,expires INTEGER,
             result TEXT,PRIMARY KEY(device,id))""")
-    options=tmp/"fleet.json";options.write_text(json.dumps({"database":str(tmp/"fleet.db"),"listen":"127.0.0.1:0",
-       "issuer":"bench","audience":"fleet","issuer_public_pem":str(public),"releases":{release_id:{"image":str(image),"manifest":str(manifest)}}}))
+    options=tmp/"fleet.json"
+    fleet_options = {"database": str(tmp/"fleet.db"), "listen": "127.0.0.1:0", "issuer": "bench",
+                     "audience": "fleet", "issuer_public_pem": str(public), "release_public_pem": str(release_public),
+                     "releases": {
+                         release_id: {"image": str(image), "manifest": str(manifest)},
+                         "bad-sig": alternative_release("bad-sig", ec.generate_private_key(ec.SECP256R1())),
+                         "bad-digest": alternative_release("bad-digest", release_key, sha256="0" * 64),
+                     }}
+    options.write_text(json.dumps(fleet_options))
     cmd=[sys.argv[1],"127.0.0.1:0",d/"relay.pem",d/"relay.key",d/"ca.pem",d/"registry.json"]
     def start():
         p=subprocess.Popen(cmd,stderr=subprocess.PIPE,text=True,env=os.environ|{"OGNIVO_FLEET_CONFIG":str(options)})
-        fleet=p.stderr.readline().strip().split();wss=p.stderr.readline().strip().split()
-        assert fleet[0]=="fleet" and wss[0]=="listening",(fleet,wss)
+        line = p.stderr.readline()
+        while line.startswith("release "):
+            line = p.stderr.readline()
+        fleet=line.strip().split();wss=p.stderr.readline().strip().split()
+        assert fleet[:1]==["fleet"] and wss[:1]==["listening"],(fleet,wss)
         return p,"https://"+fleet[1]+"/api/v1/devices","wss://"+wss[1]+"/device/v1/connect"
     p,url,wsurl=start()
     user=jwt(issuer,"bench","gateway.read gateway.configure gateway.diagnose")
@@ -143,6 +169,11 @@ async def exercise(tmp):
         assert http("GET","",token=jwt(issuer,"other","gateway.read"))[1]["items"]==[]
         assert http("GET","/"+device,token=jwt(issuer,"other","gateway.read"))[0]==404
         assert http("GET","",token=jwt(issuer,"bench","gateway.read",-60))[0]==401
+        release_path = f"/{device}/releases"
+        update_token = jwt(issuer, "bench", "gateway.update")
+        assert http("GET", release_path)[0] == 403
+        assert http("GET", release_path, token=jwt(issuer, "other", "gateway.update"))[0] == 404
+        assert http("GET", release_path, token=update_token) == (200, {"items": []})
         config={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy":"mtls","endpoints":["wss://relay.test/device/v1/connect"]},
                 "ports":{p:{"mode":m,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p,m in [("rs232","raw"),("rs485","modbus_gateway")]}}
         config["relay"].update(
@@ -174,7 +205,7 @@ async def exercise(tmp):
             welcome = json.loads(await ws.recv())
             assert welcome["body"]["max_data_chunk_bytes"] == 256
             sid = welcome["session_id"]
-            reported=http("GET","/"+device)[1]
+            reported=http("GET","/"+device)[1] | {"hw_revision": "bench-1"}
             await ws.send(json.dumps(env("heartbeat",{"status":reported,"config":{"active_revision":0,"active_config":config}})|{"session_id":sid}))
             assert json.loads(await ws.recv())["type"]=="status"
             command=json.loads(await asyncio.wait_for(ws.recv(),4));assert command["id"]==key and command["body"]["desired_revision"]==1
@@ -205,6 +236,11 @@ async def exercise(tmp):
                 await ws.send(json.dumps(packet));ack=json.loads(await ws.recv())
                 assert ack["type"]=="telemetry.ack" and ack["reply_to"]==packet["id"] and ack["body"]["record_ids"]==[record["record_id"]]
             with sqlite3.connect(tmp/"fleet.db") as db:assert db.execute("SELECT COUNT(*) FROM measurements").fetchone()[0]==1
+            assert http("GET", release_path, token=update_token) == (200, {"items": [metadata]})
+            await ws.send(json.dumps(env("heartbeat", {"status": reported | {"hw_revision": "unknown"}})
+                                     | {"session_id": sid}))
+            assert json.loads(await ws.recv())["type"] == "status"
+            assert http("GET", release_path, token=update_token) == (200, {"items": []})
             update=str(uuid.uuid4());up={"Idempotency-Key":update}
             update_body={"release_id":release_id,"expires_at":body["expires_at"]}
             assert http("POST","/"+device+"/updates",update_body,extra=up)[0]==403
@@ -427,9 +463,18 @@ async def exercise(tmp):
                 await reply(reverted, "failed", 3)
                 await observe(2, another, last_trial=result)
                 assert job(reverted) == {"job_id": reverted, "kind": "config", "state": state, "config_revision": 3}
+
+        # Existing deployments without the catalogue key can still request a known release by ID.
+        p.terminate();p.wait(4)
+        fleet_options.pop("release_public_pem")
+        options.write_text(json.dumps(fleet_options))
+        p,url,wsurl=start()
+        assert http("GET", release_path, token=update_token) == (200, {"items": []})
+        assert http("POST", f"/{device}/updates", update_body, update_token,
+                    {"Idempotency-Key": str(uuid.uuid4())})[0] == 202
     finally:
         p.terminate();p.wait(4)
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as d:asyncio.run(exercise(Path(d)))
-    print("Fleet HTTPS/WSS, JWT, tenant permissions, raw stream, revision, OTA, diagnostics and durable replay passed")
+    print("Fleet HTTPS/WSS, JWT, tenant permissions, raw stream, config trials, OTA, diagnostics, job history, release catalogue and durable replay passed")

@@ -7,7 +7,9 @@ use axum::{
     Json, Router,
 };
 use axum_server::tls_rustls::RustlsConfig;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use gateway_core::config::Config;
+use gateway_protocol::manifest;
 use gateway_protocol::wss::{
     self,
     report::{
@@ -26,13 +28,51 @@ use std::{
     sync::{Arc, Mutex},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use tokio_rustls::rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct Artifact {
     manifest: String,
     image: axum::body::Bytes,
+    metadata: Option<ReleaseMetadata>,
 }
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ReleaseMetadata {
+    release_id: String,
+    model: String,
+    hw_revisions: Vec<String>,
+    version: String,
+    channel: String,
+    image_size: u32,
+    sha256: String,
+    secure_version: u32,
+}
+
+impl ReleaseMetadata {
+    fn verified(id: &str, jws: &str, image: &[u8], key: &DecodingKey) -> Option<Self> {
+        let signed = manifest::verify(jws, Some(id), |message, signature| {
+            jsonwebtoken::crypto::verify(
+                &URL_SAFE_NO_PAD.encode(signature),
+                message,
+                key,
+                Algorithm::ES256,
+            )
+            .unwrap_or(false)
+        })?;
+        // Reuse the SHA-256 implementation already linked for the relay TLS stack.
+        let sha256 = TLS13_AES_128_GCM_SHA256.tls13()?.common.hash_provider;
+        if signed.size as usize != image.len() || sha256.hash(image).as_ref() != signed.sha {
+            return None;
+        }
+
+        let (_, claims_and_signature) = jws.split_once('.')?;
+        let (claims, _) = claims_and_signature.split_once('.')?;
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()
+    }
+}
+
 #[derive(Deserialize)]
 struct ArtifactPath {
     manifest: String,
@@ -45,6 +85,7 @@ pub struct Options {
     issuer: String,
     audience: String,
     issuer_public_pem: String,
+    release_public_pem: Option<String>,
     #[serde(default)]
     releases: HashMap<String, ArtifactPath>,
 }
@@ -567,6 +608,30 @@ async fn schedule(
     }
     enqueue(&f, id, &h, body, "ota.start", "firmware_update", &c.sub)
 }
+async fn list_releases(State(f): State<Shared>, Path(id): Path<Uuid>, h: HeaderMap) -> Reply {
+    f.authorize(&h, id, "gateway.update")?;
+    let status = f.status(id)?;
+    let Some(revision) = status["hw_revision"]
+        .as_str()
+        .filter(|revision| !revision.is_empty() && *revision != "unknown")
+    else {
+        return Ok(private_json(json!({"items":[]})));
+    };
+    let mut items = f
+        .artifacts
+        .values()
+        .filter_map(|artifact| artifact.metadata.as_ref())
+        .filter(|release| {
+            release
+                .hw_revisions
+                .iter()
+                .any(|supported| supported == revision)
+        })
+        .collect::<Vec<_>>();
+    items.sort_unstable_by(|a, b| a.release_id.cmp(&b.release_id));
+    Ok(private_json(json!({"items":items})))
+}
+
 async fn download(State(f): State<Shared>, Path(release): Path<String>, h: HeaderMap) -> Reply {
     let token = header(&h, "authorization")
         .and_then(|s| s.strip_prefix("Bearer "))
@@ -773,28 +838,36 @@ pub async fn start(
     validation.validate_nbf = true;
     validation.leeway = 5;
     let listener = std::net::TcpListener::bind(opts.listen)?;
+    let release_key = opts
+        .release_public_pem
+        .map(fs::read)
+        .transpose()?
+        .as_deref()
+        .map(DecodingKey::from_ec_pem)
+        .transpose()?;
     let mut artifacts = HashMap::new();
     for (id, paths) in opts.releases {
         let image = fs::read(paths.image)?;
         let jws = fs::read_to_string(paths.manifest)?;
-        if id.is_empty()
-            || id.len() > 128
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            || id == "."
-            || id == ".."
+        if !manifest::release_id_valid(&id)
             || image.is_empty()
             || image.len() > 4194304
             || jws.len() > 8192
         {
             return Err("invalid release".into());
         }
+        let metadata = release_key
+            .as_ref()
+            .and_then(|key| ReleaseMetadata::verified(&id, jws.trim(), &image, key));
+        if release_key.is_some() && metadata.is_none() {
+            eprintln!("release {id} excluded from catalogue: invalid signed manifest or image");
+        }
         artifacts.insert(
             id,
             Artifact {
                 image: image.into(),
                 manifest: jws.trim().into(),
+                metadata,
             },
         );
     }
@@ -814,6 +887,7 @@ pub async fn start(
             get(crate::meter::stream),
         )
         .route("/api/v1/devices/{id}/updates", post(schedule))
+        .route("/api/v1/devices/{id}/releases", get(list_releases))
         .route("/device/v1/releases/{release}/image", get(download))
         .route(
             "/api/v1/devices/{id}/ports/{port}/exchange",
