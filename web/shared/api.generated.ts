@@ -1125,8 +1125,11 @@ export interface components {
             enabled: boolean;
             /** @enum {unknown} */
             port: "rs232" | "rs485";
-            /** @enum {unknown} */
-            protocol: "raw" | "modbus_tcp";
+            /**
+             * @description raw_monitor отправляет копию приёма UART. Требуется включённый raw-профиль того же порта.
+             * @enum {unknown}
+             */
+            protocol: "raw" | "raw_monitor" | "modbus_tcp";
             transport: {
                 /** @constant */
                 mode: "client";
@@ -1156,7 +1159,7 @@ export interface components {
                 serial_number: number;
                 custom_id_hex: string;
             };
-        };
+        } & (unknown & unknown);
         SerialFormat: {
             baud_rate: number;
             /** @enum {unknown} */

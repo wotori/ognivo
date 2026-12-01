@@ -245,6 +245,11 @@ def main():
                 "rx": {"baud_rate": 9600, "data_bits": 8, "parity": "none", "stop_bits": 1},
                 "tx": {"baud_rate": 4800, "data_bits": 7, "parity": "odd", "stop_bits": 2},
             }
+            assert body["config"]["connections"][1] == {
+                "enabled": True, "port": "rs232", "protocol": "raw_monitor",
+                "transport": {"mode": "client", "addresses": [{"host": "observer.test", "port": 4202}]},
+                "identification_hex": "01a2",
+            }
             writes.append((key, request.post_data))
             if len(writes) == 1:
                 reply({"code": "busy"}, 503)
@@ -415,6 +420,12 @@ def main():
             page.locator('[name="tcp0.tx.data_bits"]').select_option("7")
             page.locator('[name="tcp0.tx.parity"]').select_option("odd")
             page.locator('[name="tcp0.tx.stop_bits"]').select_option("2")
+            page.locator('[name="tcp1.mode"]').select_option("client")
+            page.locator('[name="tcp1.protocol"]').select_option("raw_monitor")
+            page.locator('[name="tcp1.addresses"]').fill("observer.test:4202")
+            page.locator('[name="tcp1.identity"]').select_option("hex")
+            page.locator('[name="tcp1.identification_hex"]').fill("01a2")
+            assert page.locator('[name="tcp1.max_bytes"]').is_hidden()
             apply = page.get_by_role("button", name="Применить на 90 секунд")
             apply.click()
             page.get_by_text("Устройство уже выполняет работу. Повторите позже.").wait_for()

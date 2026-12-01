@@ -4,6 +4,7 @@ pub mod command_journal;
 pub mod config;
 pub mod connection;
 pub mod maintenance;
+pub mod mirror;
 pub mod modbus_access;
 
 pub use gateway_protocol::MODEL;

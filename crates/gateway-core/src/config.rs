@@ -255,6 +255,14 @@ impl Config {
         };
         match connection.protocol {
             Protocol::Raw => port.mode == "raw",
+            Protocol::RawMonitor => {
+                port.mode == "raw"
+                    && self.connections.iter().any(|source| {
+                        source.enabled
+                            && source.port == connection.port
+                            && source.protocol == Protocol::Raw
+                    })
+            }
             Protocol::ModbusTcp => port.mode == "modbus_gateway",
         }
     }

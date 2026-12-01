@@ -35,6 +35,7 @@ pub struct Connection {
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     Raw,
+    RawMonitor,
     ModbusTcp,
 }
 
@@ -224,6 +225,10 @@ impl Connection {
                 .iter()
                 .enumerate()
                 .all(|(i, h)| *h < 24 && !self.utc_hours[..i].contains(h))
+        {
+            return false;
+        }
+        if self.protocol == Protocol::RawMonitor && (self.frame.is_some() || self.serial.is_some())
         {
             return false;
         }
@@ -695,6 +700,30 @@ mod tests {
             wakes.accept(&profiles, 0, 0, 0, 120),
             Err(WakeError::Unavailable)
         );
+    }
+
+    #[test]
+    fn mirrors_share_a_source_uart_without_reserving_write_access() {
+        let mut source = raw();
+        let mut mirror = source.clone();
+        mirror.protocol = Protocol::RawMonitor;
+        mirror.frame = None;
+        mirror.utc_hours.clear();
+        let mut config = Config::bench("relay.test", 443);
+        config.connections = alloc::vec![mirror.clone()];
+        assert!(!config.valid());
+        config.connections.push(source.clone());
+        assert!(config.valid());
+        let mut wakes = Wakes::new();
+        assert_eq!(wakes.accept(&config.connections, 1, 0, 0, 120), Ok(()));
+
+        source.enabled = false;
+        config.connections[1] = source;
+        assert!(!config.valid());
+        config.connections[1].enabled = true;
+        mirror.frame = Some(RawFrame::default());
+        config.connections[0] = mirror;
+        assert!(!config.valid());
     }
 
     #[test]

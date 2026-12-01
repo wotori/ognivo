@@ -20,6 +20,7 @@ RESERVE_PROFILES = [
      "transport": {"mode": "client", "addresses": [{"host": f"reserve-{index}.test", "port": 4201}]}}
     for index in range(3, 9)
 ]
+RESERVE_PROFILES[-1].update(port="rs232", protocol="raw_monitor", identification_hex="01a2")
 port={"state":"idle","rx_bytes":8,"tx_bytes":9,"timeouts":0}
 OTA_JOB="f0c91f0f-2bd0-4df7-9699-b2c89e8aac15"
 ROLLBACK_JOB="8dae5494-4500-49fe-83a0-8c336b6c7a6a"
@@ -158,6 +159,11 @@ def main():
                 reserve.locator('[name=protocol]').select_option("modbus_tcp")
                 reserve.locator('[name=enabled]').uncheck()
                 reserve.locator('[name=addresses]').fill(f"reserve-{index}.test:4201")
+            reserve.locator('[name=protocol]').select_option("raw_monitor")
+            reserve.locator('[name=port]').select_option("rs232")
+            reserve.locator('[name=identityMode]').select_option("hex")
+            reserve.locator('[name=identification]').fill("01a2")
+            assert reserve.locator('[name=maxBytes]').is_hidden()
             submit=page.get_by_role("button",name="Применить на 90 секунд")
             status_reads=state["status_reads"]
             submit.click()
@@ -191,6 +197,8 @@ def main():
             assert second.locator('[name=port]').input_value() == "rs485"
             assert page.locator('#connection8 [name=addresses]').input_value() == "reserve-8.test:4201"
             assert not page.locator('#connection8 [name=enabled]').is_checked()
+            assert page.locator('#connection8 [name=protocol]').input_value() == "raw_monitor"
+            assert page.locator('#connection8 [name=identification]').input_value() == "01a2"
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), page.evaluate("Array.from(document.querySelectorAll('*')).filter(n=>n.getBoundingClientRect().right>innerWidth).map(n=>[n.tagName,n.id,n.offsetWidth])")
             state.update(job=ROLLBACK_JOB,trial_state="reverting",remaining=0,trial_ip="192.0.2.30")
             page.get_by_role("button",name="Обновить",exact=True).click()

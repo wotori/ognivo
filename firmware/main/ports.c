@@ -18,6 +18,10 @@ _Static_assert(CONFIG_LWIP_MAX_SOCKETS >= 16, "Reserve eight lwIP sockets for ma
 
 static SemaphoreHandle_t lock[3];
 static portMUX_TYPE wake_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE mirror_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void ports_mirror_lock(void) { portENTER_CRITICAL(&mirror_mux); }
+void ports_mirror_unlock(void) { portEXIT_CRITICAL(&mirror_mux); }
 
 void ports_wake_lock(void) { portENTER_CRITICAL(&wake_mux); }
 void ports_wake_unlock(void) { portEXIT_CRITICAL(&wake_mux); }

@@ -1,4 +1,5 @@
 //! Independent Ethernet data connections. The management relay owns its own session.
+pub(crate) mod mirror;
 use crate::{identity, port_access, serial_io, settings, tcp};
 use alloc::{ffi::CString, vec::Vec};
 use core::{
@@ -170,20 +171,30 @@ fn run_profile(index: usize) {
         return;
     };
     let active = || scheduled(index, profile, epoch);
+    let feed = &links.mirrors[match profile.port {
+        Port::Rs232 => 0,
+        Port::Rs485 => 1,
+    }];
     match &profile.transport {
-        Transport::Client { addresses } => client(index, profile, addresses, active),
+        Transport::Client { addresses } => client(index, profile, addresses, feed, active),
         Transport::Server {
             tcp_port,
             allowed_sources,
         } => {
             if active() {
-                server(index, profile, *tcp_port, allowed_sources, active);
+                server(index, profile, *tcp_port, allowed_sources, feed, active);
             }
         }
     }
 }
 
-fn client(index: usize, profile: &Connection, addresses: &[Address], active: impl Fn() -> bool) {
+fn client(
+    index: usize,
+    profile: &Connection,
+    addresses: &[Address],
+    feed: &mirror::Feed,
+    active: impl Fn() -> bool,
+) {
     let mut cursor = 0;
     while active() {
         set_state(index, State::Connecting);
@@ -191,7 +202,7 @@ fn client(index: usize, profile: &Connection, addresses: &[Address], active: imp
         if let Ok(host) = CString::new(address.host.as_str()) {
             if let Some(socket) = tcp::Socket::connect(&host, address.port) {
                 if active() && socket.wired() {
-                    serve(index, profile, &socket, || active() && socket.wired());
+                    serve(index, profile, &socket, feed, || active() && socket.wired());
                 }
             }
         }
@@ -208,6 +219,7 @@ fn server(
     profile: &Connection,
     port: u16,
     allowed: &[Ipv4Addr],
+    feed: &mirror::Feed,
     active: impl Fn() -> bool,
 ) {
     let Some(listener) = tcp::Socket::listen_wired(port) else {
@@ -225,14 +237,21 @@ fn server(
         };
         let authorized = allowed.contains(&Ipv4Addr::from(u32::from_be(peer)));
         if authorized && active() && socket.wired() {
-            serve(index, profile, &socket, || active() && socket.wired());
+            serve(index, profile, &socket, feed, || active() && socket.wired());
         }
     }
 }
 
-fn serve(index: usize, profile: &Connection, socket: &tcp::Socket, active: impl Fn() -> bool) {
+fn serve(
+    index: usize,
+    profile: &Connection,
+    socket: &tcp::Socket,
+    feed: &mirror::Feed,
+    active: impl Fn() -> bool,
+) {
     match profile.protocol {
-        Protocol::Raw => raw(index, profile, socket, active),
+        Protocol::Raw => raw(index, profile, socket, feed, active),
+        Protocol::RawMonitor => raw_monitor(index, profile, socket, feed, active),
         Protocol::ModbusTcp => {
             set_state(index, State::Online);
             tcp::serve_modbus_frames(socket, active, true);
@@ -240,7 +259,13 @@ fn serve(index: usize, profile: &Connection, socket: &tcp::Socket, active: impl 
     }
 }
 
-fn raw(index: usize, profile: &Connection, socket: &tcp::Socket, active: impl Fn() -> bool) {
+fn raw(
+    index: usize,
+    profile: &Connection,
+    socket: &tcp::Socket,
+    feed: &mirror::Feed,
+    active: impl Fn() -> bool,
+) {
     let uart = match profile.port {
         Port::Rs232 => 1,
         Port::Rs485 => 2,
@@ -261,12 +286,11 @@ fn raw(index: usize, profile: &Connection, socket: &tcp::Socket, active: impl Fn
     if !serial_io::flush(uart) {
         return;
     }
-    if let Some(id) = profile.preamble() {
-        if !socket.send_all(&id) {
-            return;
-        }
+    if !send_preamble(profile, socket) {
+        return;
     }
 
+    let source = feed.source();
     set_state(index, State::Online);
     let framing = profile.frame.unwrap_or_default();
     let cap = framing.max_bytes as usize;
@@ -297,6 +321,7 @@ fn raw(index: usize, profile: &Connection, socket: &tcp::Socket, active: impl Fn
             last_byte = now;
         }
         if framing.ready(used, now.saturating_sub(last_byte)) {
+            source.publish(&packet[..used]);
             if !socket.send_all(&packet[..used]) {
                 return;
             }
@@ -309,5 +334,70 @@ fn raw(index: usize, profile: &Connection, socket: &tcp::Socket, active: impl Fn
                 u32::from(framing.idle_ms.clamp(1, 10))
             });
         }
+    }
+}
+
+fn send_preamble(profile: &Connection, socket: &tcp::Socket) -> bool {
+    profile.preamble().is_none_or(|id| socket.send_all(&id))
+}
+
+fn raw_monitor(
+    index: usize,
+    profile: &Connection,
+    socket: &tcp::Socket,
+    feed: &mirror::Feed,
+    active: impl Fn() -> bool,
+) {
+    let Some(mut tap) = feed.subscribe() else {
+        return;
+    };
+    if !send_preamble(profile, socket) {
+        return;
+    }
+    set_state(index, State::Online);
+    let mut frame = [0; MAX_RAW_FRAME];
+    while active() {
+        // A read-only recipient has no UART lease. Close on peer data, EOF or socket error.
+        if socket.receive(&mut [0], 0) != -2 {
+            return;
+        }
+        match tap.copy_next(&mut frame) {
+            Ok(Some(count)) if socket.send_all(&frame[..count]) => (),
+            Ok(None) => serial_io::delay(10),
+            _ => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mirror::Feed, raw_monitor, Connection};
+    use core::cell::Cell;
+
+    #[test]
+    fn monitor_sends_uart_frames_and_closes_if_the_peer_sends_a_command() {
+        let profile: Connection = serde_json::from_str(
+            r#"{
+            "enabled":true,"port":"rs232","protocol":"raw_monitor",
+            "transport":{"mode":"client","addresses":[{"host":"monitor.test","port":4004}]},
+            "identification_hex":"aa00"
+        }"#,
+        )
+        .unwrap();
+        let feed = Feed::default();
+        let source = feed.source();
+        let ticks = Cell::new(0u8);
+        let outgoing = crate::tcp::tests::expect_read_only_frames(|socket| {
+            raw_monitor(0, &profile, socket, &feed, || {
+                let tick = ticks.get();
+                ticks.set(tick + 1);
+                if tick == 0 {
+                    source.publish(b"first packet");
+                }
+                tick < 3
+            });
+        });
+        assert_eq!(outgoing, b"\xaa\x00first packet");
+        assert_eq!(ticks.get(), 2);
     }
 }

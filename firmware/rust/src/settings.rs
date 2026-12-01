@@ -111,6 +111,7 @@ fn board_config(c: &Config, revision: u32) -> Applied {
 pub struct Links {
     pub relay: Relay,
     pub profiles: Vec<Connection>,
+    pub mirrors: [crate::connections::mirror::Feed; 2],
 }
 
 #[derive(Clone)]
@@ -143,6 +144,7 @@ impl Plan {
             links: Arc::new(Links {
                 relay: config.relay.clone(),
                 profiles: config.connections.clone(),
+                mirrors: Default::default(),
             }),
         }
     }

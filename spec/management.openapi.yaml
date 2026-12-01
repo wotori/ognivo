@@ -1438,7 +1438,9 @@ components:
       properties:
         enabled: { type: boolean }
         port: { enum: [rs232, rs485] }
-        protocol: { enum: [raw, modbus_tcp] }
+        protocol:
+          enum: [raw, raw_monitor, modbus_tcp]
+          description: raw_monitor отправляет копию приёма UART. Требуется включённый raw-профиль того же порта.
         transport:
           oneOf:
             - type: object
@@ -1507,16 +1509,24 @@ components:
             custom_id_hex: { type: string, pattern: '^[0-9a-fA-F]{32}$' }
       not:
         required: [identification_hex, eldis_serial_hex]
-      if:
-        properties:
-          protocol: { const: modbus_tcp }
-      then:
-        properties:
-          port: { const: rs485 }
-          frame: false
-          serial: false
-          identification_hex: false
-          eldis_serial_hex: false
+      allOf:
+        - if:
+            properties:
+              protocol: { const: modbus_tcp }
+          then:
+            properties:
+              port: { const: rs485 }
+              frame: false
+              serial: false
+              identification_hex: false
+              eldis_serial_hex: false
+        - if:
+            properties:
+              protocol: { const: raw_monitor }
+          then:
+            properties:
+              frame: false
+              serial: false
     SerialFormat:
       type: object
       additionalProperties: false

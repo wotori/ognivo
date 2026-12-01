@@ -246,6 +246,7 @@ pub(crate) mod tests {
     struct MockSocket {
         incoming: VecDeque<u8>,
         outgoing: Vec<u8>,
+        idle_reads: usize,
     }
 
     thread_local! {
@@ -260,6 +261,10 @@ pub(crate) mod tests {
     #[no_mangle]
     unsafe extern "C" fn ports_tcp_recv(_: i32, data: *mut u8, count: usize, _: u32) -> i32 {
         SOCKET.with_borrow_mut(|socket| {
+            if socket.idle_reads != 0 {
+                socket.idle_reads -= 1;
+                return -2;
+            }
             let count = count.min(socket.incoming.len()).min(2);
             for byte in unsafe { core::slice::from_raw_parts_mut(data, count) } {
                 *byte = socket.incoming.pop_front().unwrap();
@@ -277,6 +282,16 @@ pub(crate) mod tests {
 
     #[no_mangle]
     extern "C" fn ports_tcp_close(_: i32) {}
+
+    pub(crate) fn expect_read_only_frames(test: impl FnOnce(&Socket)) -> Vec<u8> {
+        SOCKET.with_borrow_mut(|socket| {
+            socket.idle_reads = 1;
+            socket.incoming.push_back(0xf1);
+        });
+        test(&Socket(1));
+        assert!(crate::serial_io::tests::events().is_empty());
+        SOCKET.with_borrow_mut(|socket| core::mem::take(&mut socket.outgoing))
+    }
 
     pub(crate) fn assert_busy_raw_leaves_the_uart_untouched() {
         serve_raw(&Socket(1));

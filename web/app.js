@@ -70,11 +70,12 @@ function showConnectionForms(count) {
 }
 const fields=group=>Object.fromEntries(Array.from(group.querySelectorAll("[name]"),field=>[field.name,field]));
 function showProfile(group,f) {
-  const active=!!f.transport.value, modbus=f.protocol.value==="modbus_tcp";
+  const active=!!f.transport.value, modbus=f.protocol.value==="modbus_tcp", source=f.protocol.value==="raw";
   if(modbus) f.port.value="rs485";
   for(const [name,show] of Object.entries({options:active,client:active&&f.transport.value==="client",
       server:active&&f.transport.value==="server",raw:active&&!modbus,modbus:active&&modbus,
-      serial:active&&!modbus&&f.serial.checked,
+      "raw-source":active&&source,monitor:active&&f.protocol.value==="raw_monitor",
+      serial:active&&source&&f.serial.checked,
       hex:active&&!modbus&&f.identityMode.value==="hex",eldis:active&&!modbus&&f.identityMode.value==="eldis"})) {
     const pane=group.querySelector("[data-"+name+"]");
     pane.hidden=!show;
@@ -129,6 +130,8 @@ function readProfile(group) {
       c.serial={rx:format("rx"),tx:format("tx")};
     }
     c.frame={idle_ms:Number(f.idleMs.value),max_bytes:Number(f.maxBytes.value)};
+  }
+  if(c.protocol!=="modbus_tcp") {
     if(f.identityMode.value==="hex") c.identification_hex=f.identification.value.trim();
     if(f.identityMode.value==="eldis") c.eldis_serial_hex={
       serial_number:Number(f.eldisSerial.value),custom_id_hex:f.eldisCustomId.value.trim()

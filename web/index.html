@@ -34,7 +34,7 @@
 <label>Тип подключения<select name="transport"><option value="">Без профиля</option><option value="client">TCP-клиент</option><option value="server">TCP-сервер</option></select></label>
 <div data-options hidden>
 <label class="check"><input name="enabled" type="checkbox" checked> Подключение активно</label>
-<label>Протокол<select name="protocol"><option value="raw">Прозрачный режим</option><option value="modbus_tcp">Modbus TCP → RTU</option></select></label>
+<label>Протокол<select name="protocol"><option value="raw">Прозрачный режим</option><option value="raw_monitor">Копия приёма UART</option><option value="modbus_tcp">Modbus TCP → RTU</option></select></label>
 <label>Интерфейс<select name="port"><option value="rs232">RS-232</option><option value="rs485">RS-485</option></select></label>
 <div data-client>
 <label>Основной и резервные адреса<textarea name="addresses" rows="3" placeholder="meter.example:4002, по одному на строку" spellcheck="false"></textarea></label>
@@ -45,6 +45,8 @@
 </div>
 <label>Часы работы по UTC<input name="utcHours" placeholder="Пусто — круглосуточно, или 8, 9, 10" spellcheck="false"></label>
 <div data-raw>
+<p data-monitor hidden>Получает данные от прозрачного профиля на том же порту. Передача команд в UART отключена.</p>
+<div data-raw-source>
 <label class="check"><input name="serial" type="checkbox"> Использовать параметры UART профиля</label>
 <div data-serial hidden>
 <fieldset><legend>Приём UART</legend>
@@ -62,6 +64,7 @@
 </div>
 <label>Тишина перед отправкой пакета, мс<input name="idleMs" type="number" min="0" max="1000" value="150"></label>
 <label>Максимум данных в пакете, байт<input name="maxBytes" type="number" min="1" max="1024" value="256"></label>
+</div>
 <label>Идентификация<select name="identityMode">
 <option value="">Без преамбулы</option><option value="hex">Готовая преамбула (HEX)</option>
 <option value="eldis">ЭЛДИС · серийный номер и HEX</option>

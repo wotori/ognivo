@@ -105,6 +105,8 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
         idle_ms: integer(key("idle_ms"), 0, 1000),
         max_bytes: integer(key("max_bytes"), 1, 1024),
       };
+    }
+    if (protocol !== "modbus_tcp") {
       if (get(key("identity")) === "hex") profile.identification_hex = get(key("identification_hex"));
       if (get(key("identity")) === "eldis") {
         profile.eldis_serial_hex = {
@@ -221,12 +223,12 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
         <div className="field-grid">
           <label>Протокол
             <select name={name("protocol")} value={protocol} onChange={(event) => setProtocol(event.target.value as TcpConnection["protocol"])}>
-              <option value="raw">Прозрачный</option><option value="modbus_tcp">Modbus TCP → RTU</option>
+              <option value="raw">Прозрачный</option><option value="raw_monitor">Копия приёма UART</option><option value="modbus_tcp">Modbus TCP → RTU</option>
             </select>
           </label>
           <label>Интерфейс
             <select key={protocol} name={name("port")} defaultValue={protocol === "modbus_tcp" ? "rs485" : initial?.port ?? "rs232"}>
-              {protocol === "raw" && <option value="rs232">RS-232</option>}
+              {protocol !== "modbus_tcp" && <option value="rs232">RS-232</option>}
               <option value="rs485">RS-485</option>
             </select>
           </label>
@@ -262,6 +264,9 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
             <label>Пауза сборки пакета, мс <input name={name("idle_ms")} type="number" min={0} max={1000} defaultValue={initial?.frame?.idle_ms ?? 150} required /></label>
             <label>Максимум байт в пакете <input name={name("max_bytes")} type="number" min={1} max={1024} defaultValue={initial?.frame?.max_bytes ?? 256} required /></label>
           </div>
+        </>}
+        {protocol === "raw_monitor" && <p>Получает данные от прозрачного профиля на том же порту. Передача команд в UART отключена.</p>}
+        {protocol !== "modbus_tcp" && <>
           <label>Идентификация
             <select name={name("identity")} value={identity} onChange={(event) => setIdentity(event.target.value)}>
               <option value="">Без преамбулы</option>

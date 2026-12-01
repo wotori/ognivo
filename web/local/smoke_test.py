@@ -32,6 +32,7 @@ RESERVE_PROFILES = [
      "transport": {"mode": "client", "addresses": [{"host": f"reserve-{index}.test", "port": 4201}]}}
     for index in range(2, 9)
 ]
+RESERVE_PROFILES[-1].update(port="rs232", protocol="raw_monitor", identification_hex="01a2")
 STATUS = {
     "serial": "G1-REACT", "fw_version": "0.1.12", "active_slot": "ota_0",
     "link": "online", "time_quality": "trusted", "ports": {"rs232": PORT, "rs485": PORT},
@@ -243,6 +244,11 @@ def main():
                 page.locator(f'[name="tcp{index}.protocol"]').select_option("modbus_tcp")
                 page.locator(f'[name="tcp{index}.enabled"]').uncheck()
                 page.locator(f'[name="tcp{index}.addresses"]').fill(f"reserve-{index + 1}.test:4201")
+            page.locator('[name="tcp7.protocol"]').select_option("raw_monitor")
+            page.locator('[name="tcp7.port"]').select_option("rs232")
+            page.locator('[name="tcp7.identity"]').select_option("hex")
+            page.locator('[name="tcp7.identification_hex"]').fill("01a2")
+            assert page.locator('[name="tcp7.max_bytes"]').is_hidden()
             page.get_by_role("button", name="Применить на 90 секунд").click()
             page.get_by_text("IPv4 кандидата 192.0.2.20.", exact=False).wait_for()
             state["offline"] = False
@@ -261,6 +267,8 @@ def main():
             assert page.locator('[name="tcp0.tx.parity"]').input_value() == "even"
             assert page.locator('[name="tcp7.addresses"]').input_value() == "reserve-8.test:4201"
             assert not page.locator('[name="tcp7.enabled"]').is_checked()
+            assert page.locator('[name="tcp7.protocol"]').input_value() == "raw_monitor"
+            assert page.locator('[name="tcp7.identification_hex"]').input_value() == "01a2"
 
             page.get_by_role("button", name="Прошивка", exact=True).click()
             page.locator('input[name="manifest"]').set_input_files({
