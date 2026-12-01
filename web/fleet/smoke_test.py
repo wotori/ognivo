@@ -242,6 +242,10 @@ def main():
             body = request.post_data_json
             assert body["base_revision"] == 2
             assert body["config"]["ports"]["rs232"]["baud_rate"] == 19200
+            assert body["config"]["connections"][0]["utc_windows"] == [
+                {"start_minute": 495, "end_minute": 525}, {"start_minute": 1410, "end_minute": 60},
+            ]
+            assert "utc_hours" not in body["config"]["connections"][0]
             assert body["config"]["connections"][0]["frame"] == {
                 "idle_ms": 150, "max_bytes": 256, "max_wait_ms": 1500, "delimiter_hex": "0d0a",
             }
@@ -420,6 +424,7 @@ def main():
             page.get_by_text("Профили TCP для приборов").click()
             page.locator('[name="tcp0.mode"]').select_option("client")
             page.locator('[name="tcp0.addresses"]').fill("meter.test:4201")
+            page.locator('[name="tcp0.hours"]').fill("08:15-08:45, 23:30–01:00")
             page.locator('[name="tcp0.max_wait_ms"]').fill("1500")
             page.locator('[name="tcp0.delimiter_hex"]').fill("0d0a")
             page.locator('[name="tcp0.serial"]').check()

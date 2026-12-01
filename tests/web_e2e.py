@@ -70,7 +70,8 @@ def mocked(route):
             "connections": [
                 {"enabled": True, "port": "rs232", "protocol": "raw",
                  "transport": {"mode": "client", "addresses": [{"host": "one.test", "port": 4201},
-                     {"host": "two.test", "port": 4202}]}, "utc_hours": [8, 18],
+                     {"host": "two.test", "port": 4202}]}, "utc_windows": [
+                         {"start_minute": 495, "end_minute": 525}, {"start_minute": 1410, "end_minute": 60}],
                  "frame": {"idle_ms": 150, "max_bytes": 768, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
                  "serial": LINE_OVERRIDE,
                  "eldis_serial_hex": {"serial_number": 305419896,
@@ -139,6 +140,11 @@ def main():
             first.locator('[name=transport]').select_option("client")
             first.locator('[name=addresses]').fill("one.test:4201\ntwo.test:4202")
             first.locator('[name=utcHours]').fill("8, 18")
+            assert json.loads(page.locator("#conf").input_value())["connections"][0]["utc_hours"] == [8, 18]
+            first.locator('[name=utcHours]').fill("24:00-01:00")
+            assert not first.locator('[name=utcHours]').evaluate("(field) => field.validity.valid")
+            first.locator('[name=utcHours]').fill("08:15-08:45, 23:30–01:00")
+            assert first.locator('[name=utcHours]').evaluate("(field) => field.validity.valid")
             first.locator('[name=maxBytes]').fill("768")
             first.locator('[name=maxWaitMs]').fill("1500")
             first.locator('[name=delimiterHex]').fill("0d0a")
@@ -224,6 +230,7 @@ def main():
             assert first.locator('[name=eldisSerial]').input_value() == "305419896"
             assert first.locator('[name=ackHex]').input_value() == "a0b1c2"
             assert first.locator('[name=ackTimeout]').input_value() == "800"
+            assert first.locator('[name=utcHours]').input_value() == "08:15–08:45, 23:30–01:00"
             assert second.locator('[name=ackHex]').is_hidden()
             assert first.locator('[name=maxWaitMs]').input_value() == "1500"
             assert first.locator('[name=delimiterHex]').input_value() == "0d0a"

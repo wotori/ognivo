@@ -13,6 +13,8 @@ pub const MAX_RAW_FRAME: usize = 1024;
 const MAX_RAW_DELIMITER_BYTES: usize = 16;
 pub const MAX_PREAMBLE_BYTES: usize = 192;
 pub const MAX_IDENTIFICATION_ACK_BYTES: usize = 64;
+const MINUTES_PER_DAY: u16 = 1440;
+const MAX_UTC_WINDOWS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +25,8 @@ pub struct Connection {
     pub transport: Transport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub utc_hours: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub utc_windows: Vec<UtcWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<RawFrame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +37,29 @@ pub struct Connection {
     pub eldis_serial_hex: Option<EldisSerialHex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identification_ack: Option<IdentificationAck>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UtcWindow {
+    pub start_minute: u16,
+    pub end_minute: u16,
+}
+
+impl UtcWindow {
+    fn valid(self) -> bool {
+        self.start_minute < MINUTES_PER_DAY
+            && self.end_minute <= MINUTES_PER_DAY
+            && self.start_minute != self.end_minute
+    }
+
+    fn contains(self, minute: u16) -> bool {
+        if self.start_minute < self.end_minute {
+            (self.start_minute..self.end_minute).contains(&minute)
+        } else {
+            minute >= self.start_minute || minute < self.end_minute
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,11 +245,29 @@ impl Connection {
 
     pub fn scheduled(&self, unix_seconds: Option<i64>) -> bool {
         self.enabled
-            && (self.utc_hours.is_empty()
+            && ((self.utc_hours.is_empty() && self.utc_windows.is_empty())
                 || unix_seconds.is_some_and(|time| {
-                    self.utc_hours
-                        .contains(&(time.div_euclid(3600).rem_euclid(24) as u8))
+                    self.scheduled_minute(
+                        time.div_euclid(60).rem_euclid(MINUTES_PER_DAY.into()) as u16
+                    )
                 }))
+    }
+
+    fn scheduled_minute(&self, minute: u16) -> bool {
+        if !self.utc_windows.is_empty() {
+            self.utc_windows
+                .iter()
+                .any(|window| window.contains(minute))
+        } else {
+            self.utc_hours.is_empty() || self.utc_hours.contains(&((minute / 60) as u8))
+        }
+    }
+
+    fn schedule_starts(&self) -> impl Iterator<Item = u16> + '_ {
+        self.utc_hours
+            .iter()
+            .map(|hour| u16::from(*hour) * 60)
+            .chain(self.utc_windows.iter().map(|window| window.start_minute))
     }
 
     pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
@@ -239,21 +284,27 @@ impl Connection {
         self.protocol == Protocol::Raw
             && other.protocol == Protocol::Raw
             && self.port == other.port
-            && (self.utc_hours.is_empty()
-                || other.utc_hours.is_empty()
-                || self
-                    .utc_hours
-                    .iter()
-                    .any(|hour| other.utc_hours.contains(hour)))
+            && core::iter::once(0)
+                .chain(self.schedule_starts())
+                .chain(other.schedule_starts())
+                .any(|minute| self.scheduled_minute(minute) && other.scheduled_minute(minute))
     }
 
     pub fn valid(&self) -> bool {
         if self.utc_hours.len() > 24
+            || self.utc_windows.len() > MAX_UTC_WINDOWS
+            || (!self.utc_hours.is_empty() && !self.utc_windows.is_empty())
             || !self
                 .utc_hours
                 .iter()
                 .enumerate()
                 .all(|(i, h)| *h < 24 && !self.utc_hours[..i].contains(h))
+            || !self.utc_windows.iter().enumerate().all(|(i, window)| {
+                window.valid()
+                    && !self.utc_windows[..i].iter().any(|prior| {
+                        prior.contains(window.start_minute) || window.contains(prior.start_minute)
+                    })
+            })
         {
             return false;
         }
@@ -321,14 +372,18 @@ impl Connection {
 }
 
 pub(crate) fn fits_socket_budget(profiles: &[Connection]) -> bool {
-    (0..24).all(|hour| {
-        profiles
-            .iter()
-            .filter(|profile| profile.scheduled(Some(hour * 3600)))
-            .map(|profile| usize::from(profile.socket_cost()))
-            .sum::<usize>()
-            <= usize::from(MAX_DIRECT_SOCKETS)
-    })
+    // The total can increase only at a start. Midnight covers windows carried over from yesterday.
+    let enabled = profiles.iter().filter(|profile| profile.enabled);
+    core::iter::once(0)
+        .chain(enabled.clone().flat_map(Connection::schedule_starts))
+        .all(|minute| {
+            enabled
+                .clone()
+                .filter(|profile| profile.scheduled_minute(minute))
+                .map(|profile| usize::from(profile.socket_cost()))
+                .sum::<usize>()
+                <= usize::from(MAX_DIRECT_SOCKETS)
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -392,9 +447,13 @@ impl Wakes {
             };
         }
 
-        // Over the requested interval a schedule can only add connections at a UTC hour boundary.
-        let next_hour = utc.saturating_add(3600 - utc.rem_euclid(3600));
-        for time in [utc, next_hour].into_iter().filter(|time| *time < until) {
+        // At most five UTC minute boundaries can occur before expiry.
+        let next_minute = utc.saturating_add(60 - utc.rem_euclid(60));
+        let boundaries = (0..5).map(|offset| next_minute.saturating_add(offset * 60));
+        for time in core::iter::once(utc)
+            .chain(boundaries)
+            .take_while(|time| *time < until)
+        {
             let mut sockets = 0usize;
             let mut raw_ports = 0u8;
             for (slot, profile) in profiles.iter().enumerate() {
@@ -790,6 +849,90 @@ mod tests {
             wakes.accept(&profiles, 4, utc, 0, utc + 1),
             Err(WakeError::Unavailable)
         );
+    }
+
+    fn window(start_minute: u16, end_minute: u16) -> UtcWindow {
+        UtcWindow {
+            start_minute,
+            end_minute,
+        }
+    }
+
+    #[test]
+    fn minute_windows_round_trip_and_use_half_open_boundaries_even_at_midnight() {
+        let mut profile = raw();
+        profile.utc_hours.clear();
+        profile.utc_windows =
+            alloc::vec![window(8 * 60 + 15, 8 * 60 + 45), window(23 * 60 + 30, 60)];
+        assert!(profile.valid());
+        assert_eq!(
+            from_value::<Connection>(to_value(&profile).unwrap()).unwrap(),
+            profile
+        );
+        assert!(!profile.scheduled(None));
+        for (second, active) in [
+            (-1, true),
+            (0, true),
+            (3599, true),
+            (3600, false),
+            (8 * 3600 + 899, false),
+            (8 * 3600 + 900, true),
+            (8 * 3600 + 2699, true),
+            (8 * 3600 + 2700, false),
+        ] {
+            assert_eq!(profile.scheduled(Some(second)), active);
+        }
+        profile.utc_windows.push(window(30, 90));
+        assert!(!profile.valid());
+        profile.utc_windows = alloc::vec![window(15, 15)];
+        assert!(!profile.valid());
+        profile.utc_windows = alloc::vec![window(1439, 1440)];
+        assert!(profile.valid());
+        profile.utc_hours.push(8);
+        assert!(!profile.valid());
+    }
+
+    #[test]
+    fn minute_windows_share_uart_and_socket_budget_with_legacy_hours() {
+        let legacy = raw();
+        let mut narrow = legacy.clone();
+        narrow.utc_hours.clear();
+        narrow.utc_windows = alloc::vec![window(9 * 60, 9 * 60 + 1)];
+        assert!(!narrow.conflicts_with(&legacy));
+        narrow.utc_windows[0].start_minute -= 1;
+        assert!(narrow.conflicts_with(&legacy));
+
+        narrow.protocol = Protocol::RawMonitor;
+        narrow.frame = None;
+        let mut profiles = alloc::vec![legacy; 7];
+        narrow.transport = Transport::Server {
+            tcp_port: 4502,
+            allowed_sources: alloc::vec![Ipv4Addr::new(192, 0, 2, 9)],
+        };
+        profiles.push(narrow.clone());
+        assert!(!fits_socket_budget(&profiles));
+        profiles[7].utc_windows = alloc::vec![window(23 * 60 + 55, 5)];
+        assert!(fits_socket_budget(&profiles));
+        for profile in &mut profiles[..7] {
+            profile.utc_hours.push(0);
+        }
+        assert!(!fits_socket_budget(&profiles));
+    }
+
+    #[test]
+    fn wake_checks_each_minute_and_ends_before_an_adjacent_scheduled_owner() {
+        let mut scheduled = raw();
+        scheduled.utc_hours.clear();
+        scheduled.utc_windows = alloc::vec![window(8 * 60 + 18, 8 * 60 + 19)];
+        let profiles = [raw(), scheduled];
+        let utc = 8 * 3600 + 15 * 60 + 59;
+        let boundary = 8 * 3600 + 18 * 60;
+        let mut wakes = Wakes::new();
+        assert_eq!(
+            wakes.accept(&profiles, 0, utc, 0, boundary + 1),
+            Err(WakeError::Busy)
+        );
+        assert_eq!(wakes.accept(&profiles, 0, utc, 0, boundary), Ok(()));
     }
 
     #[test]

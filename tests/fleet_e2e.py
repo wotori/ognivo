@@ -461,6 +461,7 @@ async def exercise(tmp):
                 await observe(revision, active_config)
                 command = json.loads(await ws.recv())
                 assert command["type"] == "config.apply" and command["id"] == trial
+                assert command["body"]["config"] == candidate
                 return trial
 
             async def reply(id, state, revision):
@@ -470,7 +471,11 @@ async def exercise(tmp):
             candidate = config | {"sht30_interval_seconds": 30, "network": {"ethernet": {
                 "mode": "static", "address": "192.0.2.20", "prefix_length": 24,
             }}, "ports": config["ports"] | {
-                "rs232": config["ports"]["rs232"] | {"baud_rate": 19200}}}
+                "rs232": config["ports"]["rs232"] | {"baud_rate": 19200}},
+                "connections": [config["connections"][0] | {
+                    "utc_windows": [{"start_minute": 1410, "end_minute": 60}],
+                }, config["connections"][1]],
+            }
             trial = await start_config(0, config, candidate)
             pending = {
                 "job_id": trial, "config_revision": 1, "state": "applying", "remaining_seconds": 90,

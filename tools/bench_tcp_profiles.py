@@ -45,7 +45,7 @@ def validate_profile(gateway, baseline, number, address, ports):
         not profile["enabled"]
         or profile["port"] != "rs232"
         or profile["protocol"] != "raw"
-        or profile.get("utc_hours")
+        or profile.get("utc_hours") or profile.get("utc_windows")
         or profile["transport"] != {
             "mode": "client",
             "addresses": [{"host": str(address), "port": port} for port in ports],

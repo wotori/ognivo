@@ -1486,8 +1486,19 @@ components:
           type: array
           maxItems: 24
           uniqueItems: true
-          description: Если список пуст, профиль работает круглосуточно. Для непустого списка нужно доверенное UTC.
+          description: Целые часы UTC, от 0 до 23. Используйте одно расписание из utc_hours и utc_windows. Без расписания профиль работает круглосуточно. Для расписания нужно доверенное UTC.
           items: { type: integer, minimum: 0, maximum: 23 }
+        utc_windows:
+          type: array
+          maxItems: 8
+          description: Ежедневные непересекающиеся интервалы UTC. Начало включено, конец исключён. Конец раньше начала означает переход через полночь. Начало и конец должны отличаться.
+          items:
+            type: object
+            additionalProperties: false
+            required: [start_minute, end_minute]
+            properties:
+              start_minute: { type: integer, minimum: 0, maximum: 1439 }
+              end_minute: { type: integer, minimum: 0, maximum: 1440 }
         frame:
           type: object
           additionalProperties: false

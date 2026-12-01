@@ -1146,8 +1146,13 @@ export interface components {
                 tcp_port: number;
                 allowed_sources: string[];
             };
-            /** @description Если список пуст, профиль работает круглосуточно. Для непустого списка нужно доверенное UTC. */
+            /** @description Целые часы UTC, от 0 до 23. Используйте одно расписание из utc_hours и utc_windows. Без расписания профиль работает круглосуточно. Для расписания нужно доверенное UTC. */
             utc_hours?: number[];
+            /** @description Ежедневные непересекающиеся интервалы UTC. Начало включено, конец исключён. Конец раньше начала означает переход через полночь. Начало и конец должны отличаться. */
+            utc_windows?: {
+                start_minute: number;
+                end_minute: number;
+            }[];
             frame?: {
                 idle_ms: number;
                 max_bytes: number;

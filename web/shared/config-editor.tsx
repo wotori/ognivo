@@ -24,6 +24,30 @@ function number(text: string, min: number, max: number, field: string): number {
   return parsed;
 }
 
+function schedule(text: string, field: string): Pick<TcpConnection, "utc_hours" | "utc_windows"> {
+  const entries = words(text);
+  const windows = text.includes(":");
+  const utcHours = windows ? [] : entries.map((hour) => number(hour, 0, 23, field));
+  const utcWindows = windows ? entries.map((entry) => {
+    const match = /^(\d{2}):([0-5]\d)\s*[-–]\s*(\d{2}):([0-5]\d)$/.exec(entry);
+    if (!match) throw new FieldError(field, "Укажите интервалы в формате ЧЧ:ММ–ЧЧ:ММ.");
+    const start = Number(match[1]) * 60 + Number(match[2]);
+    const end = Number(match[3]) * 60 + Number(match[4]);
+    if (start >= 1440 || end > 1440 || start === end) {
+      throw new FieldError(field, "Проверьте время начала и конца. 24:00 доступно для конца интервала.");
+    }
+    return { start_minute: start, end_minute: end };
+  }) : [];
+  return { utc_hours: utcHours.length ? utcHours : undefined, utc_windows: utcWindows.length ? utcWindows : undefined };
+}
+
+function scheduleText(profile?: TcpConnection) {
+  const time = (minute: number) => `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
+  return profile?.utc_windows?.length
+    ? profile.utc_windows.map(({ start_minute, end_minute }) => `${time(start_minute)}–${time(end_minute)}`).join(", ")
+    : profile?.utc_hours?.join(", ");
+}
+
 function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfig {
   const formData = new FormData(form);
   const get = (name: string) => String(formData.get(name) ?? "").trim();
@@ -67,13 +91,12 @@ function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfi
     if (!transportMode) return null;
     const original = base.connections?.[index];
     const protocol = get(key("protocol")) as TcpConnection["protocol"];
-    const utcHours = words(get(key("hours"))).map((hour) => number(hour, 0, 23, key("hours")));
     const profile: TcpConnection = {
       ...original,
       enabled: formData.has(key("enabled")),
       port: protocol === "modbus_tcp" ? "rs485" : get(key("port")) as PortName,
       protocol,
-      utc_hours: utcHours.length ? utcHours : undefined,
+      ...schedule(get(key("hours")), key("hours")),
       frame: undefined,
       serial: undefined,
       identification_hex: undefined,
@@ -258,7 +281,7 @@ function ConnectionFields({ index, initial }: { index: number; initial?: TcpConn
             <label>Разрешённые IPv4 через запятую <input name={name("sources")} defaultValue={server?.allowed_sources.join(", ")} required /></label>
           </div>
         )}
-        <label>Часы работы по UTC <input name={name("hours")} defaultValue={initial?.utc_hours?.join(", ")} placeholder="Пусто — круглосуточно" /></label>
+        <label>Расписание по UTC <input name={name("hours")} defaultValue={scheduleText(initial)} placeholder="Круглосуточно или 08:15–08:45, 23:30–01:00" spellCheck={false} /></label>
         {protocol === "raw" && <>
           <label className="checkbox">
             <input type="checkbox" name={name("serial")} checked={overrideSerial} onChange={(event) => setOverrideSerial(event.target.checked)} />

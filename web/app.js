@@ -87,6 +87,27 @@ function showProfile(group,f) {
   }
   f.port.disabled=!active||modbus;
 }
+function scheduleText(profile) {
+  const time=minute=>String(Math.floor(minute/60)).padStart(2,"0")+":"+String(minute%60).padStart(2,"0");
+  return profile?.utc_windows?.length
+    ? profile.utc_windows.map(window=>time(window.start_minute)+"–"+time(window.end_minute)).join(", ")
+    : (profile?.utc_hours||[]).join(", ");
+}
+function readSchedule(value) {
+  const entries=words(value);
+  if(!entries.length) return {};
+  if(!value.includes(":")) {
+    if(entries.some(hour=>!/^\d{1,2}$/.test(hour)||Number(hour)>23)) throw new Error("Укажите целые часы UTC от 0 до 23.");
+    return {utc_hours:entries.map(Number)};
+  }
+  return {utc_windows:entries.map(entry=>{
+    const match=/^(\d{2}):([0-5]\d)\s*[-–]\s*(\d{2}):([0-5]\d)$/.exec(entry);
+    if(!match) throw new Error("Укажите интервалы в формате ЧЧ:ММ–ЧЧ:ММ.");
+    const start=Number(match[1])*60+Number(match[2]),end=Number(match[3])*60+Number(match[4]);
+    if(start>=1440||end>1440||start===end) throw new Error("Проверьте время начала и конца. 24:00 доступно для конца интервала.");
+    return {start_minute:start,end_minute:end};
+  })};
+}
 function drawProfile(group,c) {
   const f=fields(group),t=c?.transport;
   f.transport.value=t?.mode||"";
@@ -94,7 +115,8 @@ function drawProfile(group,c) {
   f.protocol.value=c?.protocol||"raw";f.port.value=c?.port||"rs232";
   f.addresses.value=(t?.addresses||[]).map(a=>a.host+":"+a.port).join("\n");
   f.tcpPort.value=t?.tcp_port??"";f.sources.value=(t?.allowed_sources||[]).join(", ");
-  f.utcHours.value=(c?.utc_hours||[]).join(", ");
+  f.utcHours.value=scheduleText(c);
+  f.utcHours.setCustomValidity("");
   f.idleMs.value=c?.frame?.idle_ms??150;f.maxBytes.value=c?.frame?.max_bytes??256;
   f.maxWaitMs.value=c?.frame?.max_wait_ms??"";f.delimiterHex.value=c?.frame?.delimiter_hex??"";
   f.serial.checked=!!c?.serial;
@@ -128,8 +150,13 @@ function readProfile(group) {
       return {host,port:extra===undefined?Number(port):0};
     });
   }
-  const hours=words(f.utcHours.value).map(Number);
-  if(hours.length) c.utc_hours=hours;
+  try {
+    Object.assign(c,readSchedule(f.utcHours.value));
+    f.utcHours.setCustomValidity("");
+  } catch(error) {
+    f.utcHours.setCustomValidity(error.message);
+    throw error;
+  }
   if(c.protocol==="raw") {
     if(f.serial.checked) {
       const format=direction=>({baud_rate:Number(f[direction+"Baud"].value),data_bits:Number(f[direction+"Bits"].value),

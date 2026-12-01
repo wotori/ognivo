@@ -128,7 +128,7 @@ def main():
                 "enabled": True, "port": "rs232", "protocol": "raw",
                 "transport": {"mode": "client", "addresses": [{"host": "meter.test", "port": 4002}]},
                 "frame": {"idle_ms": 150, "max_bytes": 256, "max_wait_ms": 1500, "delimiter_hex": "0d0a"},
-                "utc_hours": [9, 10],
+                "utc_windows": [{"start_minute": 555, "end_minute": 630}],
                 "identification_hex": "aa52", "serial": LINE_OVERRIDE,
                 "identification_ack": {"expected_hex": "a0b1c2", "timeout_ms": 800},
             }
@@ -234,7 +234,7 @@ def main():
             page.get_by_text("Профили TCP для приборов").click()
             page.locator('[name="tcp0.mode"]').select_option("client")
             page.locator('[name="tcp0.addresses"]').fill("meter.test:4002")
-            page.locator('[name="tcp0.hours"]').fill("9, 10")
+            page.locator('[name="tcp0.hours"]').fill("09:15-10:30")
             page.locator('[name="tcp0.identity"]').select_option("hex")
             page.locator('[name="tcp0.identification_hex"]').fill("aa52")
             page.locator('[name="tcp0.ack_hex"]').fill("a0b1c2")
@@ -297,6 +297,7 @@ def main():
             assert page.locator('[name="rs232.baud_rate"]').input_value() == "19200"
             assert page.locator('[name="sht30_interval_seconds"]').input_value() == "30"
             assert page.locator('[name="tcp0.max_wait_ms"]').input_value() == "1500"
+            assert page.locator('[name="tcp0.hours"]').input_value() == "09:15–10:30"
             assert page.locator('[name="tcp0.delimiter_hex"]').input_value() == "0d0a"
             assert page.locator('[name="tcp0.ack_hex"]').input_value() == "a0b1c2"
             assert page.locator('[name="tcp0.ack_timeout_ms"]').input_value() == "800"
