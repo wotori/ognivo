@@ -190,6 +190,18 @@ paths:
       responses:
         '202': { $ref: '#/components/responses/JobAccepted' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/firmware/jobs/current:
+    servers: *local
+    get:
+      tags: [Local]
+      operationId: getCurrentFirmwareJob
+      summary: Получить последнюю доступную локальную работу OTA
+      security: *localRead
+      responses:
+        '200': { $ref: '#/components/responses/Job' }
+        '204':
+          description: На устройстве нет сохранённой работы OTA.
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/firmware/jobs/{jobId}/image:
     servers: *local
     parameters:
@@ -884,6 +896,10 @@ components:
         applied_version: { type: string }
         active_slot: { enum: [ota_0, ota_1] }
         progress_percent: { type: integer, minimum: 0, maximum: 100 }
+        events:
+          type: array
+          description: Результат диагностики. Fleet возвращает события при наличии прав чтения и диагностики.
+          items: { $ref: '#/components/schemas/DiagnosticEvent' }
         updated_at: { type: [string, 'null'], format: date-time }
     DiagnosticEvent:
       type: object
