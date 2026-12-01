@@ -10,7 +10,9 @@
     "build:local": "npm run --silent check:api && tsc --noEmit && vite build --config vite.config.ts",
     "preview:local": "vite preview --config vite.config.ts",
     "generate:api": "openapi-typescript ../spec/management.openapi.yaml -o shared/api.generated.ts --default-non-nullable false",
-    "check:api": "openapi-typescript ../spec/management.openapi.yaml -o shared/api.generated.ts --default-non-nullable false --check"
+    "check:api": "openapi-typescript ../spec/management.openapi.yaml -o shared/api.generated.ts --default-non-nullable false --check",
+    "build:fleet": "npm run --silent check:api && tsc --noEmit && vite build --config vite-fleet.config.ts",
+    "preview:fleet": "vite preview --config vite-fleet.config.ts"
   },
   "dependencies": {
     "react": "19.3.1",
