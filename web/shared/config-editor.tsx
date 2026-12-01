@@ -132,7 +132,7 @@ function EthernetFields({ initial }: { initial: Ethernet }) {
       {mode === "static" && <div className="field-grid">
         <label>IPv4-адрес <input name="ethernet.address" defaultValue={fixed?.address} placeholder="192.168.1.20" required /></label>
         <label>Длина префикса <input name="ethernet.prefix_length" type="number" min={1} max={32} defaultValue={fixed?.prefix_length ?? 24} required /></label>
-        <label>Шлюз <input name="ethernet.gateway" defaultValue={fixed?.gateway} /></label>
+        <label>Шлюз <input name="ethernet.gateway" defaultValue={fixed?.gateway ?? undefined} /></label>
         <label>DNS через запятую <input name="ethernet.dns" defaultValue={fixed?.dns?.join(", ")} /></label>
       </div>}
     </fieldset>

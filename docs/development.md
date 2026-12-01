@@ -139,3 +139,6 @@ bash tools/build-esp-idf.sh --react-ui
 ```
 
 Файлы в `dist/` получают суффиксы `-react-ui` и `-esp-idf-react-ui`. Команды без опции продолжают собирать действующий локальный UI. Сравнение на плате включает работу без внешних сетевых запросов, подтверждение пробных настроек, локальное подписанное OTA, задержки и минимум внутренней памяти. [План приёмки](web-management.md#приёмка)
+
+
+После изменения [OpenAPI](../spec/management.openapi.yaml) обновите общие TypeScript-типы командой `npm --prefix web run generate:api`. Сборка проверяет, что файл типов соответствует схеме. [Генератор OpenAPI TypeScript](https://openapi-ts.dev/cli)

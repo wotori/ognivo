@@ -1,11 +1,6 @@
-import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, GatewayConfig, Job } from "../shared/management";
+import type { ConfigSnapshot, DeviceStatus, DiagnosticEvent, GatewayConfig, Job, LocalSession } from "../shared/management";
 
-export type Session = {
-  role: "admin" | "viewer";
-  csrf_token: string;
-  expires_at: string;
-  password_change_required: boolean;
-};
+export type Session = LocalSession;
 
 export class ApiError extends Error {
   constructor(public readonly status: number, public readonly code: string) {

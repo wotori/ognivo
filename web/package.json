@@ -7,8 +7,10 @@
     "node": "^20.19.0 || >=22.12.0"
   },
   "scripts": {
-    "build:local": "tsc --noEmit && vite build --config vite.config.ts",
-    "preview:local": "vite preview --config vite.config.ts"
+    "build:local": "npm run --silent check:api && tsc --noEmit && vite build --config vite.config.ts",
+    "preview:local": "vite preview --config vite.config.ts",
+    "generate:api": "openapi-typescript ../spec/management.openapi.yaml -o shared/api.generated.ts --default-non-nullable false",
+    "check:api": "openapi-typescript ../spec/management.openapi.yaml -o shared/api.generated.ts --default-non-nullable false --check"
   },
   "dependencies": {
     "react": "19.3.1",
@@ -17,6 +19,7 @@
   "devDependencies": {
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "openapi-typescript": "7.13.0",
     "typescript": "5.9.3",
     "vite": "8.3.6"
   }

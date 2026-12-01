@@ -799,22 +799,24 @@ components:
           identification_hex: false
           eldis_serial_hex: false
     EthernetConfig:
-      type: object
-      required: [mode]
-      properties:
-        mode: { enum: [dhcp, static] }
-        address: { type: string, format: ipv4 }
-        prefix_length: { type: integer, minimum: 1, maximum: 32 }
-        gateway: { type: string, format: ipv4 }
-        dns:
-          type: array
-          maxItems: 2
-          items: { type: string, format: ipv4 }
-      if:
-        properties:
-          mode: { const: static }
-      then:
-        required: [address, prefix_length]
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [mode]
+          properties:
+            mode: { const: dhcp }
+        - type: object
+          additionalProperties: false
+          required: [mode, address, prefix_length]
+          properties:
+            mode: { const: static }
+            address: { type: string, format: ipv4 }
+            prefix_length: { type: integer, minimum: 1, maximum: 32 }
+            gateway: { type: [string, 'null'], format: ipv4 }
+            dns:
+              type: array
+              maxItems: 2
+              items: { type: string, format: ipv4 }
     PortConfig:
       type: object
       required: [mode, baud_rate, data_bits, parity, stop_bits]
@@ -845,41 +847,6 @@ components:
               unit_id: { type: integer, minimum: 1, maximum: 247 }
               first_address: { type: integer, minimum: 0, maximum: 65535 }
               last_address: { type: integer, minimum: 0, maximum: 65535 }
-        exchange_profiles:
-          type: array
-          maxItems: 16
-          items: { $ref: '#/components/schemas/ExchangeProfile' }
-        poll_profiles:
-          type: array
-          maxItems: 16
-          items: { $ref: '#/components/schemas/PollProfile' }
-    ExchangeProfile:
-      type: object
-      required: [profile_id, end_rule, reply_timeout_ms]
-      properties:
-        profile_id: { type: string, minLength: 1, maxLength: 64 }
-        end_rule: { enum: [fixed_length, idle_gap] }
-        response_bytes: { type: integer, minimum: 1, maximum: 4096 }
-        idle_gap_ms: { type: integer, minimum: 1, maximum: 1000 }
-        reply_timeout_ms: { type: integer, minimum: 10, maximum: 10000 }
-      if:
-        properties:
-          end_rule: { const: fixed_length }
-      then:
-        required: [response_bytes]
-      else:
-        required: [idle_gap_ms]
-    PollProfile:
-      type: object
-      required: [profile_id, unit_id, function, first_register, count, interval_s, reply_timeout_ms]
-      properties:
-        profile_id: { type: string, maxLength: 64 }
-        unit_id: { type: integer, minimum: 1, maximum: 247 }
-        function: { enum: [3, 4] }
-        first_register: { type: integer, minimum: 0, maximum: 65535 }
-        count: { type: integer, minimum: 1, maximum: 125 }
-        interval_s: { type: integer, minimum: 1, maximum: 86400 }
-        reply_timeout_ms: { type: integer, minimum: 10, maximum: 10000 }
     DeviceCommand:
       type: object
       required: [kind, expires_at]
@@ -923,7 +890,7 @@ components:
       required: [job_id, kind, state]
       properties:
         job_id: { type: string, format: uuid }
-        kind: { enum: [config, firmware_update, reboot, diagnostics] }
+        kind: { enum: [config, firmware_update, diagnostics] }
         state:
           enum:
             - queued
