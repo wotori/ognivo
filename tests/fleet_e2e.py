@@ -273,8 +273,10 @@ async def exercise(tmp):
             assert json.loads(await ws.recv())["type"] == "status"
             assert json.loads(await ws.recv())["id"] == legacy_job
 
-        async def ready(ws, durable):
+        async def ready(ws, durable, trial_report=False):
             capabilities = ["remote_config", "durable_jobs"] if durable else ["remote_config"]
+            if trial_report:
+                capabilities.append("config_trial_report")
             handshake = hello | {"id": str(uuid.uuid4()),
                                  "body": hello["body"] | {"capabilities": capabilities}}
             await ws.send(json.dumps(handshake))
@@ -326,6 +328,88 @@ async def exercise(tmp):
         async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
             await ready(ws, True)
             await expect_idle(ws)
+
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
+            sid = await ready(ws, True, trial_report=True)
+
+            async def observe(revision=0, active_config=None, **metadata):
+                config_report = {"active_revision": revision, "active_config": active_config or config, **metadata}
+                packet = env("heartbeat", {"status": reported, "config": config_report})
+                await ws.send(json.dumps(packet | {"session_id": sid}))
+                assert json.loads(await ws.recv())["type"] == "status"
+
+            def job(id):
+                status, result = http("GET", f"/{device}/jobs/{id}")
+                assert status == 200
+                return result
+
+            async def start_config(revision, active_config, candidate):
+                trial = str(uuid.uuid4())
+                status, fleet_config = http("GET", path)
+                assert status == 200
+                headers = {"If-Match": f'"{fleet_config["desired_revision"]}"', "Idempotency-Key": trial}
+                assert http("PUT", path, body | {"base_revision": revision, "config": candidate},
+                            extra=headers)[0] == 202
+                await observe(revision, active_config)
+                command = json.loads(await ws.recv())
+                assert command["type"] == "config.apply" and command["id"] == trial
+                return trial
+
+            async def reply(id, state, revision):
+                packet = env("job.result", {"job_id": id, "state": state, "config_revision": revision})
+                await ws.send(json.dumps(packet | {"session_id": sid, "reply_to": id}))
+
+            candidate = config | {"ports": config["ports"] | {
+                "rs232": config["ports"]["rs232"] | {"baud_rate": 19200}}}
+            trial = await start_config(0, config, candidate)
+            pending = {"job_id": trial, "config_revision": 1, "state": "applying", "remaining_seconds": 90}
+            await reply(trial, "awaiting_confirmation", 1)
+            await observe(trial_job_id=trial, trial=pending)
+            assert job(trial)["state"] == "applying"
+
+            applied = pending | {"state": "awaiting_confirmation", "remaining_seconds": 60}
+            await observe(trial_job_id=trial, trial=applied | {"config_revision": 2})
+            assert job(trial)["state"] == "applying"
+            await observe(trial_job_id=trial, trial=applied)
+            assert job(trial)["state"] == "awaiting_confirmation"
+            assert http("GET", path)[1]["reported"]["trial"] == applied
+
+            confirm = str(uuid.uuid4())
+            confirmation = {"kind": "config.confirm", "target_job_id": trial,
+                            "config_revision": 1, "expires_at": body["expires_at"]}
+            assert http("POST", f"/{device}/commands", confirmation,
+                        extra={"Idempotency-Key": confirm})[0] == 202
+            await observe(trial_job_id=trial, trial=applied)
+            assert json.loads(await ws.recv())["id"] == confirm
+            await reply(confirm, "succeeded", 1)
+            outcome = {"job_id": trial, "config_revision": 1, "state": "succeeded"}
+            await observe(last_trial=outcome)
+            assert job(confirm)["state"] == "succeeded"
+            assert job(trial)["state"] == "awaiting_confirmation"
+            await observe(1, candidate, last_trial=outcome)
+            assert job(trial) == {"job_id": trial, "kind": "config", "state": "succeeded", "config_revision": 1}
+
+            another = config | {"ports": config["ports"] | {
+                "rs232": config["ports"]["rs232"] | {"baud_rate": 38400}}}
+            local_trial = await start_config(1, candidate, another)
+            local_success = {"job_id": local_trial, "config_revision": 2, "state": "succeeded"}
+            await reply(local_trial, "succeeded", 2)
+            await observe(1, candidate, last_trial=local_success)
+            assert job(local_trial)["state"] == "applying"
+            await observe(2, another, last_trial=local_success)
+            assert job(local_trial)["state"] == "succeeded"
+
+            for state in ("rolled_back", "cancelled"):
+                reverted = await start_config(2, another, config)
+                result = {"job_id": reverted, "config_revision": 3, "state": state}
+                await observe(3, another, last_trial=result | {"config_revision": 4})
+                await observe(2, another, last_trial=result | {"job_id": durable_job})
+                assert job(reverted)["state"] == "applying"
+                assert job(durable_job)["state"] == "unknown_outcome"
+                await observe(2, another, last_trial=result)
+                await reply(reverted, "failed", 3)
+                await observe(2, another, last_trial=result)
+                assert job(reverted) == {"job_id": reverted, "kind": "config", "state": state, "config_revision": 3}
     finally:
         p.terminate();p.wait(4)
 

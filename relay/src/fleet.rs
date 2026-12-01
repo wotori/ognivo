@@ -8,9 +8,15 @@ use axum::{
 };
 use axum_server::tls_rustls::RustlsConfig;
 use gateway_core::config::Config;
-use gateway_protocol::wss::report::{ConfigReport, DeviceStatus, JobReport, JobState, Link};
+use gateway_protocol::wss::{
+    self,
+    report::{
+        ConfigReport, ConfigTrialOutcomeState, ConfigTrialState, DeviceStatus, JobReport, JobState,
+        Link,
+    },
+};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -147,10 +153,16 @@ impl Fleet {
                 .is_ok_and(|config| config.valid())
         });
         let snapshot_json = report.as_ref().map(serde_json::to_string).transpose()?;
-        self.db.lock().unwrap().execute(
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute(
             "UPDATE devices SET status=?1,report=coalesce(?2,report),desired=coalesce(desired,?3) WHERE id=?4",
-            params![serde_json::to_string(&status)?, snapshot_json, report.map(|s|s.active_config.to_string()), id.to_string()],
+            params![serde_json::to_string(&status)?, snapshot_json, report.as_ref().map(|s|s.active_config.to_string()), id.to_string()],
         )?;
+        if let Some(report) = report.as_ref() {
+            reconcile_config_trial(&tx, id, report)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -259,15 +271,123 @@ impl Fleet {
         tx.commit()?;
         Ok(Some(json!({"v":1,"type":wire,"id":key,"body":body})))
     }
-    pub fn result(&self, id: Uuid, report: JobReport) -> Result<(), Error> {
+    pub fn result(
+        &self,
+        id: Uuid,
+        report: JobReport,
+        config_trial_report: bool,
+    ) -> Result<(), Error> {
         let key = Uuid::parse_str(&report.job_id)?;
+        // A capable device reports application and completion in an authenticated
+        // configuration snapshot once the effective configuration reaches the board.
+        let receipt = config_trial_report && report.state == JobState::AwaitingConfirmation;
+        let snapshot_only = config_trial_report
+            && matches!(
+                report.state,
+                JobState::Succeeded | JobState::Cancelled | JobState::RolledBack
+            );
         let saved = serde_json::to_value(report)?;
         self.db.lock().unwrap().execute(
-            "UPDATE jobs SET state=?,result=? WHERE device=? AND id=? AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')",
-            params![saved["state"].as_str(), saved.to_string(), id.to_string(), key.to_string()],
+            "UPDATE jobs SET
+               state=CASE WHEN ?1 AND wire='config.apply' THEN state ELSE ?2 END,
+               result=CASE WHEN ?1 AND wire='config.apply' THEN '{}' ELSE ?3 END
+             WHERE device=?4 AND id=?5
+             AND state IN ('applying','unknown_outcome','awaiting_image','receiving','staged','rebooting')
+             AND NOT (?6 AND wire='config.apply')",
+            params![receipt, saved["state"].as_str(), saved.to_string(), id.to_string(), key.to_string(), snapshot_only],
         )?;
         Ok(())
     }
+}
+
+fn reconcile_config_trial(
+    tx: &Transaction<'_>,
+    device: Uuid,
+    report: &ConfigReport<Value>,
+) -> Result<(), Error> {
+    if let Some(trial) = &report.trial {
+        if matches!(trial.state, ConfigTrialState::AwaitingConfirmation)
+            && trial.remaining_seconds > 0
+            && report.active_revision.checked_add(1) == Some(trial.config_revision)
+            && report
+                .trial_job_id
+                .as_deref()
+                .is_none_or(|id| id.eq_ignore_ascii_case(&trial.job_id))
+        {
+            save_config_trial(
+                tx,
+                device,
+                &trial.job_id,
+                trial.config_revision,
+                JobState::AwaitingConfirmation,
+            )?;
+        }
+    }
+
+    let Some(outcome) = &report.last_trial else {
+        return Ok(());
+    };
+    if report
+        .trial_job_id
+        .as_deref()
+        .is_some_and(|id| id.eq_ignore_ascii_case(&outcome.job_id))
+        || report
+            .trial
+            .as_ref()
+            .is_some_and(|trial| trial.job_id.eq_ignore_ascii_case(&outcome.job_id))
+    {
+        return Ok(());
+    }
+    let state = match outcome.state {
+        ConfigTrialOutcomeState::Succeeded if report.active_revision == outcome.config_revision => {
+            JobState::Succeeded
+        }
+        ConfigTrialOutcomeState::Cancelled
+            if report.active_revision.checked_add(1) == Some(outcome.config_revision) =>
+        {
+            JobState::Cancelled
+        }
+        ConfigTrialOutcomeState::RolledBack
+            if report.active_revision.checked_add(1) == Some(outcome.config_revision) =>
+        {
+            JobState::RolledBack
+        }
+        _ => return Ok(()),
+    };
+    save_config_trial(tx, device, &outcome.job_id, outcome.config_revision, state)
+}
+
+fn save_config_trial(
+    tx: &Transaction<'_>,
+    device: Uuid,
+    job: &str,
+    revision: u32,
+    state: JobState,
+) -> Result<(), Error> {
+    if !wss::uuid(job) {
+        return Ok(());
+    }
+    let job = Uuid::parse_str(job)?;
+    let Some(base) = revision.checked_sub(1).filter(|_| !job.is_nil()) else {
+        return Ok(());
+    };
+    let mut report = JobReport::new(job.to_string(), state);
+    report.config_revision = Some(revision);
+    let result = serde_json::to_value(report)?;
+    tx.execute(
+        "UPDATE jobs SET state=?1,result=?2
+         WHERE device=?3 AND id=?4 AND wire='config.apply'
+         AND state IN ('applying','unknown_outcome','awaiting_confirmation')
+         AND json_extract(request,'$.base_revision')=?5",
+        params![
+            result["state"].as_str(),
+            result.to_string(),
+            device.to_string(),
+            job.to_string(),
+            base
+        ],
+    )?;
+    Ok(())
 }
 
 #[derive(Deserialize)]

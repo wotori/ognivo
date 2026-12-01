@@ -158,6 +158,10 @@ async fn serve(
         .capabilities
         .iter()
         .any(|cap| cap == wss::CAP_DURABLE_JOBS);
+    let config_trial_report = info
+        .capabilities
+        .iter()
+        .any(|cap| cap == wss::CAP_CONFIG_TRIAL_REPORT);
     let mut resume_jobs = durable_jobs;
     let generation = Uuid::new_v4();
     let serial_chunk_bytes = info
@@ -263,7 +267,7 @@ async fn serve(
                             }
                             "job.result"=>{
                                 let report=frame.job_result().map_err(|_|"invalid job result")?;
-                                if let Some(f)=&fleet{f.result(id,report)?;}
+                                if let Some(f)=&fleet{f.result(id,report,config_trial_report)?;}
                                 vec![]
                             },
                             _=>return Err("unsupported operation".into()),
