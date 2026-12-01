@@ -1283,7 +1283,23 @@ export interface components {
         };
         SupportReport: {
             diagnostics: components["schemas"]["SupportDiagnostics"];
+            startup?: components["schemas"]["StartupDiagnostics"];
             events: components["schemas"]["DiagnosticEvent"][];
+        };
+        /** @description Первые отметки сетевого запуска в миллисекундах от текущей загрузки. Доступно в локальном отчёте. */
+        StartupDiagnostics: {
+            /** Format: uint64 */
+            ethernet_address_ms?: number;
+            /** Format: uint64 */
+            relay_online_ms?: number;
+            clock?: {
+                /** Format: uint64 */
+                ready_ms: number;
+                /** @enum {unknown} */
+                source: "retained" | "signed" | "service";
+                /** @description Для signed, позиция узла времени в списке relay на момент получения UTC. */
+                server_position?: number;
+            };
         };
         SupportDiagnostics: {
             /** @constant */

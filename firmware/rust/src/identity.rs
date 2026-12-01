@@ -4,7 +4,9 @@ use core::{
 };
 use gateway_core::maintenance::ActivityGate;
 use gateway_protocol::{
-    deadline::utc_from_calendar, time_bootstrap::VALID_EPOCH, wss::report::CertificateValidity,
+    deadline::utc_from_calendar,
+    time_bootstrap::VALID_EPOCH,
+    wss::report::{CertificateValidity, StartupClockSource},
 };
 
 static TIME_TRUSTED: AtomicBool = AtomicBool::new(false);
@@ -122,6 +124,9 @@ pub fn start() -> bool {
                 && identity_clock_floor(&mut floor)
                 && valid_retained_time(relay_utc(), floor)
         };
+        if retained {
+            crate::diagnostics::record_clock_ready(StartupClockSource::Retained);
+        }
         TIME_TRUSTED.store(retained, Ordering::Release);
     }
     provisioned
@@ -137,18 +142,20 @@ pub extern "C" fn trusted_time() -> bool {
 }
 
 pub fn set_clock(epoch: i64) -> bool {
-    update_clock(epoch, false)
+    update_clock(epoch, StartupClockSource::Service)
 }
 
-pub fn bootstrap_clock(epoch: i64) -> bool {
-    update_clock(epoch, true)
+pub fn bootstrap_clock(epoch: i64, server_position: u8) -> bool {
+    update_clock(epoch, StartupClockSource::Signed { server_position })
 }
 
-fn update_clock(epoch: i64, only_when_untrusted: bool) -> bool {
+fn update_clock(epoch: i64, source: StartupClockSource) -> bool {
     let Some(_write) = CLOCK_WRITE.acquire() else {
         return false;
     };
-    if !VALID_EPOCH.contains(&epoch) || (only_when_untrusted && trusted_time()) {
+    if !VALID_EPOCH.contains(&epoch)
+        || (matches!(source, StartupClockSource::Signed { .. }) && trusted_time())
+    {
         return false;
     }
     // Persist the floor before exposing the new time to TLS and telemetry.
@@ -160,6 +167,9 @@ fn update_clock(epoch: i64, only_when_untrusted: bool) -> bool {
         return false;
     }
     let applied = unsafe { identity_set_clock(epoch) };
+    if applied {
+        crate::diagnostics::record_clock_ready(source);
+    }
     TIME_TRUSTED.store(applied, Ordering::Release);
     applied
 }
@@ -203,19 +213,25 @@ mod tests {
     fn signed_time_requires_a_durable_floor_and_cannot_replace_a_trusted_clock() {
         let floor = 1_800_000_000;
         FLOOR.store(floor, Ordering::Relaxed);
-        assert!(!bootstrap_clock(floor - 1));
+        assert!(!bootstrap_clock(floor - 1, 1));
         assert_eq!(WALL_CLOCK.load(Ordering::Relaxed), 0);
         STORAGE_READY.store(false, Ordering::Relaxed);
-        assert!(!bootstrap_clock(floor + 1));
+        assert!(!bootstrap_clock(floor + 1, 1));
         assert!(!trusted_time());
+        assert!(crate::diagnostics::startup().clock.is_none());
         assert_eq!(WALL_CLOCK.load(Ordering::Relaxed), 0);
         STORAGE_READY.store(true, Ordering::Relaxed);
-        assert!(bootstrap_clock(floor + 1));
+        assert!(bootstrap_clock(floor + 1, 2));
         assert!(trusted_time());
-        assert!(!bootstrap_clock(floor + 2));
+        assert!(!bootstrap_clock(floor + 2, 1));
         assert_eq!(WALL_CLOCK.load(Ordering::Relaxed), floor + 1);
         assert!(set_clock(floor + 2));
         assert_eq!(WALL_CLOCK.load(Ordering::Relaxed), floor + 2);
+        let clock = crate::diagnostics::startup().clock.unwrap();
+        assert_eq!(
+            serde_json::to_value(clock).unwrap(),
+            serde_json::json!({"ready_ms": clock.ready_ms, "source": "signed", "server_position": 2})
+        );
     }
 
     #[test]

@@ -9,6 +9,8 @@ from playwright.sync_api import sync_playwright
 
 ROOT=Path(__file__).resolve().parents[1]
 SUPPORT=json.loads((ROOT/"tests"/"fixtures"/"support-report.json").read_text())
+SUPPORT["startup"] = {"ethernet_address_ms": 750, "clock": {
+    "ready_ms": 1020, "source": "signed", "server_position": 2}, "relay_online_ms": 1470}
 CFG={"schema_version":1,"network":{"ethernet":{"mode":"dhcp"}},"relay":{"policy":"mtls","endpoints":["wss://relay.test/device/v1/connect"]},
      "ports":{p:{"mode":mode,"baud_rate":9600,"data_bits":8,"parity":"none","stop_bits":1} for p, mode in [("rs232","raw"),("rs485","modbus_gateway")]}}
 LINE_OVERRIDE = {

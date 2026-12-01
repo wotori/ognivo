@@ -17,7 +17,8 @@ extern void enrollment_credentials(const void *candidate, const char **certifica
 bool relay_ethernet_ready(void)
 {
     esp_netif_ip_info_t ip;
-    return esp_netif_get_ip_info(ethernet, &ip) == ESP_OK && ip.ip.addr != 0;
+    return ethernet && esp_netif_is_netif_up(ethernet)
+        && esp_netif_get_ip_info(ethernet, &ip) == ESP_OK && ip.ip.addr != 0;
 }
 
 int64_t relay_utc(void) { return time(NULL); }

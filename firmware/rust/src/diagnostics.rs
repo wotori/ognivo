@@ -7,12 +7,15 @@ use core::{
 use gateway_core::diagnostics::{
     future_checkpoint, Checkpoint, Event, Journal, CHECKPOINT_BYTES, HISTORY_DEPTH,
 };
-use gateway_protocol::wss::report::{Diagnostic, Level, DIAGNOSTIC_CODES};
+use gateway_protocol::wss::report::{
+    Diagnostic, Level, StartupClock, StartupClockSource, StartupDiagnostics, DIAGNOSTIC_CODES,
+};
 
 const FIRST_FLUSH_US: i64 = 5_000_000;
 const WRITE_INTERVAL_US: i64 = 30_000_000;
 
 struct State {
+    startup: StartupDiagnostics,
     current: Journal<Event, HISTORY_DEPTH>,
     durable: Journal<Event, HISTORY_DEPTH>,
     archived: Journal<Event, HISTORY_DEPTH>,
@@ -27,6 +30,11 @@ struct State {
 impl State {
     const fn new() -> Self {
         Self {
+            startup: StartupDiagnostics {
+                ethernet_address_ms: None,
+                clock: None,
+                relay_online_ms: None,
+            },
             current: Journal::new(),
             durable: Journal::new(),
             archived: Journal::new(),
@@ -40,6 +48,22 @@ impl State {
     }
 
     fn record(&mut self, event: Event) {
+        if event.success {
+            match event.code {
+                // These values match the adapter's Ethernet and relay diagnostic codes.
+                1 => {
+                    self.startup
+                        .ethernet_address_ms
+                        .get_or_insert(event.monotonic_ms);
+                }
+                2 => {
+                    self.startup
+                        .relay_online_ms
+                        .get_or_insert(event.monotonic_ms);
+                }
+                _ => (),
+            }
+        }
         self.current.push(event);
         if event.persistent() {
             self.durable.push(event);
@@ -102,6 +126,31 @@ fn access<T>(operation: impl FnOnce(&mut State) -> T) -> T {
         diagnostics_unlock();
         result
     }
+}
+
+fn monotonic_ms() -> u64 {
+    (unsafe { esp_timer_get_time() } / 1_000) as u64
+}
+
+pub fn startup() -> StartupDiagnostics {
+    access(|state| state.startup)
+}
+
+pub fn record_ethernet_ready() {
+    let now = monotonic_ms();
+    access(|state| {
+        state.startup.ethernet_address_ms.get_or_insert(now);
+    });
+}
+
+pub fn record_clock_ready(source: StartupClockSource) {
+    let ready_ms = monotonic_ms();
+    access(|state| {
+        state
+            .startup
+            .clock
+            .get_or_insert(StartupClock { ready_ms, source });
+    });
 }
 
 struct Writer;
@@ -197,7 +246,7 @@ pub extern "C" fn diag_event(code: c_int, success: bool) {
     let event = Event {
         code: code as u8,
         success,
-        monotonic_ms: (unsafe { esp_timer_get_time() } / 1_000) as u64,
+        monotonic_ms: monotonic_ms(),
     };
     access(|state| state.record(event));
 }
@@ -298,5 +347,32 @@ mod tests {
         state.record(event(0, 1));
         assert!(state.current.events().eq([event(0, 1)]));
         assert!(state.checkpoint().is_none());
+    }
+
+    #[test]
+    fn startup_keeps_first_successes_after_the_event_ring_wraps() {
+        let mut first_boot = State::new();
+        first_boot.recover(None, false);
+        first_boot.record(event(1, 400));
+        first_boot.record(event(2, 900));
+        let (saved, _) = first_boot.checkpoint().unwrap();
+
+        let mut state = State::new();
+        state.recover(Some(saved), false);
+        assert!(state.startup.ethernet_address_ms.is_none());
+        assert!(state.startup.relay_online_ms.is_none());
+        state.record(Event {
+            success: false,
+            ..event(1, 10)
+        });
+        state.record(event(1, 100));
+        state.record(event(2, 200));
+        state.record(event(1, 250));
+        state.record(event(2, 300));
+        for index in 0..64 {
+            state.record(event(6, 400 + index));
+        }
+        assert_eq!(state.startup.ethernet_address_ms, Some(100));
+        assert_eq!(state.startup.relay_online_ms, Some(200));
     }
 }

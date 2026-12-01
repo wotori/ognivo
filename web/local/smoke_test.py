@@ -10,6 +10,8 @@ from playwright.sync_api import sync_playwright
 
 ASSETS = Path(__file__).resolve().parents[1] / "dist-local"
 SUPPORT = json.loads((ASSETS.parents[1] / "tests" / "fixtures" / "support-report.json").read_text())
+SUPPORT["startup"] = {"ethernet_address_ms": 750, "clock": {
+    "ready_ms": 1020, "source": "signed", "server_position": 2}, "relay_online_ms": 1470}
 FILES = {"index.html", "app.js", "style.css"}
 CSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
 PORT = {"state": "idle", "rx_bytes": 8, "tx_bytes": 9, "timeouts": 0}

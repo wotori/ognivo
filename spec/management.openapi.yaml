@@ -1728,10 +1728,30 @@ components:
       additionalProperties: false
       properties:
         diagnostics: { $ref: '#/components/schemas/SupportDiagnostics' }
+        startup: { $ref: '#/components/schemas/StartupDiagnostics' }
         events:
           type: array
           maxItems: 32
           items: { $ref: '#/components/schemas/DiagnosticEvent' }
+    StartupDiagnostics:
+      type: object
+      additionalProperties: false
+      description: Первые отметки сетевого запуска в миллисекундах от текущей загрузки. Доступно в локальном отчёте.
+      properties:
+        ethernet_address_ms: { type: integer, format: uint64, minimum: 0 }
+        relay_online_ms: { type: integer, format: uint64, minimum: 0 }
+        clock:
+          type: object
+          additionalProperties: false
+          required: [ready_ms, source]
+          properties:
+            ready_ms: { type: integer, format: uint64, minimum: 0 }
+            source: { enum: [retained, signed, service] }
+            server_position:
+              type: integer
+              minimum: 1
+              maximum: 9
+              description: Для signed, позиция узла времени в списке relay на момент получения UTC.
     SupportDiagnostics:
       type: object
       additionalProperties: false

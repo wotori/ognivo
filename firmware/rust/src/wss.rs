@@ -383,12 +383,17 @@ extern "C" fn task(_: *mut c_void) {
     let mut next_time_attempt = 0;
     let mut rotation = rotation::Scheduler::new();
     let mut previous_epoch = None;
+    let mut ethernet_seen = false;
     loop {
         let config = settings::network_snapshot().filter(|_| unsafe { relay_ethernet_ready() });
         let Some(settings::NetworkSnapshot { links, epoch, .. }) = config else {
             serial_io::delay(1_000);
             continue;
         };
+        if !ethernet_seen {
+            crate::diagnostics::record_ethernet_ready();
+            ethernet_seen = true;
+        }
         if previous_epoch != Some(epoch) {
             previous_epoch = Some(epoch);
             retry = Retry::new();
@@ -402,7 +407,7 @@ extern "C" fn task(_: *mut c_void) {
                 if let Some(host) =
                     endpoint(&relay.endpoints[slot]).and_then(|(host, _)| CString::new(host).ok())
                 {
-                    let _ = source.synchronize(&host);
+                    let _ = source.synchronize(&host, (slot + 1) as u8);
                 }
                 let mut jitter = [0; 4];
                 identity::fill_random(&mut jitter);

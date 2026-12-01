@@ -448,13 +448,17 @@ fn route(request: &Request, path: &str) -> Response {
         (Method::Get, "/api/v1/diagnostics") => {
             request.json(200, serde_json::to_vec(&diagnostics::events()))
         }
-        (Method::Get, "/api/v1/diagnostics/report") => request.json(
-            200,
-            serde_json::to_vec(&SupportReport {
-                diagnostics: DeviceSnapshot::read().support(),
-                events: diagnostics::events(),
-            }),
-        ),
+        (Method::Get, "/api/v1/diagnostics/report") => {
+            let startup = diagnostics::startup();
+            request.json(
+                200,
+                serde_json::to_vec(&SupportReport {
+                    diagnostics: DeviceSnapshot::read().support(),
+                    events: diagnostics::events(),
+                    startup,
+                }),
+            )
+        }
         (Method::Get, "/api/v1/status") => {
             request.json(200, serde_json::to_vec(&DeviceSnapshot::read().status()))
         }

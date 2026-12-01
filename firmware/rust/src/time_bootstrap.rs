@@ -28,7 +28,7 @@ impl Source {
         (port != 0 && !key.is_empty()).then_some(Self { port, key })
     }
 
-    pub fn synchronize(&self, host: &CStr) -> Option<()> {
+    pub fn synchronize(&self, host: &CStr, server_position: u8) -> Option<()> {
         let socket = Socket::connect(host, self.port)?;
         let mut nonce = [0; wire::NONCE_SIZE];
         if !unsafe { service_random(nonce.as_mut_ptr(), nonce.len()) } {
@@ -49,6 +49,6 @@ impl Source {
         if tcp::now().saturating_sub(started) > wire::MAX_ELAPSED_US {
             return None;
         }
-        identity::bootstrap_clock(utc).then_some(())
+        identity::bootstrap_clock(utc, server_position).then_some(())
     }
 }

@@ -191,6 +191,32 @@ pub const SUPPORT_JOB_EVENTS: usize = 20;
 pub struct SupportReport {
     pub diagnostics: SupportDiagnostics,
     pub events: Vec<Diagnostic>,
+    pub startup: StartupDiagnostics,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct StartupDiagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ethernet_address_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<StartupClock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_online_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct StartupClock {
+    pub ready_ms: u64,
+    #[serde(flatten)]
+    pub source: StartupClockSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum StartupClockSource {
+    Retained,
+    Signed { server_position: u8 },
+    Service,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
