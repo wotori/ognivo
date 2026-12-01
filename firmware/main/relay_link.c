@@ -1,3 +1,4 @@
+#include "board.h"
 #include "diagnostics.h"
 #include "identity.h"
 #include <string.h>
@@ -7,6 +8,7 @@
 #include "esp_transport_ws.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "lwip/sockets.h"
 
 typedef struct {
     esp_transport_handle_t tls, websocket;
@@ -48,6 +50,8 @@ void relay_close(relay_handles_t *connection)
 bool relay_connect(const char *host, uint16_t port, const char *path, const char *protocol,
                    unsigned wait_ms, const void *candidate, relay_handles_t *out)
 {
+    struct ifreq interface;
+    if (!board_ethernet_interface(&interface)) return false;
     out->tls = esp_transport_ssl_init();
     if (!out->tls) return false;
     out->websocket = esp_transport_ws_init(out->tls);
@@ -58,8 +62,12 @@ bool relay_connect(const char *host, uint16_t port, const char *path, const char
         esp_transport_ssl_set_client_cert_data(out->tls, certificate, strlen(certificate));
         esp_transport_ssl_set_client_key_data(out->tls, key, strlen(key));
         esp_transport_ws_set_path(out->websocket, path);
-        if (esp_transport_ws_set_subprotocol(out->websocket, protocol) == ESP_OK &&
-            esp_transport_connect(out->websocket, host, port, wait_ms) == 0) return true;
+        esp_transport_ssl_set_interface_name(out->tls, &interface);
+        bool connected = esp_transport_ws_set_subprotocol(out->websocket, protocol) == ESP_OK &&
+            esp_transport_connect(out->websocket, host, port, wait_ms) == 0;
+        // ESP-TLS borrows the name. The synchronous connect has applied it to the socket.
+        esp_transport_ssl_set_interface_name(out->tls, NULL);
+        if (connected) return true;
     }
     relay_close(out);
     return false;

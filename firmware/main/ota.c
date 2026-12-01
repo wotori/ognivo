@@ -1,9 +1,11 @@
+#include "board.h"
 #include "identity.h"
 #include "manifest.h"
 #include "settings.h"
 #include "driver/uart.h"
 #include "esp_app_desc.h"
 #include "esp_http_client.h"
+#include "lwip/sockets.h"
 #include "esp_ota_ops.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -134,7 +136,10 @@ void ota_digest_drop(mbedtls_sha256_context *context)
 
 esp_http_client_handle_t ota_http_open(const char *url, const char *auth, int64_t *length)
 {
+    struct ifreq interface;
+    if (!board_ethernet_interface(&interface)) return NULL;
     const esp_http_client_config_t config = {
+        .if_name = &interface,
         .url = url, .cert_pem = unit.ca, .timeout_ms = 5000,
         .disable_auto_redirect = true, .transport_type = HTTP_TRANSPORT_OVER_SSL,
     };

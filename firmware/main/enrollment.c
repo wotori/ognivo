@@ -1,5 +1,7 @@
+#include "board.h"
 #include "identity.h"
 #include "esp_http_client.h"
+#include "lwip/sockets.h"
 #include "mbedtls/ecp.h"
 #include "mbedtls/oid.h"
 #include "mbedtls/pk.h"
@@ -404,7 +406,10 @@ static int fleet_https(const char *path, const char *port, esp_http_client_metho
     response_t response = {.data = output, .capacity = capacity};
     const char *certificate = NULL, *key = NULL;
     if (mutual) enrollment_credentials(candidate, &certificate, &key);
+    struct ifreq interface;
+    if (!board_ethernet_interface(&interface)) return -1;
     const esp_http_client_config_t config = {
+        .if_name = &interface,
         .url = url,
         .cert_pem = unit.ca,
         .method = method,

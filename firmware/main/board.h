@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 #include "esp_netif.h"
 #define ETH_MOSI 11
@@ -21,6 +22,8 @@ typedef struct {
     uint32_t address, mask, gateway, generation;
 } board_ipv4_path_t;
 
+struct ifreq;
+bool board_ethernet_interface(struct ifreq *interface);
 bool board_ethernet_path(board_ipv4_path_t *path);
 void board_hardware_start(void);
 void board_enable_boot_entropy(void);

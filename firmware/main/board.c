@@ -14,6 +14,7 @@
 #include "esp_netif.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
+#include "lwip/sockets.h"
 #include <stdatomic.h>
 
 esp_netif_t *ethernet;
@@ -56,6 +57,14 @@ bool board_ethernet_path(board_ipv4_path_t *path)
     *path = (board_ipv4_path_t){.address = ip.ip.addr, .mask = ip.netmask.addr,
         .gateway = ip.gw.addr, .generation = before};
     return true;
+}
+
+bool board_ethernet_interface(struct ifreq *interface)
+{
+    *interface = (struct ifreq){0};
+    if (!ethernet || !esp_netif_is_netif_up(ethernet)) return false;
+    return esp_netif_get_netif_impl_name(ethernet, interface->ifr_name) == ESP_OK &&
+        interface->ifr_name[0] != '\0';
 }
 
 void board_enable_boot_entropy(void) { bootloader_random_enable(); }

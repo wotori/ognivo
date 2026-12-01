@@ -1,3 +1,4 @@
+#include "board.h"
 #include "ports.h"
 #include "identity.h"
 #include <errno.h>
@@ -233,30 +234,21 @@ static bool wired_address(struct in_addr *address)
     return true;
 }
 
-static int listen_on(const struct sockaddr_in *addr)
+int ports_tcp_listen_wired(uint16_t port)
 {
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port)};
+    struct ifreq interface;
+    if (!wired_address(&address.sin_addr) || !board_ethernet_interface(&interface)) return -1;
+
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     int reuse = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
-        close(fd);
-        return -1;
-    }
-    if (bind(fd, (const struct sockaddr *)addr, sizeof(*addr)) == 0 && listen(fd, 1) == 0) return fd;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0 &&
+        setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &interface, sizeof(interface)) == 0 &&
+        bind(fd, (const struct sockaddr *)&address, sizeof(address)) == 0 &&
+        listen(fd, 1) == 0) return fd;
     close(fd);
     return -1;
-}
-
-int ports_tcp_listen(uint16_t port)
-{
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port)};
-    return listen_on(&addr);
-}
-
-int ports_tcp_listen_wired(uint16_t port)
-{
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port)};
-    return wired_address(&addr.sin_addr) ? listen_on(&addr) : -1;
 }
 
 static int wait_socket(int fd, bool write, uint32_t ms)
@@ -301,7 +293,8 @@ static bool start_tcp(int fd, const struct sockaddr *peer, socklen_t len)
 int ports_tcp_connect(const char *host, uint16_t port)
 {
     struct sockaddr_in local = {.sin_family = AF_INET};
-    if (!wired_address(&local.sin_addr)) return -1;
+    struct ifreq interface;
+    if (!wired_address(&local.sin_addr) || !board_ethernet_interface(&interface)) return -1;
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
     char service[6];
     snprintf(service, sizeof(service), "%u", (unsigned)port);
@@ -311,7 +304,8 @@ int ports_tcp_connect(const char *host, uint16_t port)
     for (struct addrinfo *peer = peers; peer; peer = peer->ai_next) {
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) break;
-        if (bind(fd, (const struct sockaddr *)&local, sizeof(local)) == 0 &&
+        if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &interface, sizeof(interface)) == 0 &&
+            bind(fd, (const struct sockaddr *)&local, sizeof(local)) == 0 &&
             start_tcp(fd, peer->ai_addr, peer->ai_addrlen)) {
             connected = fd;
             break;

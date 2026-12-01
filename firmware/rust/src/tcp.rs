@@ -24,7 +24,6 @@ extern "C" {
     fn ports_read_bench_peer() -> u32;
     fn ports_launch_tcp(raw: Task, modbus: Task);
     fn ports_launch_sensor(poll: Task, uncommissioned: bool);
-    fn ports_tcp_listen(port: u16) -> c_int;
     fn ports_tcp_listen_wired(port: u16) -> c_int;
     fn ports_tcp_connect(host: *const c_char, port: u16) -> c_int;
     fn ports_tcp_poll(fd: c_int, timeout_ms: u32) -> c_int;
@@ -223,7 +222,7 @@ fn receive_prefix(
 fn listener(port: u16, serve: fn(&Socket)) -> ! {
     let allowed = BENCH_PEER.load(Ordering::Acquire);
     loop {
-        if let Some(listener) = Socket::from_fd(unsafe { ports_tcp_listen(port) }) {
+        if let Some(listener) = Socket::listen_wired(port) {
             while let Some((client, peer)) = listener.accept() {
                 if peer == allowed && client.wired() {
                     serve(&client);
