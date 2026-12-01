@@ -1320,6 +1320,14 @@ components:
           maxItems: 8
           description: Номер адреса TCP-клиента при подключении или в активной сессии. Позиции относятся к профилям действующей конфигурации. Null для серверных и неактивных профилей.
           items: { type: [integer, 'null'], minimum: 1, maximum: 8 }
+        tcp_identification_failures:
+          type: array
+          maxItems: 8
+          description: Последние отказы подтверждения преамбулы по порядку профилей действующей конфигурации. Null для профилей без зафиксированного отказа.
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/TcpIdentificationFailure'
+              - type: 'null'
         active_config_revision: { type: integer, minimum: 0 }
         active_slot: { enum: [ota_0, ota_1] }
         link: { enum: [offline, connecting, online, maintenance] }
@@ -1335,6 +1343,17 @@ components:
           properties:
             rs232: { $ref: '#/components/schemas/PortStatus' }
             rs485: { $ref: '#/components/schemas/PortStatus' }
+    TcpIdentificationFailure:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: { enum: [timeout, mismatch, transport] }
+        address_position:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: Номер адреса TCP-клиента, на котором произошёл отказ. У TCP-сервера поле отсутствует.
     PortStatus:
       type: object
       required: [state, rx_bytes, tx_bytes, timeouts, crc_errors, overruns]

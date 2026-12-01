@@ -9,7 +9,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use gateway_core::{
     config::DEFAULT_SHT30_INTERVAL_SECONDS, serial::RAW_LEASE_MS, telemetry::PollSchedule,
 };
-use gateway_protocol::modbus::{tcp_length, MAX_TCP};
+use gateway_protocol::{
+    modbus::{tcp_length, MAX_TCP},
+    wss::report::TcpIdentificationFailureReason,
+};
 
 static BENCH_PEER: AtomicU32 = AtomicU32::new(0);
 const SOCKET_TIMEOUT_MS: u32 = 2_000;
@@ -71,6 +74,12 @@ extern "C" fn sensor_task(uncommissioned: *mut c_void) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PrefixError {
+    Cancelled,
+    Failed(TcpIdentificationFailureReason),
+}
+
 pub(crate) struct Socket(c_int);
 
 impl Socket {
@@ -120,7 +129,7 @@ impl Socket {
         prefix: &[u8],
         timeout_ms: u16,
         active: impl FnMut() -> bool,
-    ) -> bool {
+    ) -> Result<(), PrefixError> {
         receive_prefix(prefix, timeout_ms, active, now, |buffer, wait| {
             self.receive(buffer, wait)
         })
@@ -174,34 +183,41 @@ fn receive_prefix(
     mut active: impl FnMut() -> bool,
     mut now: impl FnMut() -> i64,
     mut receive: impl FnMut(&mut [u8], u32) -> c_int,
-) -> bool {
+) -> Result<(), PrefixError> {
+    use TcpIdentificationFailureReason::{Mismatch, Timeout, Transport};
     let mut bytes = [0; gateway_core::connection::MAX_IDENTIFICATION_ACK_BYTES];
     if prefix.is_empty() || prefix.len() > bytes.len() {
-        return false;
+        return Err(PrefixError::Cancelled);
     }
     let deadline = now().saturating_add(i64::from(timeout_ms) * 1000);
     while active() {
         let remaining = deadline.saturating_sub(now());
         if remaining <= 0 {
-            return false;
+            return Err(PrefixError::Failed(Timeout));
         }
         // Recheck the configuration, link and schedule between short waits.
         let wait_ms = ((remaining + 999) / 1000).min(100) as u32;
         match receive(&mut bytes[..prefix.len()], wait_ms) {
             -2 => continue,
             n if n > 0 && (n as usize) <= prefix.len() => {
-                let Some(rest) = prefix.strip_prefix(&bytes[..n as usize]) else {
-                    return false;
-                };
-                if rest.is_empty() {
-                    return now() < deadline && active();
+                if !active() {
+                    return Err(PrefixError::Cancelled);
                 }
-                prefix = rest;
+                if now() >= deadline {
+                    return Err(PrefixError::Failed(Timeout));
+                }
+                prefix = prefix
+                    .strip_prefix(&bytes[..n as usize])
+                    .ok_or(PrefixError::Failed(Mismatch))?;
+                if prefix.is_empty() {
+                    return Ok(());
+                }
             }
-            _ => return false,
+            _ if active() => return Err(PrefixError::Failed(Transport)),
+            _ => return Err(PrefixError::Cancelled),
         }
     }
-    false
+    Err(PrefixError::Cancelled)
 }
 
 fn listener(port: u16, serve: fn(&Socket)) -> ! {
@@ -286,7 +302,10 @@ fn serve_raw(socket: &Socket) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{receive_exact, receive_prefix, serve_modbus_frames, serve_raw, Socket};
+    use super::{
+        receive_exact, receive_prefix, serve_modbus_frames, serve_raw, PrefixError, Socket,
+        TcpIdentificationFailureReason,
+    };
     use std::{cell::RefCell, collections::VecDeque};
 
     #[derive(Default)]
@@ -416,67 +435,86 @@ pub(crate) mod tests {
     #[test]
     fn segmented_ack_leaves_the_next_tcp_bytes_unread() {
         let remaining = std::cell::RefCell::new(VecDeque::from(*b"ack UART"));
-        assert!(receive_prefix(
-            b"ack",
-            1000,
-            || true,
-            || 0,
-            |dst, wait| {
-                assert_eq!(wait, 100);
-                let mut remaining = remaining.borrow_mut();
-                let count = dst.len().min(2);
-                for byte in &mut dst[..count] {
-                    *byte = remaining.pop_front().unwrap();
+        assert_eq!(
+            receive_prefix(
+                b"ack",
+                1000,
+                || true,
+                || 0,
+                |dst, wait| {
+                    assert_eq!(wait, 100);
+                    let mut remaining = remaining.borrow_mut();
+                    let count = dst.len().min(2);
+                    for byte in &mut dst[..count] {
+                        *byte = remaining.pop_front().unwrap();
+                    }
+                    count as i32
                 }
-                count as i32
-            }
-        ));
+            ),
+            Ok(())
+        );
         assert_eq!(remaining.into_inner(), VecDeque::from(*b" UART"));
     }
 
     #[test]
     fn ack_rejects_mismatch_eof_and_timeout_and_honours_cancellation() {
-        assert!(!receive_prefix(
-            b"ack",
-            1000,
-            || true,
-            || 0,
-            |dst, _| {
-                dst[0] = b'X';
-                1
-            }
-        ));
-        assert!(!receive_prefix(b"ack", 1000, || true, || 0, |_, _| 0));
+        assert_eq!(
+            receive_prefix(
+                b"ack",
+                1000,
+                || true,
+                || 0,
+                |dst, _| {
+                    dst[0] = b'X';
+                    1
+                }
+            ),
+            Err(PrefixError::Failed(
+                TcpIdentificationFailureReason::Mismatch
+            ))
+        );
+        assert_eq!(
+            receive_prefix(b"ack", 1000, || true, || 0, |_, _| 0),
+            Err(PrefixError::Failed(
+                TcpIdentificationFailureReason::Transport
+            ))
+        );
         let clock = std::cell::Cell::new(0);
         let mut waits = Vec::new();
-        assert!(!receive_prefix(
-            b"ack",
-            250,
-            || true,
-            || clock.get(),
-            |dst, wait| {
-                waits.push(wait);
-                clock.set(clock.get() + i64::from(wait) * 1000);
-                if waits.len() == 1 {
-                    dst[0] = b'a';
-                    1
-                } else {
-                    -2
+        assert_eq!(
+            receive_prefix(
+                b"ack",
+                250,
+                || true,
+                || clock.get(),
+                |dst, wait| {
+                    waits.push(wait);
+                    clock.set(clock.get() + i64::from(wait) * 1000);
+                    if waits.len() == 1 {
+                        dst[0] = b'a';
+                        1
+                    } else {
+                        -2
+                    }
                 }
-            }
-        ));
+            ),
+            Err(PrefixError::Failed(TcpIdentificationFailureReason::Timeout))
+        );
         assert_eq!(waits, [100, 100, 50]);
         let checks = std::cell::Cell::new(0);
-        assert!(!receive_prefix(
-            b"ack",
-            50,
-            || {
-                checks.set(checks.get() + 1);
-                checks.get() == 1
-            },
-            || 0,
-            |_, _| -2,
-        ));
+        assert_eq!(
+            receive_prefix(
+                b"ack",
+                50,
+                || {
+                    checks.set(checks.get() + 1);
+                    checks.get() == 1
+                },
+                || 0,
+                |_, _| -2,
+            ),
+            Err(PrefixError::Cancelled)
+        );
     }
 
     #[test]

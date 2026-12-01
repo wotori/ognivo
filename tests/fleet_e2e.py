@@ -260,9 +260,16 @@ async def exercise(tmp):
             assert welcome["body"]["max_data_chunk_bytes"] == 256
             assert welcome["body"]["serial_interruptions"] is True
             sid = welcome["session_id"]
-            reported=http("GET","/"+device)[1] | {"hw_revision": "bench-1"}
+            tcp_failures = [{"reason": "mismatch", "address_position": 1}, {"reason": "timeout"}]
+            reported = http("GET", "/" + device)[1] | {
+                "hw_revision": "bench-1",
+                "tcp_connections": ["online", "listening"],
+                "tcp_client_address_positions": [2, None],
+                "tcp_identification_failures": tcp_failures,
+            }
             await ws.send(json.dumps(env("heartbeat",{"status":reported,"config":{"active_revision":0,"active_config":config}})|{"session_id":sid}))
             assert json.loads(await ws.recv())["type"]=="status"
+            assert http("GET", "/" + device)[1]["tcp_identification_failures"] == tcp_failures
             command=json.loads(await asyncio.wait_for(ws.recv(),4));assert command["id"]==key and command["body"]["desired_revision"]==1
             assert command["body"]["config"]["connections"] == config["connections"]
             assert command["body"]["config"]["relay"] == config["relay"]

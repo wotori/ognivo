@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
 import { DryContacts } from "../shared/dry-contacts";
-import { downloadSupportReport, tcpAddressLabel, type ConfigSnapshot, type DeviceStatus, type Ethernet, type EthernetReconnect, type GatewayConfig, type Job, type SupportReport } from "../shared/management";
+import { downloadSupportReport, tcpAddressLabel, tcpIdentificationFailureLabel, type ConfigSnapshot, type DeviceStatus, type Ethernet, type EthernetReconnect, type GatewayConfig, type Job, type SupportReport } from "../shared/management";
 import { ApiError, errorMessage, LocalApi, type EnrollmentState, type Session } from "./api";
 
 const tabs = [
@@ -275,6 +275,9 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
                     })}>
                     Включить TCP {index + 1} на 2 минуты
                   </button>
+                )}
+                {snapshot.status.tcp_identification_failures?.[index] && (
+                  <div>{tcpIdentificationFailureLabel(snapshot.status.tcp_identification_failures[index])}</div>
                 )}</dd>
               </div>)}
             </dl>

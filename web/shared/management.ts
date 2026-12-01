@@ -28,6 +28,18 @@ export function tcpAddressLabel(position?: number | null): string {
   return position ? ` · Резервный адрес ${position}` : "";
 }
 
+const identificationReasons = {
+  timeout: "Тайм-аут подтверждения",
+  mismatch: "Неверное подтверждение",
+  transport: "Обрыв при подтверждении",
+};
+
+export function tcpIdentificationFailureLabel(failure?: Schemas["TcpIdentificationFailure"] | null): string {
+  if (!failure) return "";
+  const address = failure.address_position ? ` · Адрес ${failure.address_position}` : "";
+  return `Последний отказ${address} · ${identificationReasons[failure.reason]}`;
+}
+
 export function downloadSupportReport(report: SupportReport) {
   downloadJson(report, "ognivo-diagnostics.json");
 }

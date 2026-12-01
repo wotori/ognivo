@@ -49,6 +49,22 @@ pub struct PortStatuses {
     pub rs485: PortStatus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TcpIdentificationFailureReason {
+    Timeout = 1,
+    Mismatch = 2,
+    Transport = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TcpIdentificationFailure {
+    pub reason: TcpIdentificationFailureReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_position: Option<u8>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DeviceStatus {
     pub device_id: String,
@@ -73,6 +89,8 @@ pub struct DeviceStatus {
     pub minimum_internal_bytes: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_psram_bytes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_identification_failures: Option<Vec<Option<TcpIdentificationFailure>>>,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }

@@ -1031,6 +1031,8 @@ export interface components {
             tcp_connections?: ("disabled" | "waiting" | "connecting" | "listening" | "online")[];
             /** @description Номер адреса TCP-клиента при подключении или в активной сессии. Позиции относятся к профилям действующей конфигурации. Null для серверных и неактивных профилей. */
             tcp_client_address_positions?: (number | null)[];
+            /** @description Последние отказы подтверждения преамбулы по порядку профилей действующей конфигурации. Null для профилей без зафиксированного отказа. */
+            tcp_identification_failures?: (components["schemas"]["TcpIdentificationFailure"] | null)[];
             active_config_revision?: number;
             /** @enum {unknown} */
             active_slot?: "ota_0" | "ota_1";
@@ -1049,6 +1051,12 @@ export interface components {
                 rs232: components["schemas"]["PortStatus"];
                 rs485: components["schemas"]["PortStatus"];
             };
+        };
+        TcpIdentificationFailure: {
+            /** @enum {unknown} */
+            reason: "timeout" | "mismatch" | "transport";
+            /** @description Номер адреса TCP-клиента, на котором произошёл отказ. У TCP-сервера поле отсутствует. */
+            address_position?: number;
         };
         PortStatus: {
             /** @enum {unknown} */

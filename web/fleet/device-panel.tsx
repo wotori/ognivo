@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
 import { DryContacts } from "../shared/dry-contacts";
-import { downloadSupportReport, tcpAddressLabel, type ConfigSnapshot, type GatewayConfig, type Job } from "../shared/management";
+import { downloadSupportReport, tcpAddressLabel, tcpIdentificationFailureLabel, type ConfigSnapshot, type GatewayConfig, type Job } from "../shared/management";
 import { describeError, FleetApi, FleetError, type FleetConfig, type FleetDevice, type FleetJob, type Release, type Session } from "./api";
 import { EnrollmentPanel } from "./enrollment";
 import { RotationPanel } from "./rotation";
@@ -261,6 +261,9 @@ export function DevicePanel({ id, api, session, onExpired }: DeviceProps) {
                     onClick={() => run(async () => note(await api.wakeConnection(id, index + 1, reported.active_revision), "jobs"))}>
                     Включить TCP {index + 1} на 2 минуты
                   </button>
+              )}
+              {core.device.tcp_identification_failures?.[index] && (
+                <div>{tcpIdentificationFailureLabel(core.device.tcp_identification_failures[index])}</div>
               )}</dd>
             </div>)}
         </dl>

@@ -13,7 +13,10 @@ use gateway_core::connection::{
     MAX_CONNECTIONS, MAX_RAW_FRAME,
 };
 use gateway_core::packetizer::Packetizer;
-use gateway_protocol::wss::Port;
+use gateway_protocol::wss::{
+    report::{TcpIdentificationFailure, TcpIdentificationFailureReason},
+    Port,
+};
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static WORKERS: AtomicU32 = AtomicU32::new(0);
@@ -33,9 +36,15 @@ enum State {
 }
 
 #[derive(Default)]
-pub struct ProfileStates([AtomicU8; MAX_CONNECTIONS]);
+struct ProfileSignal {
+    state: AtomicU8,
+    identification_failure: AtomicU8,
+}
 
-struct ProfileActivity<'a>(&'a AtomicU8);
+#[derive(Default)]
+pub struct ProfileStates([ProfileSignal; MAX_CONNECTIONS]);
+
+struct ProfileActivity<'a>(&'a ProfileSignal);
 
 impl Drop for ProfileActivity<'_> {
     fn drop(&mut self) {
@@ -52,7 +61,14 @@ impl ProfileActivity<'_> {
             State::Listening => 2,
             State::Online(position) => (position.unwrap_or(0) << 2) | 3,
         };
-        self.0.store(value, Ordering::Release);
+        self.0.state.store(value, Ordering::Release);
+    }
+
+    fn identification_failed(&self, reason: TcpIdentificationFailureReason, position: Option<u8>) {
+        let value = (position.unwrap_or(0) << 2) | reason as u8;
+        self.0
+            .identification_failure
+            .store(value, Ordering::Release);
     }
 }
 
@@ -69,7 +85,7 @@ impl ProfileStates {
                 if !profile.enabled {
                     return ("disabled", None);
                 }
-                let value = state.load(Ordering::Acquire);
+                let value = state.state.load(Ordering::Acquire);
                 let name = match value & 3 {
                     1 => "connecting",
                     2 => "listening",
@@ -81,11 +97,49 @@ impl ProfileStates {
             })
             .unzip()
     }
+
+    fn identification_failures(&self, count: usize) -> Vec<Option<TcpIdentificationFailure>> {
+        self.0
+            .iter()
+            .take(count)
+            .map(|signal| {
+                let value = signal.identification_failure.load(Ordering::Acquire);
+                let reason = match value & 3 {
+                    1 => TcpIdentificationFailureReason::Timeout,
+                    2 => TcpIdentificationFailureReason::Mismatch,
+                    3 => TcpIdentificationFailureReason::Transport,
+                    _ => return None,
+                };
+                let position = value >> 2;
+                Some(TcpIdentificationFailure {
+                    reason,
+                    address_position: (position != 0).then_some(position),
+                })
+            })
+            .collect()
+    }
 }
 
-pub fn status() -> (Vec<&'static str>, Vec<Option<u8>>) {
+#[derive(Default)]
+pub struct Status {
+    pub states: Vec<&'static str>,
+    pub address_positions: Vec<Option<u8>>,
+    pub identification_failures: Vec<Option<TcpIdentificationFailure>>,
+}
+
+pub fn status() -> Status {
     settings::network_snapshot()
-        .map(|snapshot| snapshot.profile_states.report(&snapshot.links.profiles))
+        .map(|snapshot| {
+            let profiles = &snapshot.links.profiles;
+            let (states, address_positions) = snapshot.profile_states.report(profiles);
+            Status {
+                states,
+                address_positions,
+                identification_failures: snapshot
+                    .profile_states
+                    .identification_failures(profiles.len()),
+            }
+        })
         .unwrap_or_default()
 }
 
@@ -243,7 +297,8 @@ fn client(
                         &socket,
                         feed,
                         || active() && socket.wired(),
-                        || activity.set(State::Online(Some(position))),
+                        activity,
+                        Some(position),
                     );
                 }
             }
@@ -284,7 +339,8 @@ fn server(
                 &socket,
                 feed,
                 || active() && socket.wired(),
-                || activity.set(State::Online(None)),
+                activity,
+                None,
             );
         }
     }
@@ -295,8 +351,28 @@ fn serve(
     socket: &tcp::Socket,
     feed: &mirror::Feed,
     active: impl Fn() -> bool,
-    online: impl FnOnce(),
+    activity: &ProfileActivity<'_>,
+    position: Option<u8>,
 ) {
+    if let Some(ack) = &profile.identification_ack {
+        let Some(prefix) = decode_hex(&ack.expected_hex) else {
+            return;
+        };
+        if !send_preamble(profile, socket) {
+            if active() {
+                activity.identification_failed(TcpIdentificationFailureReason::Transport, position);
+            }
+            return;
+        }
+        if let Err(error) = socket.expect_prefix(&prefix, ack.timeout_ms, &active) {
+            if let tcp::PrefixError::Failed(reason) = error {
+                activity.identification_failed(reason, position);
+            }
+            return;
+        }
+    }
+
+    let online = || activity.set(State::Online(position));
     match profile.protocol {
         Protocol::Raw => raw(profile, socket, feed, active, online),
         Protocol::RawMonitor => raw_monitor(profile, socket, feed, active, online),
@@ -314,10 +390,6 @@ fn raw(
     active: impl Fn() -> bool,
     online: impl FnOnce(),
 ) {
-    let waits_for_ack = profile.identification_ack.is_some();
-    if waits_for_ack && !identify(profile, socket, &active) {
-        return;
-    }
     let uart = match profile.port {
         Port::Rs232 => 1,
         Port::Rs485 => 2,
@@ -338,7 +410,7 @@ fn raw(
     if !serial_io::flush(uart) {
         return;
     }
-    if !waits_for_ack && !identify(profile, socket, &active) {
+    if profile.identification_ack.is_none() && !send_preamble(profile, socket) {
         return;
     }
 
@@ -394,14 +466,8 @@ fn raw_stream(
     }
 }
 
-fn identify(profile: &Connection, socket: &tcp::Socket, active: impl Fn() -> bool) -> bool {
-    if !profile.preamble().is_none_or(|id| socket.send_all(&id)) {
-        return false;
-    }
-    profile.identification_ack.as_ref().is_none_or(|ack| {
-        decode_hex(&ack.expected_hex)
-            .is_some_and(|prefix| socket.expect_prefix(&prefix, ack.timeout_ms, active))
-    })
+fn send_preamble(profile: &Connection, socket: &tcp::Socket) -> bool {
+    profile.preamble().is_none_or(|id| socket.send_all(&id))
 }
 
 fn raw_monitor(
@@ -411,14 +477,10 @@ fn raw_monitor(
     active: impl Fn() -> bool,
     online: impl FnOnce(),
 ) {
-    let waits_for_ack = profile.identification_ack.is_some();
-    if waits_for_ack && !identify(profile, socket, &active) {
-        return;
-    }
     let Some(mut tap) = feed.subscribe() else {
         return;
     };
-    if !waits_for_ack && !identify(profile, socket, &active) {
+    if profile.identification_ack.is_none() && !send_preamble(profile, socket) {
         return;
     }
     online();
@@ -566,6 +628,18 @@ mod tests {
             });
         });
         assert_eq!(outgoing, b"\x00\xa2\x00\xa2");
+        let failure = states.identification_failures(profiles.len());
+        assert_eq!(
+            failure[0],
+            Some(gateway_protocol::wss::report::TcpIdentificationFailure {
+                reason: gateway_protocol::wss::report::TcpIdentificationFailureReason::Mismatch,
+                address_position: Some(2),
+            }),
+        );
+        assert_eq!(
+            ProfileStates::default().identification_failures(profiles.len()),
+            [None]
+        );
         assert_eq!(
             observations.into_inner(),
             [
@@ -586,6 +660,39 @@ mod tests {
         );
         drop(server);
         assert_eq!(states.report(profiles), (vec!["waiting"], vec![None]));
+    }
+
+    #[test]
+    fn server_reports_rejected_ack_before_touching_uart() {
+        let profile: Connection = serde_json::from_str(
+            r#"{
+                "enabled":true,"port":"rs232","protocol":"raw",
+                "transport":{"mode":"server","tcp_port":4310,"allowed_sources":["192.0.2.1"]},
+                "identification_hex":"00a2",
+                "identification_ack":{"expected_hex":"a0b1c2","timeout_ms":1000}
+            }"#,
+        )
+        .unwrap();
+        input([]);
+        let states = ProfileStates::default();
+        let activity = states.activity(0);
+        activity.set(State::Listening);
+        let sent = crate::tcp::tests::stream_burst(b"x", 1, |socket| {
+            super::serve(&profile, socket, &Feed::default(), || true, &activity, None);
+        });
+        assert_eq!(sent, b"\x00\xa2");
+        assert!(events().is_empty());
+        assert_eq!(
+            states.report(core::slice::from_ref(&profile)),
+            (vec!["listening"], vec![None])
+        );
+        assert_eq!(
+            states.identification_failures(1)[0],
+            Some(gateway_protocol::wss::report::TcpIdentificationFailure {
+                reason: gateway_protocol::wss::report::TcpIdentificationFailureReason::Mismatch,
+                address_position: None,
+            }),
+        );
     }
 
     #[test]
