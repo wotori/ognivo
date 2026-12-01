@@ -1,0 +1,202 @@
+"""Exercise the production React assets under the device CSP with a simulated HTTPS API."""
+import json
+import os
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+
+from playwright.sync_api import sync_playwright
+
+ASSETS = Path(__file__).resolve().parents[1] / "dist-local"
+FILES = {"index.html", "app.js", "style.css"}
+CSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+PORT = {"state": "idle", "rx_bytes": 8, "tx_bytes": 9, "timeouts": 0}
+CONFIG = {
+    "schema_version": 1,
+    "network": {"ethernet": {"mode": "dhcp"}},
+    "relay": {"policy": "mtls", "endpoints": ["wss://relay.test/device/v1/connect"]},
+    "ports": {
+        port: {"mode": mode, "baud_rate": 9600, "data_bits": 8, "parity": "none",
+               "stop_bits": 1, "allowed_unit_ids": [3, 6]}
+        for port, mode in [("rs232", "raw"), ("rs485", "modbus_gateway")]
+    },
+}
+STATUS = {
+    "serial": "G1-REACT", "fw_version": "0.1.12", "active_slot": "ota_0",
+    "link": "online", "time_quality": "trusted", "ports": {"rs232": PORT, "rs485": PORT},
+}
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Content-Security-Policy", CSP)
+        super().end_headers()
+
+    def log_message(self, *_args):
+        pass
+
+
+def main():
+    assert {file.name for file in ASSETS.iterdir()} == FILES, "Build the local React application first"
+    state = {"role": None, "config": CONFIG, "revision": 0, "trial": None, "last_trial": None, "job": None}
+
+    def mock(route):
+        req = route.request
+        path = req.url.split("/api/v1/")[1]
+
+        def reply(payload=None, code=200):
+            if code == 204:
+                route.fulfill(status=code)
+            else:
+                route.fulfill(status=code, content_type="application/json", body=json.dumps(payload))
+
+        if path == "session":
+            if req.method == "POST":
+                assert req.post_data_json["password"] == "bench-only"
+                state["role"] = req.post_data_json["username"]
+            elif req.method == "DELETE":
+                assert req.headers["x-csrf-token"] == "fixture"
+                state["role"] = None
+                reply(code=204)
+                return
+            if state["role"]:
+                reply({"role": state["role"], "csrf_token": "fixture", "password_change_required": False})
+            else:
+                reply({"code": "login_required"}, 401)
+            return
+
+        assert state["role"], path
+        if req.method != "GET":
+            assert state["role"] == "admin" and req.headers["x-csrf-token"] == "fixture"
+
+        if path == "status":
+            reply(STATUS)
+        elif path == "config":
+            reply({
+                "active_revision": state["revision"], "active_config": state["config"],
+                "trial_job_id": state["trial"]["job_id"] if state["trial"] else None,
+                "trial": state["trial"], "last_trial": state["last_trial"],
+            })
+        elif path == "config/trials":
+            assert req.headers["if-match"] == '"0"'
+            state["candidate"] = req.post_data_json["config"]
+            assert state["candidate"]["ports"]["rs232"]["allowed_unit_ids"] == [3, 6]
+            assert state["candidate"]["ports"]["rs232"]["baud_rate"] == 19200
+            assert state["candidate"]["relay"]["endpoints"][-1] == "wss://backup.test/device/v1/connect"
+            assert state["candidate"]["connections"][0] == {
+                "enabled": True, "port": "rs232", "protocol": "raw",
+                "transport": {"mode": "client", "addresses": [{"host": "meter.test", "port": 4002}]},
+                "frame": {"idle_ms": 150, "max_bytes": 256}, "utc_hours": [9, 10],
+                "identification_hex": "aa52",
+            }
+            state["trial"] = {
+                "job_id": req.headers["idempotency-key"], "config_revision": 1,
+                "state": "applying", "remaining_seconds": 90,
+            }
+            reply({"job_id": state["trial"]["job_id"], "state": "applying"}, 202)
+        elif path == f"config/trials/{state['trial']['job_id'] if state['trial'] else ''}/confirm":
+            assert state["trial"]["state"] == "awaiting_confirmation"
+            state["last_trial"] = {
+                "job_id": state["trial"]["job_id"], "config_revision": 1, "state": "succeeded",
+            }
+            state.update(config=state["candidate"], trial=None, revision=1)
+            reply(state["last_trial"], 202)
+        elif path == "firmware/jobs/current":
+            reply(state["job"], 200 if state["job"] else 204)
+        elif path == "firmware/jobs":
+            assert req.post_data_json["manifest_jws"] == "signed.fixture"
+            state["job"] = {
+                "job_id": req.headers["idempotency-key"], "kind": "firmware_update", "state": "awaiting_image",
+            }
+            reply(state["job"], 202)
+        elif path.endswith("/image"):
+            assert state["job"]["job_id"] in path
+            assert req.headers["content-type"] == "application/octet-stream"
+            assert req.post_data_buffer == b"fixture-image"
+            state["job"].update(state="staged", progress_percent=100)
+            reply(state["job"])
+        elif path.endswith("/activate"):
+            assert state["job"]["job_id"] in path
+            state["job"].update(state="rebooting")
+            reply(state["job"], 202)
+        elif path == "diagnostics":
+            reply([])
+        else:
+            raise AssertionError(path)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=ASSETS))
+    Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.environ.get("CHROME_BIN"))
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.route("**/api/v1/**", mock)
+            page.on("dialog", lambda dialog: dialog.accept())
+            errors, external_requests = [], []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("request", lambda request: external_requests.append(request.url) if not request.url.startswith(origin) else None)
+            page.goto(origin)
+
+            def login(role):
+                page.get_by_label("Пользователь").fill(role)
+                page.get_by_label("Пароль", exact=True).fill("bench-only")
+                page.get_by_role("button", name="Войти").click()
+                page.get_by_text("G1-REACT").wait_for()
+
+            login("admin")
+            assert page.locator("tbody tr").count() == 2
+            page.get_by_role("button", name="Настройки", exact=True).click()
+            page.locator('textarea[name="relay.backups"]').fill("wss://backup.test/device/v1/connect")
+            page.locator('[name="rs232.baud_rate"]').fill("19200")
+            page.get_by_text("Профили TCP для приборов").click()
+            page.locator('[name="tcp0.mode"]').select_option("client")
+            page.locator('[name="tcp0.addresses"]').fill("meter.test:4002")
+            page.locator('[name="tcp0.hours"]').fill("9, 10")
+            page.locator('[name="tcp0.identity"]').select_option("hex")
+            page.locator('[name="tcp0.identification_hex"]').fill("aa52")
+            page.get_by_role("button", name="Применить на 90 секунд").click()
+            page.get_by_text("Шлюз применяет конфигурацию.").wait_for()
+            assert page.get_by_role("button", name="Подтвердить настройки").is_disabled()
+            state["trial"].update(state="awaiting_confirmation", remaining_seconds=82)
+            page.get_by_text("Осталось 82 с · кандидат 1").wait_for()
+            page.get_by_role("button", name="Подтвердить настройки").click()
+            page.get_by_text("Настройки подтверждены.").wait_for()
+            assert page.locator('[name="rs232.baud_rate"]').input_value() == "19200"
+
+            page.get_by_role("button", name="Прошивка", exact=True).click()
+            page.locator('input[name="manifest"]').set_input_files({
+                "name": "fixture.jws", "mimeType": "text/plain", "buffer": b"signed.fixture",
+            })
+            page.locator('input[name="image"]').set_input_files({
+                "name": "fixture.bin", "mimeType": "application/octet-stream", "buffer": b"fixture-image",
+            })
+            page.get_by_role("button", name="Проверить и загрузить").click()
+            page.get_by_text("Образ проверен и готов к активации").wait_for()
+            page.reload()
+            page.get_by_text("G1-REACT").wait_for()
+            page.get_by_role("button", name="Прошивка", exact=True).click()
+            page.get_by_role("button", name="Активировать и перезагрузить").click()
+            page.get_by_text("Шлюз перезагружается").wait_for()
+            state["job"].update(state="succeeded", applied_version="0.1.13", active_slot="ota_1")
+            page.get_by_text("Версия 0.1.13 · ota_1").wait_for()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
+            page.get_by_role("button", name="Выйти").click()
+            login("viewer")
+            page.get_by_role("button", name="Настройки", exact=True).click()
+            assert page.get_by_role("button", name="Применить на 90 секунд").count() == 0
+            page.get_by_role("button", name="Прошивка", exact=True).click()
+            assert page.locator('input[type="file"]').count() == 0
+            assert not errors, errors
+            assert not external_requests, external_requests
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    print("Chromium: device CSP, mobile layout, login, configuration trial, OTA recovery and viewer role passed")
+
+
+if __name__ == "__main__":
+    main()

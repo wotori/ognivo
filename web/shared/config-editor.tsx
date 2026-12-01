@@ -1,0 +1,377 @@
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import type { ConfigSnapshot, Ethernet, GatewayConfig, PortName, SerialPort, TcpConnection } from "./management";
+
+const ports = ["rs232", "rs485"] as const;
+const words = (value: string) => value.split(/[,\n]+/).map((word) => word.trim()).filter(Boolean);
+
+class FieldError extends Error {
+  constructor(readonly field: string, message: string) {
+    super(message);
+  }
+}
+
+function number(text: string, min: number, max: number, field: string): number {
+  const parsed = Number(text);
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new FieldError(field, `Укажите целое число от ${min} до ${max}.`);
+  }
+  return parsed;
+}
+
+function configuration(form: HTMLFormElement, base: GatewayConfig): GatewayConfig {
+  const formData = new FormData(form);
+  const get = (name: string) => String(formData.get(name) ?? "").trim();
+  const integer = (name: string, min: number, max: number) => number(get(name), min, max, name);
+  const ethernet: Ethernet = get("ethernet.mode") === "static"
+    ? {
+        ...base.network.ethernet,
+        mode: "static",
+        address: get("ethernet.address"),
+        prefix_length: integer("ethernet.prefix_length", 1, 32),
+        gateway: get("ethernet.gateway") || undefined,
+        dns: words(get("ethernet.dns")),
+      }
+    : base.network.ethernet.mode === "dhcp" ? base.network.ethernet : { mode: "dhcp" };
+
+  const endpoints = [get("relay.primary"), ...words(get("relay.backups"))];
+  if (endpoints.length > 9) throw new FieldError("relay.backups", "Допускается до восьми резервных адресов.");
+  const relay = {
+    ...base.relay,
+    endpoints,
+    identification_hex: get("relay.identification_hex") || undefined,
+    serial_chunk_bytes: get("relay.serial_chunk_bytes") ? integer("relay.serial_chunk_bytes", 256, 4096) : undefined,
+  };
+
+  function serial(port: PortName): SerialPort {
+    return {
+      ...base.ports[port],
+      mode: get(`${port}.mode`) as SerialPort["mode"],
+      baud_rate: integer(`${port}.baud_rate`, 300, 230400),
+      data_bits: integer(`${port}.data_bits`, 7, 8) as SerialPort["data_bits"],
+      parity: get(`${port}.parity`) as SerialPort["parity"],
+      stop_bits: integer(`${port}.stop_bits`, 1, 2) as SerialPort["stop_bits"],
+    };
+  }
+
+  function connection(index: number): TcpConnection | null {
+    const key = (field: string) => `tcp${index}.${field}`;
+    const transportMode = get(key("mode"));
+    if (!transportMode) return null;
+    const original = base.connections?.[index];
+    const protocol = get(key("protocol")) as TcpConnection["protocol"];
+    const utcHours = words(get(key("hours"))).map((hour) => number(hour, 0, 23, key("hours")));
+    const profile: TcpConnection = {
+      ...original,
+      enabled: formData.has(key("enabled")),
+      port: protocol === "modbus_tcp" ? "rs485" : get(key("port")) as PortName,
+      protocol,
+      utc_hours: utcHours.length ? utcHours : undefined,
+      frame: undefined,
+      identification_hex: undefined,
+      eldis_serial_hex: undefined,
+      transport: transportMode === "client"
+        ? {
+            ...(original?.transport.mode === "client" ? original.transport : undefined),
+            mode: "client",
+            addresses: words(get(key("addresses"))).map((address) => {
+              const parts = address.split(":");
+              const [host, port] = parts;
+              if (!host || !port || parts.length !== 2) {
+                throw new FieldError(key("addresses"), "Укажите адреса в формате хост:порт, по одному в строке.");
+              }
+              return { host, port: number(port, 1, 65535, key("addresses")) };
+            }),
+          }
+        : {
+            ...(original?.transport.mode === "server" ? original.transport : undefined),
+            mode: "server",
+            tcp_port: integer(key("tcp_port"), 1, 65535),
+            allowed_sources: words(get(key("sources"))),
+          },
+    };
+    if (protocol === "raw") {
+      profile.frame = {
+        ...original?.frame,
+        idle_ms: integer(key("idle_ms"), 0, 1000),
+        max_bytes: integer(key("max_bytes"), 1, 1024),
+      };
+      if (get(key("identity")) === "hex") profile.identification_hex = get(key("identification_hex"));
+      if (get(key("identity")) === "eldis") {
+        profile.eldis_serial_hex = {
+          ...original?.eldis_serial_hex,
+          serial_number: integer(key("serial_number"), 1, 4294967295),
+          custom_id_hex: get(key("custom_id_hex")),
+        };
+      }
+    }
+    return profile;
+  }
+
+  const connections = [0, 1, 2].map(connection).filter((value) => value !== null);
+  return {
+    ...base,
+    network: { ...base.network, ethernet },
+    relay,
+    ports: { ...base.ports, rs232: serial("rs232"), rs485: serial("rs485") },
+    connections: connections.length ? connections : undefined,
+  };
+}
+
+function EthernetFields({ initial }: { initial: Ethernet }) {
+  const [mode, setMode] = useState(initial.mode);
+  const fixed = initial.mode === "static" ? initial : undefined;
+  return (
+    <fieldset>
+      <legend>Ethernet</legend>
+      <label>Назначение адреса
+        <select name="ethernet.mode" value={mode} onChange={(event) => setMode(event.target.value as Ethernet["mode"])}>
+          <option value="dhcp">Автоматически (DHCP)</option>
+          <option value="static">Статический IPv4</option>
+        </select>
+      </label>
+      {mode === "static" && <div className="field-grid">
+        <label>IPv4-адрес <input name="ethernet.address" defaultValue={fixed?.address} placeholder="192.168.1.20" required /></label>
+        <label>Длина префикса <input name="ethernet.prefix_length" type="number" min={1} max={32} defaultValue={fixed?.prefix_length ?? 24} required /></label>
+        <label>Шлюз <input name="ethernet.gateway" defaultValue={fixed?.gateway} /></label>
+        <label>DNS через запятую <input name="ethernet.dns" defaultValue={fixed?.dns?.join(", ")} /></label>
+      </div>}
+    </fieldset>
+  );
+}
+
+function SerialFields({ port, initial }: { port: PortName; initial: SerialPort }) {
+  const [mode, setMode] = useState(initial.mode);
+  return (
+    <fieldset>
+      <legend>{port === "rs232" ? "RS-232" : "RS-485"}</legend>
+      <label>Режим
+        <select name={`${port}.mode`} value={mode} onChange={(event) => setMode(event.target.value as SerialPort["mode"])}>
+          <option value="disabled">Отключён</option>
+          <option value="raw">Прозрачный</option>
+          {port === "rs485" && <option value="modbus_gateway">Modbus RTU</option>}
+        </select>
+      </label>
+      <label>Скорость, бит/с
+        <input name={`${port}.baud_rate`} type="number" min={300} max={230400} defaultValue={initial.baud_rate} required />
+      </label>
+      <div className="field-grid compact">
+        <label>Биты данных
+          <select name={`${port}.data_bits`} key={mode} defaultValue={mode === "modbus_gateway" ? 8 : initial.data_bits}>
+            {mode !== "modbus_gateway" && <option value={7}>7</option>}
+            <option value={8}>8</option>
+          </select>
+        </label>
+        <label>Чётность
+          <select name={`${port}.parity`} defaultValue={initial.parity}>
+            <option value="none">Нет</option><option value="even">Чётная</option><option value="odd">Нечётная</option>
+          </select>
+        </label>
+        <label>Стоп-биты
+          <select name={`${port}.stop_bits`} defaultValue={initial.stop_bits}>
+            <option value={1}>1</option><option value={2}>2</option>
+          </select>
+        </label>
+      </div>
+    </fieldset>
+  );
+}
+
+function ConnectionFields({ index, initial }: { index: number; initial?: TcpConnection }) {
+  const [mode, setMode] = useState(initial?.transport.mode ?? "");
+  const [protocol, setProtocol] = useState(initial?.protocol ?? "raw");
+  const [identity, setIdentity] = useState(initial?.eldis_serial_hex ? "eldis" : initial?.identification_hex ? "hex" : "");
+  const name = (field: string) => `tcp${index}.${field}`;
+  const client = initial?.transport.mode === "client" ? initial.transport : undefined;
+  const server = initial?.transport.mode === "server" ? initial.transport : undefined;
+  return (
+    <fieldset>
+      <legend>Подключение {index + 1}</legend>
+      <label>Тип подключения
+        <select name={name("mode")} value={mode} onChange={(event) => setMode(event.target.value)}>
+          <option value="">Без профиля</option><option value="client">TCP-клиент</option><option value="server">TCP-сервер</option>
+        </select>
+      </label>
+      {mode && <>
+        <label className="checkbox"><input type="checkbox" name={name("enabled")} defaultChecked={initial?.enabled ?? true} /> Подключение активно</label>
+        <div className="field-grid">
+          <label>Протокол
+            <select name={name("protocol")} value={protocol} onChange={(event) => setProtocol(event.target.value as TcpConnection["protocol"])}>
+              <option value="raw">Прозрачный</option><option value="modbus_tcp">Modbus TCP → RTU</option>
+            </select>
+          </label>
+          <label>Интерфейс
+            <select key={protocol} name={name("port")} defaultValue={protocol === "modbus_tcp" ? "rs485" : initial?.port ?? "rs232"}>
+              {protocol === "raw" && <option value="rs232">RS-232</option>}
+              <option value="rs485">RS-485</option>
+            </select>
+          </label>
+        </div>
+        {mode === "client" ? (
+          <label>Адреса в порядке подключения
+            <textarea name={name("addresses")} rows={3} defaultValue={client?.addresses.map(({ host, port }) => `${host}:${port}`).join("\n")}
+              placeholder="meter.example:4002, по одному адресу на строку" spellCheck={false} required />
+          </label>
+        ) : (
+          <div className="field-grid">
+            <label>Порт TCP <input name={name("tcp_port")} type="number" min={1} max={65535} defaultValue={server?.tcp_port} required /></label>
+            <label>Разрешённые IPv4 через запятую <input name={name("sources")} defaultValue={server?.allowed_sources.join(", ")} required /></label>
+          </div>
+        )}
+        <label>Часы работы по UTC <input name={name("hours")} defaultValue={initial?.utc_hours?.join(", ")} placeholder="Пусто — круглосуточно" /></label>
+        {protocol === "raw" && <>
+          <div className="field-grid">
+            <label>Пауза сборки пакета, мс <input name={name("idle_ms")} type="number" min={0} max={1000} defaultValue={initial?.frame?.idle_ms ?? 150} required /></label>
+            <label>Максимум байт в пакете <input name={name("max_bytes")} type="number" min={1} max={1024} defaultValue={initial?.frame?.max_bytes ?? 256} required /></label>
+          </div>
+          <label>Идентификация
+            <select name={name("identity")} value={identity} onChange={(event) => setIdentity(event.target.value)}>
+              <option value="">Без преамбулы</option>
+              <option value="hex">Готовая преамбула (HEX)</option>
+              <option value="eldis">ЭЛДИС · серийный номер и HEX</option>
+            </select>
+          </label>
+          {identity === "hex" && <label>Преамбула (HEX)
+            <input name={name("identification_hex")} defaultValue={initial?.identification_hex} pattern="([0-9a-fA-F]{2}){1,192}" maxLength={384} spellCheck={false} required />
+          </label>}
+          {identity === "eldis" && <div className="field-grid">
+            <label>Серийный номер
+              <input name={name("serial_number")} type="number" min={1} max={4294967295} defaultValue={initial?.eldis_serial_hex?.serial_number} required />
+            </label>
+            <label>Идентификатор (32 HEX-символа)
+              <input name={name("custom_id_hex")} defaultValue={initial?.eldis_serial_hex?.custom_id_hex} pattern="[0-9a-fA-F]{32}" maxLength={32} spellCheck={false} required />
+            </label>
+          </div>}
+        </>}
+      </>}
+    </fieldset>
+  );
+}
+
+type EditorProps = {
+  snapshot: ConfigSnapshot;
+  disabled: boolean;
+  onApply: (config: GatewayConfig, revision: number) => void;
+};
+
+export function ConfigEditor({ snapshot, disabled, onApply }: EditorProps) {
+  const [base, setBase] = useState(snapshot);
+  const [generation, setGeneration] = useState(0);
+  const [json, setJson] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const fields = useRef<HTMLFormElement>(null);
+  const stale = snapshot.active_revision !== base.active_revision;
+
+  function reset() {
+    setBase(snapshot);
+    setGeneration((previous) => previous + 1);
+    setJson(null);
+    setError("");
+  }
+
+  function readFields() {
+    const form = fields.current;
+    if (!form || !form.reportValidity()) return null;
+    try {
+      setError("");
+      return configuration(form, base.active_config);
+    } catch (error) {
+      if (!(error instanceof FieldError)) throw error;
+      const field = form.elements.namedItem(error.field);
+      if (field instanceof HTMLElement) {
+        const details = field.closest("details");
+        if (details) details.open = true;
+        field.focus();
+      }
+      setError(error.message);
+      return null;
+    }
+  }
+
+  function applyFields(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const config = readFields();
+    if (config) onApply(config, base.active_revision);
+  }
+
+  function applyJson(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    let config: GatewayConfig;
+    try {
+      const parsed: unknown = JSON.parse(json ?? "");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error();
+      }
+      config = parsed as GatewayConfig;
+    } catch {
+      setError("Введите объект конфигурации в формате JSON.");
+      return;
+    }
+    setError("");
+    onApply(config, base.active_revision);
+  }
+
+  const initial = base.active_config;
+  const buttons: ReactNode = <>
+    <button type="submit" disabled={disabled || stale}>Применить на 90 секунд</button>
+    <button type="button" className="secondary" onClick={reset} disabled={disabled}>Загрузить ревизию {snapshot.active_revision}</button>
+  </>;
+
+  return (
+    <>
+      <div className="toolbar toolbar-start">
+        <span className="text-muted">Ревизия редактора {base.active_revision}</span>
+        <button type="button" className="secondary" aria-pressed={json !== null} disabled={disabled}
+          onClick={() => {
+            if (json !== null) {
+              setJson(null);
+              setError("");
+              return;
+            }
+            const config = readFields();
+            if (config) setJson(JSON.stringify(config, null, 2));
+          }}>{json === null ? "Править JSON" : "Вернуться к форме"}</button>
+      </div>
+      {stale && <p className="warning" role="status">Устройство сообщает ревизию {snapshot.active_revision}. Загрузите эти настройки перед изменением.</p>}
+      {error && <p className="warning" role="alert">{error}</p>}
+      <form key={generation} ref={fields} onSubmit={applyFields} hidden={json !== null} aria-label="Настройки шлюза">
+        <fieldset className="editor-fields" disabled={disabled}>
+          <EthernetFields initial={initial.network.ethernet} />
+          <fieldset>
+            <legend>Управляющий relay</legend>
+            <label>Основной relay
+              <input name="relay.primary" type="url" defaultValue={initial.relay.endpoints[0]} maxLength={256} required />
+            </label>
+            <label>Резервные адреса
+              <textarea name="relay.backups" defaultValue={initial.relay.endpoints.slice(1).join("\n")}
+                placeholder="По одному WSS-адресу на строку, до восьми" rows={3} spellCheck={false} />
+            </label>
+            <div className="field-grid">
+              <label>Идентификатор relay (HEX)
+                <input name="relay.identification_hex" defaultValue={initial.relay.identification_hex}
+                  pattern="([0-9a-fA-F]{2}){1,64}" maxLength={128} spellCheck={false} />
+              </label>
+              <label>Лимит данных WSS, байт
+                <input name="relay.serial_chunk_bytes" type="number" min={256} max={4096}
+                  defaultValue={initial.relay.serial_chunk_bytes} placeholder="4096" />
+              </label>
+            </div>
+          </fieldset>
+          <div className="field-grid">
+            {ports.map((port) => <SerialFields key={port} port={port} initial={initial.ports[port]} />)}
+          </div>
+          <details>
+            <summary>Профили TCP для приборов</summary>
+            {[0, 1, 2].map((index) => <ConnectionFields key={index} index={index} initial={initial.connections?.[index]} />)}
+          </details>
+        </fieldset>
+        <div className="toolbar toolbar-start">{buttons}</div>
+      </form>
+      {json !== null && <form onSubmit={applyJson} aria-label="JSON конфигурации">
+        <label>Полная конфигурация
+          <textarea rows={18} value={json} onChange={(event) => setJson(event.target.value)} disabled={disabled} spellCheck={false} required />
+        </label>
+        <div className="toolbar toolbar-start">{buttons}</div>
+      </form>}
+    </>
+  );
+}
