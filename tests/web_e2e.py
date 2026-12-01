@@ -39,7 +39,8 @@ def mocked(route):
     elif path=="status":
         state["status_reads"]+=1
         reply({"serial":"G1-TEST","fw_version":"0.1.0","active_slot":"ota_0","link":"online","time_quality":"trusted","ports":{"rs232":port,"rs485":port},
-               "tcp_connections":["waiting"],"tcp_wake_supported":True})
+               "tcp_connections":["online", "listening", "connecting"],
+               "tcp_client_address_positions":[2, None, 1],"tcp_wake_supported":True})
     elif path=="connections/wake":
         assert req.method=="POST" and state["role"]=="admin" and req.headers["x-csrf-token"]=="token"
         payload=req.post_data_json
@@ -114,6 +115,8 @@ def main():
             page.get_by_role("button",name="Войти").click()
             page.get_by_text("G1-TEST").wait_for()
             assert page.locator("#ports tr").count()==2
+            page.get_by_text("Подключено · Резервный адрес 2", exact=False).wait_for()
+            page.get_by_text("Подключение · Основной адрес", exact=False).wait_for()
             page.get_by_role("button", name="Включить TCP 1 на 2 минуты").click()
             page.get_by_text("Временное включение TCP 1 запрошено.").wait_for()
             page.get_by_role("button",name="Показать журнал").click()

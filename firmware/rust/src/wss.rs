@@ -384,8 +384,8 @@ extern "C" fn task(_: *mut c_void) {
     let mut rotation = rotation::Scheduler::new();
     let mut previous_epoch = None;
     loop {
-        let config = settings::links().filter(|_| unsafe { relay_ethernet_ready() });
-        let Some((links, epoch)) = config else {
+        let config = settings::network_snapshot().filter(|_| unsafe { relay_ethernet_ready() });
+        let Some(settings::NetworkSnapshot { links, epoch, .. }) = config else {
             serial_io::delay(1_000);
             continue;
         };

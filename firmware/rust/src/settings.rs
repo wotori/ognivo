@@ -1,4 +1,7 @@
-use crate::{diagnostics::diag_event, ota, port_access::Maintenance, MAINTENANCE_ACTIVITY};
+use crate::{
+    connections::ProfileStates, diagnostics::diag_event, ota, port_access::Maintenance,
+    MAINTENANCE_ACTIVITY,
+};
 use alloc::{string::ToString, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
@@ -172,7 +175,12 @@ static ACTIONS: ActionState = ActionState(UnsafeCell::new(Runtime {
     restored_expired: false,
 }));
 
-struct Published(UnsafeCell<Option<Plan>>);
+struct PublishedPlan {
+    plan: Plan,
+    profile_states: Arc<ProfileStates>,
+}
+
+struct Published(UnsafeCell<Option<PublishedPlan>>);
 // The SDK spinlock protects short reads and copies of the published snapshot.
 unsafe impl Sync for Published {}
 
@@ -202,6 +210,11 @@ fn now() -> i64 {
 }
 
 fn publish(value: Option<Plan>) {
+    let value = value.map(|plan| PublishedPlan {
+        plan,
+        // A worker finishing on the old plan cannot report against the new profile order.
+        profile_states: Arc::new(ProfileStates::default()),
+    });
     let old = unsafe {
         settings_snapshot_lock();
         let old = core::mem::replace(&mut *PUBLISHED.0.get(), value);
@@ -215,7 +228,7 @@ fn publish(value: Option<Plan>) {
 fn published() -> Option<Applied> {
     unsafe {
         settings_snapshot_lock();
-        let value = (*PUBLISHED.0.get()).as_ref().map(|p| p.board);
+        let value = (*PUBLISHED.0.get()).as_ref().map(|p| p.plan.board);
         settings_snapshot_unlock();
         value
     }
@@ -226,18 +239,26 @@ pub fn sht30_interval_seconds() -> u16 {
         settings_snapshot_lock();
         let seconds = (*PUBLISHED.0.get())
             .as_ref()
-            .map_or(0, |plan| plan.sht30_interval_seconds);
+            .map_or(0, |p| p.plan.sht30_interval_seconds);
         settings_snapshot_unlock();
         seconds
     }
 }
 
-pub fn links() -> Option<(Arc<Links>, u32)> {
+pub struct NetworkSnapshot {
+    pub links: Arc<Links>,
+    pub profile_states: Arc<ProfileStates>,
+    pub epoch: u32,
+}
+
+pub fn network_snapshot() -> Option<NetworkSnapshot> {
     unsafe {
         settings_snapshot_lock();
-        let value = (*PUBLISHED.0.get())
-            .as_ref()
-            .map(|p| (p.links.clone(), EPOCH.load(Ordering::Relaxed)));
+        let value = (*PUBLISHED.0.get()).as_ref().map(|p| NetworkSnapshot {
+            links: p.plan.links.clone(),
+            profile_states: p.profile_states.clone(),
+            epoch: EPOCH.load(Ordering::Relaxed),
+        });
         settings_snapshot_unlock();
         value
     }

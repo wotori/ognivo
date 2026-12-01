@@ -195,9 +195,13 @@ impl DeviceSnapshot {
     pub fn status(&self) -> DeviceStatus {
         let [rs232, rs485] = self.ports.map(PortStatus::from);
         let mut additional = alloc::collections::BTreeMap::new();
-        let connections = crate::connections::status();
+        let (connections, addresses) = crate::connections::status();
         if !connections.is_empty() {
             additional.insert("tcp_connections".into(), serde_json::json!(connections));
+            additional.insert(
+                "tcp_client_address_positions".into(),
+                serde_json::json!(addresses),
+            );
             additional.insert("tcp_wake_supported".into(), serde_json::Value::Bool(true));
         }
         DeviceStatus {

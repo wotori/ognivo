@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
-import { downloadSupportReport, type ConfigSnapshot, type DeviceStatus, type DiagnosticEvent, type Ethernet, type EthernetReconnect, type GatewayConfig, type Job } from "../shared/management";
+import { downloadSupportReport, tcpAddressLabel, type ConfigSnapshot, type DeviceStatus, type DiagnosticEvent, type Ethernet, type EthernetReconnect, type GatewayConfig, type Job } from "../shared/management";
 import { ApiError, errorMessage, LocalApi, type EnrollmentState, type Session } from "./api";
 
 const tabs = [
@@ -264,7 +264,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
               <dt>Ревизия</dt><dd>{snapshot.config.active_revision}</dd>
               {snapshot.status.tcp_connections?.map((state, index) => <div className="fact-pair" key={index}>
                 <dt>TCP {index + 1}</dt>
-                <dd>{stateNames[state] ?? state} {admin && snapshot.status.tcp_wake_supported && state !== "disabled" && (
+                <dd>{stateNames[state] ?? state}{tcpAddressLabel(snapshot.status.tcp_client_address_positions?.[index])} {admin && snapshot.status.tcp_wake_supported && state !== "disabled" && (
                   <button type="button" className="secondary"
                     disabled={busy || Boolean(snapshot.config.trial_job_id) || snapshot.status.time_quality !== "trusted"}
                     onClick={() => action(async () => {

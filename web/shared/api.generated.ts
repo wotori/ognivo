@@ -1011,6 +1011,8 @@ export interface components {
             tcp_wake_supported?: boolean;
             /** @description Состояния профилей TCP в порядке действующей конфигурации. */
             tcp_connections?: ("disabled" | "waiting" | "connecting" | "listening" | "online")[];
+            /** @description Номер адреса TCP-клиента при подключении или в активной сессии. Позиции относятся к профилям действующей конфигурации. Null для серверных и неактивных профилей. */
+            tcp_client_address_positions?: (number | null)[];
             active_config_revision?: number;
             /** @enum {unknown} */
             active_slot?: "ota_0" | "ota_1";

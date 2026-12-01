@@ -397,7 +397,9 @@ async function refresh(){
     const profile=index+1;
     entries(facts,"dt",["TCP "+profile]);
     const detail=document.createElement("dd");
-    detail.textContent=profileStates[state]||state;
+    const position=status.tcp_client_address_positions?.[index];
+    const address=position===1?" · Основной адрес":position?` · Резервный адрес ${position}`:"";
+    detail.textContent=(profileStates[state]||state)+address;
     if(status.tcp_wake_supported && currentSession?.role==="admin" && state!=="disabled") {
       const button=document.createElement("button");
       button.type="button";

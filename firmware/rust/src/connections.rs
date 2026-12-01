@@ -18,7 +18,6 @@ use gateway_protocol::wss::Port;
 static STARTED: AtomicBool = AtomicBool::new(false);
 static WORKERS: AtomicU32 = AtomicU32::new(0);
 static LAST_LAUNCH_SECOND: AtomicU32 = AtomicU32::new(u32::MAX);
-static STATES: [AtomicU8; MAX_CONNECTIONS] = [const { AtomicU8::new(0) }; MAX_CONNECTIONS];
 static SOCKETS: SocketBudget = SocketBudget::new();
 
 struct WakeState(UnsafeCell<(u32, Wakes)>);
@@ -26,38 +25,68 @@ struct WakeState(UnsafeCell<(u32, Wakes)>);
 unsafe impl Sync for WakeState {}
 static WAKE: WakeState = WakeState(UnsafeCell::new((0, Wakes::new())));
 
-#[derive(Clone, Copy)]
 enum State {
     Waiting,
-    Connecting,
+    Connecting(u8),
     Listening,
-    Online,
+    Online(Option<u8>),
 }
 
-pub fn status() -> Vec<&'static str> {
-    let Some((links, _)) = settings::links() else {
-        return Vec::new();
-    };
-    links
-        .profiles
-        .iter()
-        .zip(STATES.iter())
-        .map(|(profile, state)| {
-            if !profile.enabled {
-                return "disabled";
-            }
-            match state.load(Ordering::Acquire) {
-                n if n == State::Connecting as u8 => "connecting",
-                n if n == State::Listening as u8 => "listening",
-                n if n == State::Online as u8 => "online",
-                _ => "waiting",
-            }
-        })
-        .collect()
+#[derive(Default)]
+pub struct ProfileStates([AtomicU8; MAX_CONNECTIONS]);
+
+struct ProfileActivity<'a>(&'a AtomicU8);
+
+impl Drop for ProfileActivity<'_> {
+    fn drop(&mut self) {
+        self.set(State::Waiting);
+    }
 }
 
-fn set_state(index: usize, state: State) {
-    STATES[index].store(state as u8, Ordering::Release);
+impl ProfileActivity<'_> {
+    fn set(&self, state: State) {
+        // The state and its one-based address position are sampled together.
+        let value = match state {
+            State::Waiting => 0,
+            State::Connecting(position) => (position << 2) | 1,
+            State::Listening => 2,
+            State::Online(position) => (position.unwrap_or(0) << 2) | 3,
+        };
+        self.0.store(value, Ordering::Release);
+    }
+}
+
+impl ProfileStates {
+    fn activity(&self, index: usize) -> ProfileActivity<'_> {
+        ProfileActivity(&self.0[index])
+    }
+
+    fn report(&self, profiles: &[Connection]) -> (Vec<&'static str>, Vec<Option<u8>>) {
+        profiles
+            .iter()
+            .zip(&self.0)
+            .map(|(profile, state)| {
+                if !profile.enabled {
+                    return ("disabled", None);
+                }
+                let value = state.load(Ordering::Acquire);
+                let name = match value & 3 {
+                    1 => "connecting",
+                    2 => "listening",
+                    3 => "online",
+                    _ => "waiting",
+                };
+                let position = value >> 2;
+                (name, (position != 0).then_some(position))
+            })
+            .unzip()
+    }
+}
+
+pub fn status() -> (Vec<&'static str>, Vec<Option<u8>>) {
+    settings::network_snapshot()
+        .map(|snapshot| snapshot.profile_states.report(&snapshot.links.profiles))
+        .unwrap_or_default()
 }
 
 extern "C" {
@@ -114,7 +143,7 @@ pub fn tick(time: i64) {
     if LAST_LAUNCH_SECOND.swap(second, Ordering::Relaxed) == second {
         return;
     }
-    let Some((links, epoch)) = settings::links() else {
+    let Some(settings::NetworkSnapshot { links, epoch, .. }) = settings::network_snapshot() else {
         return;
     };
     for (index, _) in links
@@ -153,12 +182,16 @@ fn scheduled(index: usize, profile: &Connection, epoch: u32) -> bool {
 extern "C" fn ognivo_tcp_profile(arg: *mut c_void) {
     let index = arg as usize;
     run_profile(index);
-    set_state(index, State::Waiting);
     WORKERS.fetch_and(!(1 << index), Ordering::Release);
 }
 
 fn run_profile(index: usize) {
-    let Some((links, epoch)) = settings::links() else {
+    let Some(settings::NetworkSnapshot {
+        links,
+        profile_states,
+        epoch,
+    }) = settings::network_snapshot()
+    else {
         return;
     };
     let Some(profile) = links
@@ -171,26 +204,27 @@ fn run_profile(index: usize) {
     let Some(_reservation) = SOCKETS.acquire(profile) else {
         return;
     };
+    let activity = profile_states.activity(index);
     let active = || scheduled(index, profile, epoch);
     let feed = &links.mirrors[match profile.port {
         Port::Rs232 => 0,
         Port::Rs485 => 1,
     }];
     match &profile.transport {
-        Transport::Client { addresses } => client(index, profile, addresses, feed, active),
+        Transport::Client { addresses } => client(&activity, profile, addresses, feed, active),
         Transport::Server {
             tcp_port,
             allowed_sources,
         } => {
             if active() {
-                server(index, profile, *tcp_port, allowed_sources, feed, active);
+                server(&activity, profile, *tcp_port, allowed_sources, feed, active);
             }
         }
     }
 }
 
 fn client(
-    index: usize,
+    activity: &ProfileActivity<'_>,
     profile: &Connection,
     addresses: &[Address],
     feed: &mirror::Feed,
@@ -198,25 +232,32 @@ fn client(
 ) {
     let mut cursor = 0;
     while active() {
-        set_state(index, State::Connecting);
+        let position = (cursor + 1) as u8;
+        activity.set(State::Connecting(position));
         let address = &addresses[cursor];
         if let Ok(host) = CString::new(address.host.as_str()) {
             if let Some(socket) = tcp::Socket::connect(&host, address.port) {
                 if active() && socket.wired() {
-                    serve(index, profile, &socket, feed, || active() && socket.wired());
+                    serve(
+                        profile,
+                        &socket,
+                        feed,
+                        || active() && socket.wired(),
+                        || activity.set(State::Online(Some(position))),
+                    );
                 }
             }
         }
         cursor = (cursor + 1) % addresses.len();
         if cursor == 0 {
-            set_state(index, State::Waiting);
+            activity.set(State::Waiting);
             serial_io::delay(1_000);
         }
     }
 }
 
 fn server(
-    index: usize,
+    activity: &ProfileActivity<'_>,
     profile: &Connection,
     port: u16,
     allowed: &[Ipv4Addr],
@@ -227,7 +268,7 @@ fn server(
         return;
     };
     while active() && listener.wired() {
-        set_state(index, State::Listening);
+        activity.set(State::Listening);
         match listener.readable(150) {
             Some(false) => continue,
             Some(true) => {}
@@ -238,34 +279,40 @@ fn server(
         };
         let authorized = allowed.contains(&Ipv4Addr::from(u32::from_be(peer)));
         if authorized && active() && socket.wired() {
-            serve(index, profile, &socket, feed, || active() && socket.wired());
+            serve(
+                profile,
+                &socket,
+                feed,
+                || active() && socket.wired(),
+                || activity.set(State::Online(None)),
+            );
         }
     }
 }
 
 fn serve(
-    index: usize,
     profile: &Connection,
     socket: &tcp::Socket,
     feed: &mirror::Feed,
     active: impl Fn() -> bool,
+    online: impl FnOnce(),
 ) {
     match profile.protocol {
-        Protocol::Raw => raw(index, profile, socket, feed, active),
-        Protocol::RawMonitor => raw_monitor(index, profile, socket, feed, active),
+        Protocol::Raw => raw(profile, socket, feed, active, online),
+        Protocol::RawMonitor => raw_monitor(profile, socket, feed, active, online),
         Protocol::ModbusTcp => {
-            set_state(index, State::Online);
+            online();
             tcp::serve_modbus_frames(socket, active, true);
         }
     }
 }
 
 fn raw(
-    index: usize,
     profile: &Connection,
     socket: &tcp::Socket,
     feed: &mirror::Feed,
     active: impl Fn() -> bool,
+    online: impl FnOnce(),
 ) {
     let uart = match profile.port {
         Port::Rs232 => 1,
@@ -301,7 +348,7 @@ fn raw(
         source.publish(frame);
         socket.send_all(frame)
     };
-    set_state(index, State::Online);
+    online();
     let mut incoming = [0; 256];
     while active() {
         match socket.receive(&mut incoming, 0) {
@@ -339,11 +386,11 @@ fn send_preamble(profile: &Connection, socket: &tcp::Socket) -> bool {
 }
 
 fn raw_monitor(
-    index: usize,
     profile: &Connection,
     socket: &tcp::Socket,
     feed: &mirror::Feed,
     active: impl Fn() -> bool,
+    online: impl FnOnce(),
 ) {
     let Some(mut tap) = feed.subscribe() else {
         return;
@@ -351,7 +398,7 @@ fn raw_monitor(
     if !send_preamble(profile, socket) {
         return;
     }
-    set_state(index, State::Online);
+    online();
     let mut frame = [0; MAX_RAW_FRAME];
     while active() {
         // A read-only recipient has no UART lease. Close on peer data, EOF or socket error.
@@ -368,8 +415,64 @@ fn raw_monitor(
 
 #[cfg(test)]
 mod tests {
-    use super::{mirror::Feed, raw_monitor, Connection};
-    use core::cell::Cell;
+    use super::{client, mirror::Feed, raw_monitor, Connection, ProfileStates, State, Transport};
+    use alloc::vec;
+    use core::cell::{Cell, RefCell};
+
+    #[test]
+    fn reports_the_reserve_address_until_the_client_disconnects() {
+        let profile: Connection = serde_json::from_str(
+            r#"{
+            "enabled":true,"port":"rs232","protocol":"raw_monitor",
+            "transport":{"mode":"client","addresses":[
+                {"host":"primary.test","port":4301},{"host":"reserve.test","port":4302}
+            ]},
+            "identification_hex":"00a2"
+        }"#,
+        )
+        .unwrap();
+        let Transport::Client { addresses } = &profile.transport else {
+            unreachable!()
+        };
+        let profiles = core::slice::from_ref(&profile);
+        let states = ProfileStates::default();
+        let activity = states.activity(0);
+        let observations = RefCell::new(vec![]);
+        let remaining_checks = Cell::new(12_u8);
+        let outgoing = crate::tcp::tests::expect_connections(&[(4301, -1), (4302, 1)], || {
+            client(&activity, &profile, addresses, &Feed::default(), || {
+                let (name, position) = states.report(profiles);
+                let next = (name[0], position[0]);
+                let mut observations = observations.borrow_mut();
+                if observations.last() != Some(&next) {
+                    observations.push(next);
+                }
+                let remaining = remaining_checks.get().saturating_sub(1);
+                remaining_checks.set(remaining);
+                observations.len() < 5 && remaining > 0
+            });
+        });
+        assert_eq!(outgoing, b"\x00\xa2");
+        assert_eq!(
+            observations.into_inner(),
+            [
+                ("waiting", None),
+                ("connecting", Some(1)),
+                ("connecting", Some(2)),
+                ("online", Some(2)),
+                ("waiting", None),
+            ],
+        );
+        let server = states.activity(0);
+        server.set(State::Online(None));
+        assert_eq!(states.report(profiles), (vec!["online"], vec![None]));
+        assert_eq!(
+            ProfileStates::default().report(profiles),
+            (vec!["waiting"], vec![None])
+        );
+        drop(server);
+        assert_eq!(states.report(profiles), (vec!["waiting"], vec![None]));
+    }
 
     #[test]
     fn monitor_sends_uart_frames_and_closes_if_the_peer_sends_a_command() {
@@ -385,14 +488,26 @@ mod tests {
         let source = feed.source();
         let ticks = Cell::new(0u8);
         let outgoing = crate::tcp::tests::expect_read_only_frames(|socket| {
-            raw_monitor(0, &profile, socket, &feed, || {
-                let tick = ticks.get();
-                ticks.set(tick + 1);
-                if tick == 0 {
-                    source.publish(b"first packet");
-                }
-                tick < 3
-            });
+            let states = ProfileStates::default();
+            let activity = states.activity(0);
+            raw_monitor(
+                &profile,
+                socket,
+                &feed,
+                || {
+                    let tick = ticks.get();
+                    ticks.set(tick + 1);
+                    if tick == 0 {
+                        assert_eq!(
+                            states.report(core::slice::from_ref(&profile)),
+                            (vec!["online"], vec![Some(1)])
+                        );
+                        source.publish(b"first packet");
+                    }
+                    tick < 3
+                },
+                || activity.set(State::Online(Some(1))),
+            );
         });
         assert_eq!(outgoing, b"\xaa\x00first packet");
         assert_eq!(ticks.get(), 2);

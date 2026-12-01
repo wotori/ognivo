@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ConfigEditor } from "../shared/config-editor";
-import { downloadSupportReport, type ConfigSnapshot, type GatewayConfig, type Job } from "../shared/management";
+import { downloadSupportReport, tcpAddressLabel, type ConfigSnapshot, type GatewayConfig, type Job } from "../shared/management";
 import { describeError, FleetApi, FleetError, type FleetConfig, type FleetDevice, type FleetJob, type Release, type Session } from "./api";
 import { EnrollmentPanel } from "./enrollment";
 import { RotationPanel } from "./rotation";
@@ -247,7 +247,7 @@ export function DevicePanel({ id, api, session, onExpired }: DeviceProps) {
           {core.device.tcp_connections?.map((state, index) =>
             <div className="fact-pair" key={index}>
               <dt>TCP {index + 1}</dt>
-              <dd>{linkNames[state] ?? state} {core.device.tcp_wake_supported && canConfigure
+              <dd>{linkNames[state] ?? state}{tcpAddressLabel(core.device.tcp_client_address_positions?.[index])} {core.device.tcp_wake_supported && canConfigure
                 && reported && state !== "disabled" && (
                   <button type="button" className="secondary"
                     disabled={busy || !available || trialInProgress || configPending || updatePending}

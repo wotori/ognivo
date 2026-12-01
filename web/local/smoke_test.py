@@ -36,7 +36,8 @@ RESERVE_PROFILES[-1].update(port="rs232", protocol="raw_monitor", identification
 STATUS = {
     "serial": "G1-REACT", "fw_version": "0.1.12", "active_slot": "ota_0",
     "link": "online", "time_quality": "trusted", "ports": {"rs232": PORT, "rs485": PORT},
-    "tcp_connections": ["waiting"], "tcp_wake_supported": True,
+    "tcp_connections": ["online", "listening", "connecting"],
+    "tcp_client_address_positions": [2, None, 1], "tcp_wake_supported": True,
 }
 
 
@@ -214,6 +215,8 @@ def main():
             page.get_by_role("button", name="Включить TCP 1 на 2 минуты").click()
             page.get_by_text("Временное включение TCP 1 запрошено.").wait_for()
             assert page.locator("tbody tr").count() == 2
+            page.get_by_text("Подключено · Резервный адрес 2", exact=False).wait_for()
+            page.get_by_text("Подключение · Основной адрес", exact=False).wait_for()
             page.get_by_role("button", name="Диагностика", exact=True).click()
             page.get_by_role("button", name="Показать журнал").click()
             page.get_by_text("Прошлая загрузка", exact=False).wait_for()

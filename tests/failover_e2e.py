@@ -94,9 +94,12 @@ async def scenario(root, binary):
         },
     }
     connections[-1] |= {"port": "rs232", "protocol": "raw_monitor", "identification_hex": "01a2"}
+    config["connections"] = [connections[0]]
     candidate = config | {"sht30_interval_seconds": 42, "connections": connections}
     status = {"device_id": device, "serial": serial, "hw_revision": "bench-1", "fw_version": "0.1.13",
-              "link": "online", "time_quality": "trusted", "ports": {
+              "link": "online", "time_quality": "trusted",
+              "tcp_connections": ["online"], "tcp_client_address_positions": [2],
+              "ports": {
                   port: {"state": "idle", "rx_bytes": 0, "tx_bytes": 0, "timeouts": 0}
                   for port in ("rs232", "rs485")
               }}
@@ -212,7 +215,10 @@ async def scenario(root, binary):
         async with connect_device(primary, modern) as (old_ws, old_sid):
             await heartbeat(old_ws, old_sid, initial)
             backup = await start("backup", stack)
-            assert http(backup, "GET", operator)[1]["link"] == "online"
+            reported_status = http(backup, "GET", operator)[1]
+            assert reported_status["link"] == "online"
+            assert reported_status["tcp_connections"] == ["online"]
+            assert reported_status["tcp_client_address_positions"] == [2]
             assert http(backup, "GET", f"{operator}/config")[1]["desired_revision"] == 0
             rotation_path = f"{operator}/certificate-rotations"
             code, rotation = http(backup, "POST", rotation_path, {"expires_at": expiry})
@@ -269,7 +275,9 @@ async def scenario(root, binary):
                 await asyncio.wait_for(old_ws.wait_closed(), 4)
                 await heartbeat(new_ws, new_sid, initial)
                 assert job(primary, config_id)["state"] == "awaiting_confirmation"
-                assert http(primary, "GET", operator)[1]["link"] == "online"
+                reported_status = http(primary, "GET", operator)[1]
+                assert reported_status["link"] == "online"
+                assert reported_status["tcp_client_address_positions"] == [2]
                 assert journal.executions[config_id] == 1
                 # The previous process can restart while the backup's session remains live.
                 stop(primary[0])

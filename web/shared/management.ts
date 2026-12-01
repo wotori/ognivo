@@ -22,6 +22,11 @@ export type LocalSession = Schemas["Session"];
 export type LocalEnrollmentStatus = Schemas["LocalEnrollmentStatus"];
 export type ConsoleSession = Schemas["ConsoleSession"];
 
+export function tcpAddressLabel(position?: number | null): string {
+  if (position === 1) return " · Основной адрес";
+  return position ? ` · Резервный адрес ${position}` : "";
+}
+
 export function downloadSupportReport(report: SupportReport) {
   downloadJson(report, "ognivo-diagnostics.json");
 }

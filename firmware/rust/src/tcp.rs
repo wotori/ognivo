@@ -247,10 +247,40 @@ pub(crate) mod tests {
         incoming: VecDeque<u8>,
         outgoing: Vec<u8>,
         idle_reads: usize,
+        connections: VecDeque<(u16, i32)>,
     }
 
     thread_local! {
         static SOCKET: RefCell<MockSocket> = RefCell::new(MockSocket::default());
+    }
+
+    #[no_mangle]
+    extern "C" fn ports_tcp_connect(_: *const core::ffi::c_char, port: u16) -> i32 {
+        SOCKET.with_borrow_mut(|socket| {
+            let Some((expected_port, result)) = socket.connections.pop_front() else {
+                return -1;
+            };
+            if port != expected_port {
+                return -1;
+            }
+            result
+        })
+    }
+
+    #[no_mangle]
+    extern "C" fn ports_tcp_addresses(_: i32, local: &mut u32, wired: &mut u32) -> bool {
+        *local = 1;
+        *wired = 1;
+        true
+    }
+
+    pub(crate) fn expect_connections(attempts: &[(u16, i32)], test: impl FnOnce()) -> Vec<u8> {
+        SOCKET.with_borrow_mut(|socket| socket.connections.extend(attempts));
+        test();
+        SOCKET.with_borrow_mut(|socket| {
+            assert!(socket.connections.is_empty());
+            core::mem::take(&mut socket.outgoing)
+        })
     }
 
     #[no_mangle]

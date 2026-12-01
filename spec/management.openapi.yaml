@@ -1287,6 +1287,11 @@ components:
           maxItems: 8
           description: Состояния профилей TCP в порядке действующей конфигурации.
           items: { enum: [disabled, waiting, connecting, listening, online] }
+        tcp_client_address_positions:
+          type: array
+          maxItems: 8
+          description: Номер адреса TCP-клиента при подключении или в активной сессии. Позиции относятся к профилям действующей конфигурации. Null для серверных и неактивных профилей.
+          items: { type: [integer, 'null'], minimum: 1, maximum: 8 }
         active_config_revision: { type: integer, minimum: 0 }
         active_slot: { enum: [ota_0, ota_1] }
         link: { enum: [offline, connecting, online, maintenance] }

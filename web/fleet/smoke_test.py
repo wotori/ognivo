@@ -64,7 +64,8 @@ def main():
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "link": "online" if state["online"] else "offline",
             "time_quality": "trusted", "ports": {"rs232": PORT, "rs485": PORT},
-            "tcp_connections": ["waiting"], "tcp_wake_supported": True,
+            "tcp_connections": ["online", "listening", "connecting"],
+            "tcp_client_address_positions": [2, None, 1], "tcp_wake_supported": True,
         }
 
     def mock(route):
@@ -459,6 +460,8 @@ def main():
             confirm.click()
             page.get_by_text("Завершено · кандидат 3").wait_for()
             page.get_by_role("button", name="Состояние", exact=True).click()
+            page.get_by_text("В сети · Резервный адрес 2", exact=False).wait_for()
+            page.get_by_text("Подключается · Основной адрес", exact=False).wait_for()
             page.get_by_role("button", name="Включить TCP 1 на 2 минуты").click()
             page.get_by_role("button", name="TCP-профиль · Завершено").wait_for()
 
