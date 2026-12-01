@@ -442,6 +442,95 @@ paths:
       responses:
         '202': { $ref: '#/components/responses/JobAccepted' }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/rollouts:
+    servers: *fleet
+    get:
+      tags: [Fleet]
+      operationId: listFirmwareRollouts
+      description: Возвращает кампании организации от новых к старым. Требует gateway.update.
+      security: *fleetAccess
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - in: query
+          name: cursor
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Кампании обновления и курсор следующей страницы.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 100
+                    items: { $ref: '#/components/schemas/FirmwareRollout' }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Fleet]
+      operationId: createFirmwareRollout
+      description: Проверяет подпись и совместимость релиза и ставит в очередь только пилотную волну. Требует gateway.update.
+      security: *fleetAccess
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateFirmwareRollout' }
+      responses:
+        '202': { $ref: '#/components/responses/Rollout' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/rollouts/{rolloutId}:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/RolloutId'
+    get:
+      tags: [Fleet]
+      operationId: getFirmwareRollout
+      description: Состояние волн, дочерних работ и журнал решений. Требует gateway.update.
+      security: *fleetAccess
+      responses:
+        '200': { $ref: '#/components/responses/Rollout' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/rollouts/{rolloutId}/advance:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/RolloutId'
+    post:
+      tags: [Fleet]
+      operationId: advanceFirmwareRollout
+      description: Ставит всю следующую волну в очередь после подтверждения версии и активного слота на каждом шлюзе предыдущей волны. Требует gateway.update.
+      security: *fleetAccess
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdvanceFirmwareRollout' }
+      responses:
+        '202': { $ref: '#/components/responses/Rollout' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/rollouts/{rolloutId}/cancel:
+    servers: *fleet
+    parameters:
+      - $ref: '#/components/parameters/RolloutId'
+    post:
+      tags: [Fleet]
+      operationId: cancelFirmwareRollout
+      description: Отменяет ещё не доставленные задания кампании и её будущие волны. Уже запущенная установка может завершиться и отчитаться. Требует gateway.update.
+      security: *fleetAccess
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { $ref: '#/components/responses/Rollout' }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/devices/{deviceId}/jobs:
     servers: *fleet
     parameters:
@@ -550,6 +639,11 @@ components:
       type: openIdConnect
       openIdConnectUrl: https://id.example.invalid/.well-known/openid-configuration
   parameters:
+    RolloutId:
+      name: rolloutId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
     JobId:
       name: jobId
       in: path
@@ -572,6 +666,11 @@ components:
       description: ID запроса в рамках актора и операции. Повтор с другим телом отклоняется.
       schema: { type: string, format: uuid }
   responses:
+    Rollout:
+      description: Кампания, дочерние задания и журнал решений оператора.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/FirmwareRollout' }
     Job:
       description: Состояние операции.
       content:
@@ -610,6 +709,74 @@ components:
               code: { type: string }
               detail: { type: string }
   schemas:
+    CreateFirmwareRollout:
+      type: object
+      additionalProperties: false
+      required: [release_id, waves, expires_at]
+      properties:
+        release_id: { type: string }
+        expires_at: { type: string, format: date-time, description: Общий дедлайн доставки первой волны. }
+        waves:
+          type: array
+          minItems: 2
+          maxItems: 8
+          description: До 64 уникальных шлюзов во всей кампании. Первый массив задаёт пилотную волну.
+          items:
+            type: array
+            minItems: 1
+            maxItems: 64
+            uniqueItems: true
+            items: { type: string, format: uuid }
+    AdvanceFirmwareRollout:
+      type: object
+      additionalProperties: false
+      required: [wave, expires_at]
+      properties:
+        wave: { type: integer, minimum: 2, maximum: 8 }
+        expires_at: { type: string, format: date-time }
+    FirmwareRollout:
+      type: object
+      required: [rollout_id, release_id, version, active_wave, state, created_at, waves, audit]
+      properties:
+        rollout_id: { type: string, format: uuid }
+        release_id: { type: string }
+        version: { type: string }
+        active_wave: { type: integer, minimum: 1, maximum: 8 }
+        state: { enum: [running, awaiting_approval, blocked, completed, cancelled] }
+        created_at: { type: string, format: date-time }
+        waves:
+          type: array
+          maxItems: 8
+          items:
+            type: object
+            required: [wave, devices]
+            properties:
+              wave: { type: integer, minimum: 1, maximum: 8 }
+              devices:
+                type: array
+                maxItems: 64
+                items: { $ref: '#/components/schemas/FirmwareRolloutDevice' }
+        audit:
+          type: array
+          items:
+            type: object
+            required: [action, actor, at, wave]
+            properties:
+              action: { enum: [create, advance, cancel] }
+              actor: { type: string }
+              at: { type: string, format: date-time }
+              wave: { type: [integer, 'null'], minimum: 1, maximum: 8 }
+    FirmwareRolloutDevice:
+      type: object
+      required: [device_id, serial, job_id, state, confirmed]
+      properties:
+        device_id: { type: string, format: uuid }
+        serial: { type: string }
+        job_id: { type: [string, 'null'], format: uuid }
+        state: { type: string, description: Состояние дочернего задания или held для ещё не запущенной волны. }
+        confirmed: { type: boolean }
+        applied_version: { type: string }
+        active_slot: { type: string }
     Login:
       type: object
       additionalProperties: false

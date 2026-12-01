@@ -255,6 +255,9 @@ def run(relay):
             assert request(endpoint, "POST", job, idempotency | csrf | {"Origin": provider.issuer})[0] == 403
             assert request(endpoint, "POST", job, idempotency | csrf)[0] == 202
             assert request(f"/api/v1/devices/{device_id}/releases")[0] == 403
+            assert request("/api/v1/rollouts")[0] == 403
+            assert request("/api/v1/rollouts", "POST", {"release_id": "unknown", "waves": [],
+                           "expires_at": job["expires_at"]}, idempotency | csrf)[0] == 403
             assert request("/device/v1/releases/test/image")[0] == 401
             assert request("/api/v1/console/logout", "POST")[0] == 403
             assert request("/api/v1/console/logout", "POST", headers=csrf)[0] == 204

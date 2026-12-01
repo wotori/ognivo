@@ -413,6 +413,81 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/rollouts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Возвращает кампании организации от новых к старым. Требует gateway.update. */
+        get: operations["listFirmwareRollouts"];
+        put?: never;
+        /** @description Проверяет подпись и совместимость релиза и ставит в очередь только пилотную волну. Требует gateway.update. */
+        post: operations["createFirmwareRollout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rollouts/{rolloutId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rolloutId: components["parameters"]["RolloutId"];
+            };
+            cookie?: never;
+        };
+        /** @description Состояние волн, дочерних работ и журнал решений. Требует gateway.update. */
+        get: operations["getFirmwareRollout"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rollouts/{rolloutId}/advance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rolloutId: components["parameters"]["RolloutId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Ставит всю следующую волну в очередь после подтверждения версии и активного слота на каждом шлюзе предыдущей волны. Требует gateway.update. */
+        post: operations["advanceFirmwareRollout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rollouts/{rolloutId}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rolloutId: components["parameters"]["RolloutId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Отменяет ещё не доставленные задания кампании и её будущие волны. Уже запущенная установка может завершиться и отчитаться. Требует gateway.update. */
+        post: operations["cancelFirmwareRollout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/devices/{deviceId}/jobs": {
         parameters: {
             query?: never;
@@ -501,6 +576,56 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        CreateFirmwareRollout: {
+            release_id: string;
+            /**
+             * Format: date-time
+             * @description Общий дедлайн доставки первой волны.
+             */
+            expires_at: string;
+            /** @description До 64 уникальных шлюзов во всей кампании. Первый массив задаёт пилотную волну. */
+            waves: string[][];
+        };
+        AdvanceFirmwareRollout: {
+            wave: number;
+            /** Format: date-time */
+            expires_at: string;
+        };
+        FirmwareRollout: {
+            /** Format: uuid */
+            rollout_id: string;
+            release_id: string;
+            version: string;
+            active_wave: number;
+            /** @enum {unknown} */
+            state: "running" | "awaiting_approval" | "blocked" | "completed" | "cancelled";
+            /** Format: date-time */
+            created_at: string;
+            waves: {
+                wave: number;
+                devices: components["schemas"]["FirmwareRolloutDevice"][];
+            }[];
+            audit: {
+                /** @enum {unknown} */
+                action: "create" | "advance" | "cancel";
+                actor: string;
+                /** Format: date-time */
+                at: string;
+                wave: number | null;
+            }[];
+        };
+        FirmwareRolloutDevice: {
+            /** Format: uuid */
+            device_id: string;
+            serial: string;
+            /** Format: uuid */
+            job_id: string | null;
+            /** @description Состояние дочернего задания или held для ещё не запущенной волны. */
+            state: string;
+            confirmed: boolean;
+            applied_version?: string;
+            active_slot?: string;
+        };
         Login: {
             username: string;
             /** Format: password */
@@ -821,6 +946,15 @@ export interface components {
         };
     };
     responses: {
+        /** @description Кампания, дочерние задания и журнал решений оператора. */
+        Rollout: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["FirmwareRollout"];
+            };
+        };
         /** @description Состояние операции. */
         Job: {
             headers: {
@@ -868,6 +1002,7 @@ export interface components {
         };
     };
     parameters: {
+        RolloutId: string;
         JobId: string;
         DeviceId: string;
         IfMatch: string;
@@ -1422,6 +1557,109 @@ export interface operations {
         };
         responses: {
             202: components["responses"]["JobAccepted"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listFirmwareRollouts: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Кампании обновления и курсор следующей страницы. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["FirmwareRollout"][];
+                        /** Format: uuid */
+                        next_cursor: string | null;
+                    };
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    createFirmwareRollout: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description ID запроса в рамках актора и операции. Повтор с другим телом отклоняется. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateFirmwareRollout"];
+            };
+        };
+        responses: {
+            202: components["responses"]["Rollout"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getFirmwareRollout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rolloutId: components["parameters"]["RolloutId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["Rollout"];
+            default: components["responses"]["Error"];
+        };
+    };
+    advanceFirmwareRollout: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description ID запроса в рамках актора и операции. Повтор с другим телом отклоняется. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                rolloutId: components["parameters"]["RolloutId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdvanceFirmwareRollout"];
+            };
+        };
+        responses: {
+            202: components["responses"]["Rollout"];
+            default: components["responses"]["Error"];
+        };
+    };
+    cancelFirmwareRollout: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description ID запроса в рамках актора и операции. Повтор с другим телом отклоняется. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                rolloutId: components["parameters"]["RolloutId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: components["responses"]["Rollout"];
             default: components["responses"]["Error"];
         };
     };

@@ -32,6 +32,8 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio_rustls::rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use uuid::Uuid;
 
+mod rollout;
+
 #[derive(Clone)]
 struct Artifact {
     manifest: String,
@@ -315,11 +317,15 @@ impl Fleet {
         Ok(())
     }
     pub fn resume_unanswered(&self, id: Uuid, ota_rebind: bool) -> Result<(), Error> {
+        let (organization, _) = self.devices.get(&id).ok_or("unknown fleet device")?;
         self.db.lock().unwrap().execute(
             "UPDATE jobs SET state='queued' WHERE device=? AND durable_dispatch=1
              AND result IS NULL AND expires>? AND state IN ('applying','unknown_outcome')
-             AND (? OR coalesce(json_extract(request,'$.download_session_bound'),0)=0)",
-            params![id.to_string(), now(), ota_rebind],
+             AND (? OR coalesce(json_extract(request,'$.download_session_bound'),0)=0)
+             AND NOT EXISTS (SELECT 1 FROM rollout_members m
+                JOIN rollouts r ON r.organization=m.organization AND r.id=m.rollout
+                WHERE m.device=jobs.device AND m.job=jobs.id AND (r.cancelled=1 OR m.organization<>?))",
+            params![id.to_string(), now(), ota_rebind, organization],
         )?;
         Ok(())
     }
@@ -330,6 +336,7 @@ impl Fleet {
         durable: bool,
         ota_rebind: bool,
     ) -> Result<Option<Dispatch>, Error> {
+        let (organization, _) = self.devices.get(&id).ok_or("unknown fleet device")?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         tx.execute(
@@ -342,8 +349,11 @@ impl Fleet {
              WHERE device=? AND state='queued' AND (durable_dispatch=0 OR ?)
              AND (? OR coalesce(json_extract(request,'$.download_session_bound'),0)=0)
              AND coalesce(unixepoch(json_extract(request,'$.not_before')),0)<=unixepoch()
+             AND NOT EXISTS (SELECT 1 FROM rollout_members m
+                JOIN rollouts r ON r.organization=m.organization AND r.id=m.rollout
+                WHERE m.device=jobs.device AND m.job=jobs.id AND (r.cancelled=1 OR m.organization<>?))
              ORDER BY rowid LIMIT 1",
-                params![id.to_string(), durable, ota_rebind],
+                params![id.to_string(), durable, ota_rebind, organization],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
@@ -639,21 +649,8 @@ fn enqueue(
             .artifacts
             .get(body["release_id"].as_str().unwrap_or(""))
             .ok_or(Denied(422, "unknown_release"))?;
-        let unresolved: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE device=?1 AND wire='ota.start'
-             AND (state IN ('applying','awaiting_image','receiving','staged','rebooting','unknown_outcome')
-                  OR (state='queued' AND expires>?2)))",
-            params![id.to_string(), received_at],
-            |row| row.get(0),
-        )?;
-        if unresolved {
-            return Err(Denied(409, "update_in_progress"));
-        }
-        cmd = json!({"release_id": body["release_id"], "expires_at": body["expires_at"],
-                     "manifest_jws": artifact.manifest});
-        if let Some(not_before) = body.get("not_before") {
-            cmd["not_before"] = not_before.clone();
-        }
+        ensure_update_available(&tx, id, received_at)?;
+        cmd = ota_request(&body, artifact);
     }
     if let Some(tag) = base {
         let rev: u32 = tx.query_row(
@@ -681,6 +678,29 @@ fn enqueue(
         Json(json!({"job_id":key,"kind":kind,"state":"queued"})),
     )
         .into_response())
+}
+
+fn ensure_update_available(tx: &Transaction<'_>, id: Uuid, received_at: i64) -> Result<(), Denied> {
+    let unresolved: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE device=?1 AND wire='ota.start'
+         AND (state IN ('applying','awaiting_image','receiving','staged','rebooting','unknown_outcome')
+              OR (state='queued' AND expires>?2)))",
+        params![id.to_string(), received_at],
+        |row| row.get(0),
+    )?;
+    if unresolved {
+        return Err(Denied(409, "update_in_progress"));
+    }
+    Ok(())
+}
+
+fn ota_request(body: &Value, artifact: &Artifact) -> Value {
+    let mut request = json!({"release_id": body["release_id"], "expires_at": body["expires_at"],
+                            "manifest_jws": artifact.manifest});
+    if let Some(not_before) = body.get("not_before") {
+        request["not_before"] = not_before.clone();
+    }
+    request
 }
 async fn schedule(
     State(f): State<Shared>,
@@ -840,13 +860,15 @@ async fn lookup(
     let claims = f.authorize(&h, id, "gateway.read")?;
     let db = f.db.lock().unwrap();
     db.execute(
-        "UPDATE jobs SET state='expired' WHERE device=? AND id=? AND state='queued' AND expires<=?",
-        params![id.to_string(), key.to_string(), now()],
+        "UPDATE jobs SET state='expired' WHERE device=? AND id=? AND state='queued' AND expires<=?
+         AND NOT EXISTS(SELECT 1 FROM rollout_members m WHERE m.device=jobs.device AND m.job=jobs.id AND m.organization<>?)",
+        params![id.to_string(), key.to_string(), now(), claims.organization],
     )?;
     let (kind, state, result): (String, String, Option<String>) = db
         .query_row(
-            "SELECT kind,state,result FROM jobs WHERE device=? AND id=?",
-            params![id.to_string(), key.to_string()],
+            "SELECT kind,state,result FROM jobs WHERE device=? AND id=?
+             AND NOT EXISTS(SELECT 1 FROM rollout_members m WHERE m.device=jobs.device AND m.job=jobs.id AND m.organization<>?)",
+            params![id.to_string(), key.to_string(), claims.organization],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
@@ -895,8 +917,9 @@ async fn list_jobs(
     let before: Option<i64> = match page.cursor {
         Some(cursor) => Some(
             db.query_row(
-                "SELECT rowid FROM jobs WHERE device=? AND id=?",
-                params![&id, cursor.to_string()],
+                "SELECT rowid FROM jobs WHERE device=? AND id=?
+                 AND NOT EXISTS(SELECT 1 FROM rollout_members m WHERE m.device=jobs.device AND m.job=jobs.id AND m.organization<>?)",
+                params![&id, cursor.to_string(), claims.organization],
                 |row| row.get(0),
             )
             .optional()?
@@ -907,9 +930,10 @@ async fn list_jobs(
     let mut statement = db.prepare_cached(
         "SELECT id,kind,CASE WHEN state='queued' AND expires<=?2 THEN 'expired' ELSE state END,result
          FROM jobs WHERE device=?1 AND (?3 IS NULL OR rowid < ?3)
+         AND NOT EXISTS(SELECT 1 FROM rollout_members m WHERE m.device=jobs.device AND m.job=jobs.id AND m.organization<>?5)
          ORDER BY rowid DESC LIMIT ?4",
     )?;
-    let mut rows = statement.query(params![id, now(), before, limit + 1])?;
+    let mut rows = statement.query(params![id, now(), before, limit + 1, claims.organization])?;
     let mut items = Vec::new();
     let mut last_id = None;
     let mut next_cursor = None;
@@ -949,6 +973,7 @@ pub async fn start(
        CREATE INDEX IF NOT EXISTS job_history_device ON jobs(device);
        UPDATE devices SET status=json_set(status,'$.link','offline');
        UPDATE jobs SET state='unknown_outcome' WHERE state='applying';")?;
+    rollout::init(&db)?;
     let has_durable_dispatch: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='durable_dispatch')",
         [],
@@ -1027,6 +1052,7 @@ pub async fn start(
         .route("/api/v1/devices/{id}/releases", get(list_releases))
         .route("/api/v1/devices/{id}/jobs", get(list_jobs))
         .route("/api/v1/devices/{id}/jobs/{job}", get(lookup))
+        .merge(rollout::routes())
         .layer(DefaultBodyLimit::max(16384))
         .with_state(f.clone());
     let fleet_api = match opts.console {
