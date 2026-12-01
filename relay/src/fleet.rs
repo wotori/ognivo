@@ -1,4 +1,4 @@
-use crate::{Error, Registration};
+use crate::{registry::Registry, Error};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -831,7 +831,7 @@ pub async fn start(
     path: &str,
     cert: &str,
     key: &str,
-    units: &[Registration],
+    units: &Registry,
     sessions: crate::Sessions,
 ) -> Result<Shared, Error> {
     let opts: Options = serde_json::from_slice(&fs::read(path)?)?;
@@ -855,7 +855,7 @@ pub async fn start(
         )?;
     }
     let mut devices = HashMap::new();
-    for u in units {
+    for u in units.entries() {
         devices.insert(u.device_id, (u.organization.clone(), u.serial.clone()));
         let status = json!({"device_id":u.device_id,"serial":u.serial,"fw_version":"unknown","hw_revision":"unknown","link":"offline","observed_at":null,"time_quality":"unknown","ports":{"rs232":empty_port(),"rs485":empty_port()}});
         db.execute(

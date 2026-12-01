@@ -1,10 +1,10 @@
 mod console;
 mod fleet;
 mod meter;
+mod registry;
 mod web_session;
 use futures_util::{SinkExt, StreamExt};
 use gateway_protocol::wss::{self, MAX_MESSAGE_BYTES as MAX, SUBPROTOCOL};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -20,6 +20,7 @@ use tokio::{
 };
 use tokio_rustls::{
     rustls::{self, RootCertStore, ServerConfig},
+    server::TlsStream,
     TlsAcceptor,
 };
 use tokio_tungstenite::{
@@ -29,49 +30,21 @@ use tokio_tungstenite::{
         protocol::WebSocketConfig,
         Message,
     },
+    WebSocketStream,
 };
 use uuid::Uuid;
-use x509_parser::prelude::*;
 type Error = Box<dyn std::error::Error + Send + Sync>;
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Registration {
-    device_id: Uuid,
-    serial: String,
-    #[serde(default = "bench_org")]
-    organization: String,
-}
-fn bench_org() -> String {
-    "bench".into()
-}
 struct Session {
     generation: Uuid,
+    #[cfg(unix)]
+    fingerprint: registry::Fingerprint,
     serial_chunk_bytes: usize,
     stop: watch::Sender<bool>,
     work: tokio::sync::mpsc::Sender<meter::Operation>,
     samples: tokio::sync::broadcast::Sender<Value>,
 }
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
-
-fn identity(der: &[u8]) -> Result<Uuid, Error> {
-    let (_, cert) = X509Certificate::from_der(der)?;
-    let san = cert
-        .subject_alternative_name()?
-        .ok_or("missing device SAN")?;
-    let mut ids = san
-        .value
-        .general_names
-        .iter()
-        .filter_map(|name| match name {
-            GeneralName::URI(uri) => uri.strip_prefix("urn:uuid:"),
-            _ => None,
-        });
-    let id = ids.next().ok_or("missing device UUID")?.parse()?;
-    if ids.next().is_some() {
-        return Err("ambiguous device identity".into());
-    }
-    Ok(id)
-}
+type Registry = Arc<Mutex<registry::Registry>>;
 
 fn read_certs(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, Error> {
     Ok(
@@ -125,10 +98,26 @@ fn upgrade(req: &Request, mut res: Response) -> Result<Response, ErrorResponse> 
     Ok(res)
 }
 
+async fn send_until_stopped(
+    ws: &mut WebSocketStream<TlsStream<TcpStream>>,
+    stopped: &mut watch::Receiver<bool>,
+    text: String,
+    seconds: u64,
+) -> Result<(), Error> {
+    tokio::select! {
+        biased;
+        _ = stopped.changed() => Err("session stopped".into()),
+        result = timeout(Duration::from_secs(seconds), ws.send(Message::text(text))) => {
+            result??;
+            Ok(())
+        }
+    }
+}
+
 async fn serve(
     sock: TcpStream,
     tls: TlsAcceptor,
-    registry: Arc<HashMap<Uuid, String>>,
+    registry: Registry,
     sessions: Sessions,
     fleet: Option<Arc<fleet::Fleet>>,
 ) -> Result<(), Error> {
@@ -138,8 +127,12 @@ async fn serve(
         .1
         .peer_certificates()
         .ok_or("client certificate required")?;
-    let id = identity(certs.first().ok_or("certificate required")?.as_ref())?;
-    let serial = registry.get(&id).ok_or("unknown device")?;
+    let (id, fingerprint) = registry::peer(certs.first().ok_or("certificate required")?.as_ref())?;
+    let serial = registry
+        .lock()
+        .unwrap()
+        .authorize(id, &fingerprint)?
+        .to_owned();
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX))
         .max_frame_size(Some(MAX));
@@ -154,7 +147,7 @@ async fn serve(
     let Message::Text(text) = hello else {
         return Err("expected hello".into());
     };
-    let (request, info) = validate_hello(&text, id, serial)?;
+    let (request, info) = validate_hello(&text, id, &serial)?;
     let revision = info.config_revision;
     let durable_jobs = info
         .capabilities
@@ -193,20 +186,28 @@ async fn serve(
     let (work, mut requests) = tokio::sync::mpsc::channel::<meter::Operation>(8);
     let mut waiting: HashMap<Uuid, tokio::sync::oneshot::Sender<Value>> = HashMap::new();
     let (stop, mut stopped) = watch::channel(false);
-    if let Some(old) = sessions.lock().unwrap().insert(
-        id,
-        Session {
-            generation,
-            serial_chunk_bytes,
-            stop,
-            work,
-            samples: samples.clone(),
-        },
-    ) {
-        let _ = old.stop.send(true);
+    {
+        // Credential reload takes these locks in the same order. Recheck after
+        // the asynchronous hello so a revoked handshake cannot become active.
+        let registry = registry.lock().unwrap();
+        registry.authorize(id, &fingerprint)?;
+        if let Some(old) = sessions.lock().unwrap().insert(
+            id,
+            Session {
+                generation,
+                #[cfg(unix)]
+                fingerprint,
+                serial_chunk_bytes,
+                stop,
+                work,
+                samples: samples.clone(),
+            },
+        ) {
+            let _ = old.stop.send(true);
+        }
     }
     let result:Result<(),Error>=async{
-        timeout(Duration::from_secs(5),ws.send(Message::text(welcome))).await??;
+        send_until_stopped(&mut ws, &mut stopped, welcome, 5).await?;
         eprintln!("online {id} {generation}");
         let mut last=Instant::now();
         let mut tick=interval(Duration::from_secs(20));
@@ -217,7 +218,7 @@ async fn serve(
                 waiting.retain(|_,tx|!tx.is_closed());
                 if op.response.is_closed()||waiting.len()>=8{continue;}
                 let m=json!({"v":1,"type":op.kind,"id":op.id,"session_id":generation,"body":op.body});
-                timeout(Duration::from_secs(3),ws.send(Message::text(m.to_string()))).await??;
+                send_until_stopped(&mut ws, &mut stopped, m.to_string(), 3).await?;
                 waiting.insert(op.id,op.response);
             }
             message=ws.next()=>{
@@ -238,7 +239,7 @@ async fn serve(
                                 if let Some(f)=&fleet{
                                     if let Some(update)=heartbeat.firmware_job{f.reconcile_ota(id,update)?;}
                                     if let Some(status)=heartbeat.status{
-                                        if status.device_id!=id.to_string() || status.serial!=*serial {return Err("status identity mismatch".into());}
+                                        if status.device_id!=id.to_string() || status.serial!=serial {return Err("status identity mismatch".into());}
                                         f.observe(id,status,heartbeat.config)?;
                                     }
                                     if resume_jobs {
@@ -274,7 +275,7 @@ async fn serve(
                             },
                             _=>return Err("unsupported operation".into()),
                         }};
-                        for m in response{timeout(Duration::from_secs(5),ws.send(Message::text(m.to_string()))).await??;}
+                        for m in response{send_until_stopped(&mut ws, &mut stopped, m.to_string(), 5).await?;}
                     }
                     _=>return Err("unsupported data".into())
                 }
@@ -291,20 +292,60 @@ async fn serve(
     }
     result
 }
+
+#[cfg(unix)]
+fn watch_credentials(
+    path: String,
+    require_pins: bool,
+    registry: Registry,
+    sessions: Sessions,
+    fleet: Option<Arc<fleet::Fleet>>,
+) -> Result<(), Error> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut reload = signal(SignalKind::hangup())?;
+    tokio::spawn(async move {
+        while reload.recv().await.is_some() {
+            let updated = registry::Registry::load(&path, require_pins);
+            let mut registry = registry.lock().unwrap();
+            if let Err(error) = updated.and_then(|updated| registry.replace_credentials(updated)) {
+                eprintln!("device credential reload rejected: {error}");
+                continue;
+            }
+            let mut sessions = sessions.lock().unwrap();
+            let mut revoked = 0;
+            sessions.retain(|id, session| {
+                if registry.authorize(*id, &session.fingerprint).is_ok() {
+                    return true;
+                }
+                let _ = session.stop.send(true);
+                if let Some(fleet) = &fleet {
+                    if let Err(error) = fleet.offline(*id) {
+                        eprintln!("failed to record revoked session offline: {error}");
+                    }
+                }
+                revoked += 1;
+                false
+            });
+            eprintln!("device credentials reloaded; closed {revoked} session(s)");
+        }
+    });
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = env::args().collect();
     let [_, listen, cert, key, ca, registry] = args.as_slice() else {
         return Err("usage: ognivo-relay LISTEN CERT KEY DEVICE_CA REGISTRY.json".into());
     };
-    let mut devices = HashMap::new();
-    let units = serde_json::from_reader::<_, Vec<Registration>>(fs::File::open(registry)?)?;
-    for r in &units {
-        if devices.insert(r.device_id, r.serial.clone()).is_some() {
-            return Err("duplicate device".into());
-        }
-    }
-    let registry = Arc::new(devices);
+    let require_pins = match env::var("OGNIVO_REQUIRE_CERT_PINS") {
+        Ok(value) if value == "1" => true,
+        Ok(value) if value == "0" => false,
+        Err(env::VarError::NotPresent) => false,
+        _ => return Err("OGNIVO_REQUIRE_CERT_PINS must be 0 or 1".into()),
+    };
+    let units = registry::Registry::load(registry, require_pins)?;
     let sessions = Sessions::default();
     let tls = tls(cert, key, ca)?;
     let fleet = match env::var("OGNIVO_FLEET_CONFIG") {
@@ -312,6 +353,17 @@ async fn main() -> Result<(), Error> {
         Err(_) => None,
     };
     let listener = TcpListener::bind(listen).await?;
+    #[cfg(unix)]
+    let registry_path = registry;
+    let registry = Arc::new(Mutex::new(units));
+    #[cfg(unix)]
+    watch_credentials(
+        registry_path.clone(),
+        require_pins,
+        registry.clone(),
+        sessions.clone(),
+        fleet.clone(),
+    )?;
     let limit = Arc::new(tokio::sync::Semaphore::new(64));
     eprintln!("listening {}", listener.local_addr()?);
     loop {

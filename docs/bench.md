@@ -36,11 +36,27 @@ idf.py -C firmware -B "$PWD/build" -p "$PORT" monitor
 ## Запустить тестовый relay
 
 ```sh
-cargo run --locked -p ognivo-relay -- 0.0.0.0:8443 secrets/g1/relay.pem \
+OGNIVO_REQUIRE_CERT_PINS=1 cargo run --locked -p ognivo-relay -- 0.0.0.0:8443 secrets/g1/relay.pem \
     secrets/g1/relay.key secrets/g1/ca.pem secrets/g1/registry.json
 ```
 
 Доступ к TCP 8443 с платы нужен по маршруту локального стенда. Наблюдайте сообщения `online` на сервере и `authenticated session established` в USB-журнале. Клиент должен видеть тот же hostname, для которого выпущен сертификат сервера.
+
+## Проверить допуск и отзыв сертификата
+
+Для нового стенда `bench_identity.py` уже добавляет отпечаток сертификата в реестр. Для старой записи добавьте открытый `device.pem` командой `allow` перед включением `OGNIVO_REQUIRE_CERT_PINS=1`.
+
+На Unix выполняйте команды от владельца файла реестра в окружении Python из ESP-IDF. Укажите в `REGISTRY` JSON текущего стенда, в `DEVICE_ID` UUID устройства, а в `RELAY_PID` PID процесса relay. Для смены сертификата сначала разрешите новый PEM с тем же SAN UUID и назначением Client Authentication. После `SIGHUP` убедитесь, что шлюз устанавливает сессию с новым сертификатом. Затем отзовите прежний.
+
+```bash
+python tools/relay_credentials.py "$REGISTRY" "$DEVICE_ID" allow new-device.pem
+kill -HUP "$RELAY_PID"
+# После подключения шлюза с новым сертификатом
+python tools/relay_credentials.py "$REGISTRY" "$DEVICE_ID" revoke --certificate old-device.pem
+kill -HUP "$RELAY_PID"
+```
+
+При полном отзыве `revoke --all` оставляет устройство в инвентаре и закрывает его управляющую сессию после `SIGHUP`. Убедитесь, что Fleet показывает шлюз офлайн и новое подключение с отозванным сертификатом отклоняется. Relay пишет результат каждой попытки перечитать реестр в журнал процесса.
 
 ## Проверить последовательные порты
 

@@ -5,6 +5,7 @@ from datetime import datetime,timezone,timedelta
 import json
 import os
 from pathlib import Path
+import signal
 import ssl
 import sqlite3
 import subprocess
@@ -488,6 +489,27 @@ async def exercise(tmp):
         assert http("GET", release_path, token=update_token) == (200, {"items": []})
         assert http("POST", f"/{device}/updates", update_body, update_token,
                     {"Idempotency-Key": str(uuid.uuid4())})[0] == 202
+
+        async with connect(wsurl, ssl=client, subprotocols=["meteor.gateway.v1"], proxy=None) as ws:
+            await ws.send(json.dumps(hello | {"id": str(uuid.uuid4())}))
+            sid = json.loads(await ws.recv())["session_id"]
+            await ws.send(json.dumps(env("heartbeat", {"status": reported}) | {"session_id": sid}))
+            assert json.loads(await ws.recv())["type"] == "status"
+            assert http("GET", f"/{device}")[1]["link"] == "online"
+            registry = d / "registry.json"
+            entries = json.loads(registry.read_text())
+            entries[0]["client_certificate_sha256"] = []
+            candidate = registry.with_suffix(".new")
+            candidate.write_text(json.dumps(entries))
+            candidate.replace(registry)
+            p.send_signal(signal.SIGHUP)
+            await asyncio.wait_for(ws.wait_closed(), 3)
+            for _ in range(20):
+                if http("GET", f"/{device}")[1]["link"] == "offline":
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("Fleet still shows the revoked session as online")
     finally:
         p.terminate();p.wait(4)
 

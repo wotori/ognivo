@@ -70,7 +70,8 @@ def build(directory, relay_host, relay_port, bench_peer=None):
         settings["bench_peer"]=bench_peer
     files={"ca.pem":ca[1].public_bytes(PEM),"relay.pem":relay[1].public_bytes(PEM),"relay.key":key_bytes(relay[0]),
            "device.pem":device[1].public_bytes(PEM),"device.key":key_bytes(device[0]),"release.key":key_bytes(release),
-           "registry.json":json.dumps([{"device_id":device_id,"serial":serial}]).encode(),
+           "registry.json":json.dumps([{"device_id":device_id,"serial":serial,
+                                       "client_certificate_sha256":[device[1].fingerprint(hashes.SHA256()).hex()]}]).encode(),
            "installer.json":json.dumps({"host":host,"password":admin,"ssid":serial,"wifi_password":settings["ap_pass"]},indent=2).encode()}
     for path, data in files.items():
         (directory/path).write_bytes(data)
