@@ -1,6 +1,6 @@
-# Ognivo Puls G1
+# Ognivo Pulse G1
 
-Ognivo Puls G1 connects serial meters, sensors, and controllers to Ethernet networks. It provides transparent RS-232 and RS-485 access, bridges Modbus TCP to Modbus RTU, and lets installers configure the gateway in a browser. Operators can manage multiple gateways and roll out signed firmware from a self-hosted Fleet Console.
+Ognivo Pulse G1 connects serial meters, sensors, and controllers to Ethernet networks. It provides transparent RS-232 and RS-485 access, bridges Modbus TCP to Modbus RTU, and lets installers configure the gateway in a browser. Operators can manage multiple gateways and roll out signed firmware from a self-hosted Fleet Console.
 
 The firmware uses Rust and ESP-IDF. The reference prototype is a Waveshare ESP32-S3-ETH-M with 16 MB of flash, 8 MB of PSRAM, a W5500 Ethernet controller, and external RS-232 and RS-485 transceivers. The firmware model ID is `ognivo-puls-g1`.
 
@@ -20,7 +20,7 @@ The local configurator talks directly to the gateway. In a fleet setup, the same
 
 ```mermaid
 flowchart LR
-    Instruments["Meters, sensors, and controllers"] <-->|"RS-232 or RS-485"| Gateway["Ognivo Puls G1"]
+    Instruments["Meters, sensors, and controllers"] <-->|"RS-232 or RS-485"| Gateway["Ognivo Pulse G1"]
     Application["Metering or SCADA application"] <-->|"Direct TCP or Modbus TCP"| Gateway
     Installer["Installer's browser"] <-->|"Local HTTPS"| Gateway
     Gateway -->|"Outbound mTLS / WSS"| Relay["Self-hosted relay and Fleet API"]
