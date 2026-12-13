@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ognivo · Local setup</title>
+<link rel="stylesheet" href="setup.css">
+<script type="module" src="setup.js"></script>
+</head>
+<body>
+<header><div class="wrap top"><strong>Ognivo <span>Pulse G1</span></strong><span>USB configuration</span></div></header>
+<main class="wrap">
+  <section class="intro">
+    <div><h1>Gateway setup</h1><p id="identity">Connect the gateway to this computer using its native USB port.</p></div>
+    <button id="connect" class="primary">Connect via USB</button>
+  </section>
+  <p id="status" role="status" aria-live="polite">Working offline with a draft.</p>
+  <form id="profiles" autocomplete="off">
+    <div id="ports" class="ports"></div>
+    <label class="poll"><input id="poll" type="checkbox"> Poll SHT30 on RS-485 <span>Unit 1 · 9600 · 8N1</span></label>
+    <div class="bar">
+      <div><button type="button" id="import">Import JSON</button> <button type="button" id="export">Export draft</button>
+        <input hidden id="file" type="file" accept=".json,application/json"></div>
+      <div><button type="button" id="read" disabled>Read active</button>
+        <button type="button" id="saved" disabled>Read saved</button>
+        <button type="submit" id="save" class="primary" disabled>Save to device</button></div>
+    </div>
+  </form>
+  <section class="reboot"><div><h2>Activate saved settings</h2><p>Restart the gateway to apply the saved configuration. Active TCP sessions will close.</p></div><button id="reboot" disabled>Restart gateway</button></section>
+</main>
+<template id="port-template">
+  <fieldset class="port"><legend></legend>
+    <label>Mode <select data-key="mode"><option value="disabled">Disabled</option><option value="raw_client">Raw TCP client</option><option value="raw_server">Raw TCP server</option><option value="modbus_server">Modbus TCP to RTU</option></select></label>
+    <div class="row"><label><span class="peer-label">Peer IPv4</span> <input data-key="peer_ipv4" maxlength="15" inputmode="decimal" placeholder="192.0.2.10"></label>
+    <label>TCP port <input data-key="tcp_port" type="number" min="1" max="65535" required></label></div>
+    <div class="row serial"><label>Baud rate <select data-key="baud"></select></label>
+      <label>Parity <select data-key="parity"><option value="N">None</option><option value="E">Even</option><option value="O">Odd</option></select></label>
+      <label>Stop bits <select data-key="stop_bits"><option>1</option><option>2</option></select></label></div>
+    <label class="unit">Allowed Modbus unit <input data-key="modbus_unit" type="number" min="1" max="247" required></label>
+    <div class="handshake"><label>Identification bytes <textarea rows="2" data-key="identification_hex" maxlength="384" spellcheck="false" placeholder="Hex, optional"></textarea></label>
+    <label>Expected reply <input data-key="ack_hex" maxlength="128" spellcheck="false" placeholder="Hex, optional"></label></div>
+  </fieldset>
+</template>
+</body>
+</html>

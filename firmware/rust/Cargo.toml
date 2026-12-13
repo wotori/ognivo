@@ -1,0 +1,14 @@
+[package]
+name = "ognivo-device"
+version = "0.1.14-rc.1"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+gateway-protocol = { path = "../../crates/gateway-protocol" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"

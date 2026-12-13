@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/gateway-protocol", "crates/gateway-core"]
+exclude = ["firmware/rust"]
+
+[workspace.package]
+version = "0.1.14-rc.1"
+edition = "2021"
